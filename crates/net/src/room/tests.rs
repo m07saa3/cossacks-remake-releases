@@ -60,9 +60,9 @@ fn internet_name_and_invitation_must_match_the_original_seat() {
     let peer = 1u64 << 56;
     host.bind_room(BTreeMap::from([(peer, (1, "guest".into()))]), true)
         .unwrap();
-    host.internet_names = Some(BTreeMap::from([(1, "guest".into())]));
+    host.internet_names = Some(BTreeMap::from([(peer >> 8, "guest".into())]));
     host.enable_lan_migration(28, 0);
-    for (p, hint) in [(2u64 << 56, None), (peer, Some(0))] {
+    for (p, hint) in [(2u64 << 56, None), (peer + 256, None), (peer, Some(0))] {
         host.on_connect(p);
         host.on_msg(p, hello(hint));
         assert!(host

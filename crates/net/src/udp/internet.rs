@@ -8,7 +8,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 mod codes;
+mod password;
 pub(super) use codes::{Book, Fetch};
+pub(super) use password::{Login, PasswordRoom};
 
 pub const INTERNET_PORT: u16 = 7778;
 #[cfg(test)]
@@ -112,7 +114,8 @@ fn valid_ticket(token: &ConnectToken, address: SocketAddr, id: u64) -> bool {
         && token.client_id == id
 }
 
-/// The cache holds only spent-ticket markers. No private key or secret in logs.
+/// The password flow keeps its personal ticket in memory and, on Windows,
+/// in a DPAPI-protected profile entry. No private key or secret in logs.
 #[derive(Clone)]
 pub struct Invitation {
     address: SocketAddr,
@@ -124,6 +127,7 @@ pub struct Invitation {
 enum Source {
     File(Arc<Mutex<VecDeque<ConnectToken>>>),
     Code(codes::Code),
+    Password(Arc<Mutex<password::Guest>>),
 }
 
 impl Invitation {
@@ -203,11 +207,42 @@ impl Invitation {
         self.address
     }
 
+    fn code(&self) -> io::Result<codes::Code> {
+        match &self.source {
+            Source::Code(code) => Ok(code.clone()),
+            Source::Password(guest) => guest.lock().unwrap().code.clone().ok_or_else(invalid),
+            Source::File(_) => Err(invalid()),
+        }
+    }
+
+    fn used(&self, id: u64) -> io::Result<bool> {
+        if let Source::Password(guest) = &self.source {
+            let guest = guest.lock().unwrap();
+            if !guest.persisted {
+                return Ok(guest.used & (1 << (id & 255)) != 0);
+            }
+        }
+        self.marker(id).try_exists()
+    }
+
     fn marker(&self, id: u64) -> PathBuf {
         self.spent.join(format!("{id:016x}.used"))
     }
 
     fn claim(&self, id: u64) -> io::Result<bool> {
+        if let Source::Password(guest) = &self.source {
+            let mut guest = guest.lock().unwrap();
+            if !guest.persisted {
+                let bit = 1 << (id & 255);
+                let fresh = guest.used & bit == 0;
+                guest.used |= bit;
+                return Ok(fresh);
+            }
+        }
+        self.create_marker(id)
+    }
+
+    fn create_marker(&self, id: u64) -> io::Result<bool> {
         match File::create_new(self.marker(id)) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -216,12 +251,14 @@ impl Invitation {
     }
 
     pub(super) fn fetch(&self, socket: UdpSocket) -> io::Result<Fetch> {
-        fs::create_dir_all(&self.spent)?;
+        if !matches!(self.source, Source::Password(_)) {
+            fs::create_dir_all(&self.spent)?;
+        }
         Fetch::new(self.clone(), socket)
     }
 
     pub(super) fn needs_fetch(&self) -> bool {
-        matches!(self.source, Source::Code(_))
+        matches!(self.source, Source::Code(_) | Source::Password(_))
     }
 
     pub(super) fn next_auth(&self) -> io::Result<(u64, ClientAuthentication)> {

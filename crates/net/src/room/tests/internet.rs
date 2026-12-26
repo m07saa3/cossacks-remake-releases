@@ -4,6 +4,8 @@ use crate::{ClientSession, ClientState};
 use sim::snapshot::state_hash;
 use std::path::PathBuf;
 
+mod password;
+
 struct Profile(PathBuf);
 
 impl Profile {

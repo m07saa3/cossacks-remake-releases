@@ -29,7 +29,7 @@ pub const SPECTATOR: u8 = 25;
 const HEADER: &[u8] = b"\xffLAN1";
 const PACKET: usize = 32768;
 const OPTIONS: usize = 4096;
-const NAME: usize = 128;
+pub(crate) const NAME: usize = 128;
 const LINE: usize = 384;
 const CHAT: usize = 32;
 
@@ -179,7 +179,7 @@ impl RoomState {
     }
 }
 
-fn valid_text(s: &str, limit: usize) -> bool {
+pub(crate) fn valid_text(s: &str, limit: usize) -> bool {
     s.len() <= limit && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
@@ -277,6 +277,23 @@ impl RoomHost {
         options: Vec<u8>,
     ) -> io::Result<Self> {
         Self::new(UdpServerTransport::internet(ip)?, name, options)
+    }
+
+    pub fn internet_password(
+        ip: std::net::Ipv4Addr,
+        name: String,
+        options: Vec<u8>,
+        password: &str,
+    ) -> io::Result<Self> {
+        Self::new(
+            UdpServerTransport::internet_password(ip, password)?,
+            name,
+            options,
+        )
+    }
+
+    pub fn password_enabled(&self) -> bool {
+        self.transport.password_enabled()
     }
 
     /// Секретный код для одного гостя. Нумерация приглашений начинается с 1.
@@ -403,6 +420,9 @@ impl RoomHost {
 
     fn leave(&mut self, peer: PeerId) {
         if let Some(i) = self.members.remove(&peer) {
+            if let Some(room) = self.transport.password_room() {
+                room.leave(peer, self.expelled.contains(&peer));
+            }
             self.state.slots[i] = RoomSlot::empty(i);
             self.state.ping_ms[i] = 0;
             self.state.changed();
@@ -448,6 +468,11 @@ impl RoomHost {
         };
         if slots.iter().filter(|s| s.playing()).count() >= PLAYERS {
             slot.cid = SPECTATOR;
+        }
+        if let Some(room) = self.transport.password_room() {
+            if !room.confirm(peer, &slot.name) {
+                return Err("Место не подтверждено");
+            }
         }
         self.state.slots[i] = slot;
         self.members.insert(peer, i);
@@ -525,6 +550,9 @@ impl RoomHost {
             return Err(Box::new(self));
         }
         let state = self.state.clone();
+        if let Some(room) = self.transport.password_room() {
+            room.freeze();
+        }
         let (stop, wait) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
@@ -601,7 +629,7 @@ impl RoomStart {
             host.internet_names = Some(
                 room.members
                     .iter()
-                    .map(|(&peer, &i)| (peer >> 56, room.state.slots[i].name.clone()))
+                    .map(|(&peer, &i)| (peer >> 8, room.state.slots[i].name.clone()))
                     .collect(),
             );
         }
@@ -639,6 +667,7 @@ impl RoomGuest {
         Self::with_transport(name, || UdpClientTransport::connect(addr))
     }
     pub fn invited(invitation: crate::udp::Invitation, name: String) -> io::Result<Self> {
+        invitation.check_name(&name)?;
         Self::with_transport(name, || UdpClientTransport::connect_invited(invitation))
     }
     fn with_transport(
@@ -679,10 +708,23 @@ impl RoomGuest {
                         Request::Join(sim::replay::REPLAY_VERSION, self.name.clone()),
                     );
                 }
-                TransportEvent::Disconnected(_) => self.status = GuestStatus::Disconnected,
+                TransportEvent::Disconnected(_) => {
+                    self.status = self
+                        .transport
+                        .ticket_error
+                        .take()
+                        .map_or(GuestStatus::Disconnected, GuestStatus::Refused);
+                }
                 TransportEvent::Message(_, bytes) => {
                     self.status = match read(&bytes) {
                         Some(Response::Lobby(i, state)) if state.valid_for(i) => {
+                            if let Some(invitation) = self
+                                .transport
+                                .invitation()
+                                .filter(|_| state.slots[i].name == self.name)
+                            {
+                                invitation.confirm_password();
+                            }
                             self.index = i;
                             self.state = *state;
                             GuestStatus::Lobby
@@ -733,6 +775,10 @@ impl RoomGuest {
 
     pub fn is_internet(&self) -> bool {
         self.transport.invitation().is_some()
+    }
+
+    pub fn password_persisted(&self) -> Option<bool> {
+        self.transport.invitation()?.password_persisted()
     }
     pub fn into_transport(self) -> UdpClientTransport {
         self.transport.into_match()

@@ -186,6 +186,16 @@ impl UdpServerTransport {
         let authority = Authority::new(public)?;
         Self::bind_inner(INTERNET_PORT, true, Some(authority))
     }
+    pub(crate) fn internet_password(public: Ipv4Addr, password: &str) -> io::Result<Self> {
+        let authority = Authority::new(public)?;
+        let room = internet::PasswordRoom::new(password)?;
+        Self::bind_with_password(INTERNET_PORT, true, Some(authority), Some(room))
+    }
+    #[cfg(test)]
+    pub(crate) fn password_loopback(port: u16, password: &str) -> io::Result<Self> {
+        let room = internet::PasswordRoom::new(password)?;
+        Self::bind_with_password(port, false, Some(Authority::loopback(port)), Some(room))
+    }
     #[cfg(test)]
     pub(crate) fn internet_loopback(port: u16) -> io::Result<Self> {
         Self::bind_inner(port, false, Some(Authority::loopback(port)))
@@ -199,22 +209,42 @@ impl UdpServerTransport {
     pub(crate) fn internet_enabled(&self) -> bool {
         matches!(self.transport, ServerTransport::Internet(_))
     }
+    pub(crate) fn password_enabled(&self) -> bool {
+        matches!(&self.transport, ServerTransport::Internet(t) if t.password.is_some())
+    }
+
+    pub(crate) fn password_room(&mut self) -> Option<&mut internet::PasswordRoom> {
+        match &mut self.transport {
+            ServerTransport::Internet(t) => t.password.as_deref_mut(),
+            ServerTransport::Lan(_) => None,
+        }
+    }
     pub(crate) fn invitation_code(&self, seat: u8) -> Option<String> {
         match &self.transport {
-            ServerTransport::Internet(t) => t.book.code(seat),
+            ServerTransport::Internet(t) => t.book.as_ref()?.code(seat),
             ServerTransport::Lan(_) => None,
         }
     }
     pub(crate) fn issue_invitations(&self, dir: &std::path::Path) -> io::Result<()> {
         match &self.transport {
-            ServerTransport::Internet(t) => t.book.write_files(dir),
-            ServerTransport::Lan(_) => Err(io::Error::other("Нет интернет-комнаты")),
+            ServerTransport::Internet(t) if t.book.is_some() => {
+                t.book.as_ref().unwrap().write_files(dir)
+            }
+            _ => Err(io::Error::other("Комната без персональных приглашений")),
         }
     }
     pub fn authorize_local(&self, link: &LocalHostLink) {
         *link.authority.lock().expect("local auth") = self.authority.clone();
     }
     fn bind_inner(port: u16, lan: bool, authority: Option<Authority>) -> io::Result<Self> {
+        Self::bind_with_password(port, lan, authority, None)
+    }
+    fn bind_with_password(
+        port: u16,
+        lan: bool,
+        authority: Option<Authority>,
+        password: Option<internet::PasswordRoom>,
+    ) -> io::Result<Self> {
         let ip: IpAddr = if lan && !loopback_only() {
             Ipv4Addr::UNSPECIFIED.into()
         } else {
@@ -247,9 +277,9 @@ impl UdpServerTransport {
                 .map_or(ServerAuthentication::Unsecure, Authority::authentication),
         };
         let transport = match &authority {
-            Some(auth) => {
-                ServerTransport::Internet(Box::new(secure::SecureServer::new(cfg, socket, auth)?))
-            }
+            Some(auth) => ServerTransport::Internet(Box::new(secure::SecureServer::new(
+                cfg, socket, auth, password,
+            )?)),
             None => ServerTransport::Lan(Box::new(NetcodeServerTransport::new(cfg, socket)?)),
         };
         Ok(UdpServerTransport {
@@ -417,6 +447,7 @@ impl Transport for UdpServerTransport {
 /// Клиентский линк на хоста. Одноразовый: после обрыва netcode-сессия не
 /// реанимируется — на реконнект создаётся новый транспорт (и новый client_id).
 pub struct UdpClientTransport {
+    pub(crate) ticket_error: Option<String>,
     pub(crate) room_session: Option<u64>,
     invitation: Option<Invitation>,
     client: RenetClient,
@@ -429,7 +460,8 @@ pub struct UdpClientTransport {
 }
 
 enum ClientTransport {
-    Fetch(internet::Fetch),
+    Login(internet::Login),
+    Fetch(Box<internet::Fetch>),
     Active(Box<NetcodeClientTransport>),
     Closed,
 }
@@ -442,6 +474,11 @@ impl ClientTransport {
     }
 
     fn poll_ticket(&mut self) -> io::Result<()> {
+        if let Self::Login(login) = self {
+            if let Some(fetch) = login.poll()? {
+                *self = Self::Fetch(Box::new(fetch));
+            }
+        }
         if let Self::Fetch(fetch) = self {
             if let Some(auth) = fetch.poll()? {
                 let Self::Fetch(fetch) = std::mem::replace(self, Self::Closed) else {
@@ -506,8 +543,10 @@ impl UdpClientTransport {
         disable_udp_connreset(&socket)?;
         let addr = socket.local_addr()?;
         let authority = link.and_then(|l| l.authority.lock().expect("local auth").clone());
-        let transport = if let Some(inv) = invitation.as_ref().filter(|inv| inv.needs_fetch()) {
-            ClientTransport::Fetch(inv.fetch(socket)?)
+        let transport = if let Some(inv) = invitation.as_ref().filter(|inv| inv.needs_login()) {
+            ClientTransport::Login(internet::Login::start(inv.clone(), socket)?)
+        } else if let Some(inv) = invitation.as_ref().filter(|inv| inv.needs_fetch()) {
+            ClientTransport::Fetch(Box::new(inv.fetch(socket)?))
         } else if let Some(authority) = authority {
             ClientTransport::active(socket, authority.local_auth(server)?.1)?
         } else if let Some(inv) = invitation.as_ref() {
@@ -532,6 +571,7 @@ impl UdpClientTransport {
             (link.clone(), client_id, addr)
         });
         Ok(UdpClientTransport {
+            ticket_error: None,
             invitation,
             client: RenetClient::new(connection_config()),
             transport,
@@ -566,6 +606,7 @@ impl Transport for UdpClientTransport {
         self.last = Instant::now();
         self.client.update(dt);
         if let Err(e) = self.transport.poll_ticket() {
+            self.ticket_error = Some(e.to_string());
             log::debug!("Ошибка получения билета: {e}");
             self.transport = ClientTransport::Closed;
             self.client.disconnect_due_to_transport();

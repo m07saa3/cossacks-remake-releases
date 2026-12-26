@@ -6,7 +6,9 @@ use renetcode::{NetcodeServer, ServerResult, NETCODE_MAX_PACKET_BYTES};
 pub(super) struct SecureServer {
     socket: UdpSocket,
     netcode: NetcodeServer,
-    pub(super) book: internet::Book,
+    pub(super) book: Option<internet::Book>,
+    pub(super) password: Option<Box<internet::PasswordRoom>>,
+    authority: Authority,
 }
 
 impl SecureServer {
@@ -14,12 +16,19 @@ impl SecureServer {
         config: ServerConfig,
         socket: UdpSocket,
         authority: &Authority,
+        password: Option<internet::PasswordRoom>,
     ) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
             netcode: NetcodeServer::new(config),
-            book: internet::Book::new(authority)?,
+            book: if password.is_none() {
+                Some(internet::Book::new(authority)?)
+            } else {
+                None
+            },
+            password: password.map(Box::new),
+            authority: authority.clone(),
         })
     }
 
@@ -29,6 +38,9 @@ impl SecureServer {
 
     pub(super) fn update(&mut self, dt: Duration, server: &mut RenetServer) -> io::Result<()> {
         self.netcode.update(dt);
+        if let Some(room) = &mut self.password {
+            room.begin_poll();
+        }
         // Bound work per tick even if the socket stays readable.
         let mut packet = [0; NETCODE_MAX_PACKET_BYTES];
         for _ in 0..1024 {
@@ -45,9 +57,18 @@ impl SecureServer {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(e) => return Err(e),
             };
-            if let Some(response) = self.book.response(&packet[..len]) {
+            if let Some(response) = self
+                .book
+                .as_ref()
+                .and_then(|book| book.response(&packet[..len]))
+            {
                 let _ = self.socket.send_to(response, addr);
                 continue;
+            }
+            if let Some(room) = &mut self.password {
+                if room.handle(&self.authority, &self.socket, addr, &packet[..len]) {
+                    continue;
+                }
             }
             let result = self.netcode.process_packet(addr, &mut packet[..len]);
             handle(result, &self.socket, server);

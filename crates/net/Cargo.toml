@@ -14,4 +14,12 @@ renet_netcode.workspace = true
 renetcode = "2.0.0"
 base64 = "0.22.1"
 chacha20poly1305 = "0.10.1"
+opaque-ke = { version = "4.0.1", default-features = false, features = ["ristretto255", "argon2", "std"] }
+argon2 = "0.5"
+rand = { version = "0.8", default-features = false, features = ["getrandom"] }
+sha2 = "0.10"
+zeroize = "1"
 log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

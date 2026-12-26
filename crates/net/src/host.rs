@@ -628,7 +628,7 @@ impl HostSession {
         // per-connection peer ID. Never accept a different name or side hint.
         if let Some(names) = &self.internet_names {
             if self.local_peer != Some(peer)
-                && (names.get(&(peer >> 56)) != Some(&name) || side_hint.is_some())
+                && (names.get(&(peer >> 8)) != Some(&name) || side_hint.is_some())
             {
                 self.outbox.push((
                     peer,

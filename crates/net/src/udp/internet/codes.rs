@@ -14,23 +14,47 @@ const REQUEST: &[u8; 8] = b"C3TICK01";
 const RESPONSE: &[u8; 8] = b"C3SEAL01";
 const HEADER: usize = 16;
 const NONCE: usize = 24;
-const RETRY: Duration = Duration::from_millis(300);
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const RETRY: Duration = Duration::from_millis(300);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(in crate::udp) struct Code {
     address: SocketAddr,
-    base: u64,
+    pub(super) base: u64,
     expiry: u32,
     key: [u8; 32],
 }
 
 impl Code {
+    pub(super) fn new(authority: &Authority, seat: u64, now: Duration) -> io::Result<Self> {
+        let expiry = u32::try_from(now.as_secs() + LIFETIME).map_err(|_| invalid())?;
+        Ok(Self {
+            address: authority.public,
+            base: (seat << 56)
+                | (u64::from_be_bytes(generate_random_bytes()) & 0x00ff_ffff_ffff_ff00),
+            expiry,
+            key: generate_random_bytes(),
+        })
+    }
+
+    pub(super) fn matches(&self, id: u64) -> bool {
+        self.base == id & !255 && !self.expired()
+    }
+
+    pub(super) fn response(&self, authority: &Authority, id: u64) -> Option<Vec<u8>> {
+        if !self.matches(id) || id - self.base >= TICKETS as u64 {
+            return None;
+        }
+        let now = Duration::from_secs(u64::from(self.expiry) - LIFETIME);
+        let token = authority.token(now, self.address, id).ok()?;
+        self.seal(&token).ok()
+    }
+
     pub(super) fn address(&self) -> SocketAddr {
         self.address
     }
 
-    fn encode(&self) -> String {
+    pub(super) fn encode(&self) -> String {
         let IpAddr::V4(ip) = self.address.ip() else {
             unreachable!("IPv4 only");
         };
@@ -122,20 +146,12 @@ pub(in crate::udp) struct Book(Vec<Batch>);
 impl Book {
     pub(in crate::udp) fn new(authority: &Authority) -> io::Result<Self> {
         let now = unix_now();
-        let expiry = u32::try_from(now.as_secs() + LIFETIME).map_err(|_| invalid())?;
         let mut batches = Vec::new();
         for seat in 1..=10u64 {
-            let base = (seat << 56)
-                | (u64::from_be_bytes(generate_random_bytes()) & 0x00ff_ffff_ffff_ff00);
-            let code = Code {
-                address: authority.public,
-                base,
-                expiry,
-                key: generate_random_bytes(),
-            };
+            let code = Code::new(authority, seat, now)?;
             let mut packets = Vec::with_capacity(TICKETS);
             for index in 0..TICKETS {
-                let token = authority.token(now, authority.public, base + index as u64)?;
+                let token = authority.token(now, authority.public, code.base + index as u64)?;
                 packets.push(code.seal(&token)?);
             }
             batches.push(Batch { code, packets });
@@ -170,20 +186,25 @@ impl Book {
     }
 
     pub(in crate::udp) fn response(&self, request: &[u8]) -> Option<&[u8]> {
-        if request.len() != NETCODE_MAX_PACKET_BYTES || !request.starts_with(REQUEST) {
-            return None;
-        }
-        let id = u64::from_be_bytes(request[8..HEADER].try_into().unwrap());
+        let id = requested_id(request)?;
         let batch = self.batch((id >> 56) as u8)?;
-        if batch.code.base != id & !255 || batch.code.expired() {
+        if !batch.code.matches(id) {
             return None;
         }
         batch.packets.get((id & 255) as usize).map(Vec::as_slice)
     }
 }
 
+pub(super) fn requested_id(request: &[u8]) -> Option<u64> {
+    if request.len() != NETCODE_MAX_PACKET_BYTES || !request.starts_with(REQUEST) {
+        return None;
+    }
+    Some(u64::from_be_bytes(request[8..HEADER].try_into().unwrap()))
+}
+
 pub(in crate::udp) struct Fetch {
     invitation: Invitation,
+    code: Code,
     pub(in crate::udp) socket: UdpSocket,
     id: u64,
     deadline: Instant,
@@ -192,10 +213,12 @@ pub(in crate::udp) struct Fetch {
 
 impl Fetch {
     pub(super) fn new(invitation: Invitation, socket: UdpSocket) -> io::Result<Self> {
+        let code = invitation.code()?;
         socket.set_nonblocking(true)?;
         let now = Instant::now();
         Ok(Self {
             id: Self::next_id(&invitation)?,
+            code,
             invitation,
             socket,
             deadline: now + TIMEOUT,
@@ -204,15 +227,13 @@ impl Fetch {
     }
 
     fn next_id(invitation: &Invitation) -> io::Result<u64> {
-        let Source::Code(code) = &invitation.source else {
-            return Err(invalid());
-        };
+        let code = invitation.code()?;
         if code.expired() {
             return Err(invalid());
         }
         for index in 0..TICKETS {
             let id = code.base + index as u64;
-            if !invitation.marker(id).try_exists()? {
+            if !invitation.used(id)? {
                 return Ok(id);
             }
         }
@@ -220,12 +241,13 @@ impl Fetch {
     }
 
     pub(in crate::udp) fn poll(&mut self) -> io::Result<Option<ClientAuthentication>> {
-        let Source::Code(code) = &self.invitation.source else {
-            return Err(invalid());
-        };
+        let code = &self.code;
         let now = Instant::now();
         if code.expired() || now >= self.deadline {
-            return Err(invalid());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Нет ответа от хоста",
+            ));
         }
         let mut packet = [0; NETCODE_MAX_PACKET_BYTES];
         if now >= self.retry_at {
