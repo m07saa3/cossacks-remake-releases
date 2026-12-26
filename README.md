@@ -4,15 +4,15 @@
 
 [Выпуски для Windows x64](https://github.com/m07saa3/cossacks-remake-releases/releases) · [Инструкция игрока](PLAY.md) · [Изменения](CHANGELOG.md) · [Сообщить об ошибке](https://github.com/m07saa3/cossacks-remake-releases/issues/new)
 
-**[Скачать v0.1.0-preview.2 для Windows x64](https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.0-preview.2/Cossacks-Remake-Windows-x64-v0.1.0-preview.2.zip)** · [SHA-256](https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.0-preview.2/Cossacks-Remake-Windows-x64-v0.1.0-preview.2.zip.sha256)
+**[Скачать v0.1.0-preview.3 для Windows x64](https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.0-preview.3/Cossacks-Remake-Windows-x64-v0.1.0-preview.3.zip)** · [SHA-256](https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.0-preview.3/Cossacks-Remake-Windows-x64-v0.1.0-preview.3.zip.sha256)
 
-Формат повтора 154. В сборке есть исправления маршрутов, рынка, шкал улучшений, кораблей и правил XVIII века. Для проверки архива сравните результат команды PowerShell с файлом SHA-256.
+Формат повтора 154. В этой версии обновлены главное меню и панель парома. Сохранены исправления маршрутов, рынка, шкал улучшений, кораблей и правил XVIII века. Для проверки архива сравните результат команды PowerShell с файлом SHA-256.
 
 ```powershell
-Get-FileHash .\Cossacks-Remake-Windows-x64-v0.1.0-preview.2.zip -Algorithm SHA256
+Get-FileHash .\Cossacks-Remake-Windows-x64-v0.1.0-preview.3.zip -Algorithm SHA256
 ```
 
-> Версия preview.1 не выпускалась. Microsoft Defender обнаружил угрозу в её хосте. Не запускайте предварительные копии preview.1. Для preview.2 проверены новый хост, каталог сборки и ZIP с базами 1.467.184.0. Обнаружений в этой версии при проверке не было. При предупреждении защиты не запускайте файл и сообщите о нём в Issues.
+> Версия preview.1 не выпускалась. Microsoft Defender обнаружил угрозу в её хосте. Не запускайте предварительные копии preview.1. Для preview.3 проверены хост, каталог сборки и ZIP с базами 1.467.184.0. Обнаружений в этой версии при проверке не было. При предупреждении защиты не запускайте файл и сообщите о нём в Issues.
 
 ## Исходный код
 
