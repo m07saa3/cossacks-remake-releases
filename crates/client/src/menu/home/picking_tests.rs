@@ -3,7 +3,11 @@ use super::*;
 use crate::{hudatlas::HudAtlasRes, lobby, settings};
 use bevy::{
     camera::{ComputedCameraValues, RenderTargetInfo},
-    input::{mouse::MouseButtonInput, ButtonState, InputPlugin},
+    input::{
+        keyboard::{Key, KeyboardInput},
+        mouse::MouseButtonInput,
+        ButtonState, InputPlugin,
+    },
     window::PrimaryWindow,
 };
 
@@ -41,6 +45,12 @@ fn app(width: u32, height: u32, dpi: f32) -> (App, Entity) {
     .init_resource::<settings::SettingsScreen>()
     .init_resource::<lobby::LobbyState>()
     .init_resource::<crate::input::FiredShortcuts>()
+    .add_systems(
+        PreUpdate,
+        crate::input::shortcuts
+            .after(bevy::input::InputSystems)
+            .after(bevy::ui::UiSystems::Focus),
+    )
     .add_systems(
         Update,
         (sync_screen, lobby::sync, buttons, lobby::buttons).chain(),
@@ -111,6 +121,87 @@ fn hover(app: &mut App, window: Entity, target: MenuButton, offset: f32) -> Enti
     entity
 }
 
+fn key(app: &mut App, window: Entity, key_code: KeyCode, logical_key: Key, state: ButtonState) {
+    app.world_mut().write_message(KeyboardInput {
+        window,
+        key_code,
+        logical_key,
+        state,
+        text: None,
+        repeat: false,
+    });
+    app.update();
+}
+
+#[test]
+fn ui_picking_home_all_actions_by_mouse_and_keyboard() {
+    use MenuButton::*;
+    for (target, code, letter, expected) in [
+        (OpenNetwork, KeyCode::KeyM, "m", Screen::Network),
+        (OpenCustom, KeyCode::KeyR, "r", Screen::Custom),
+        (OpenGame, KeyCode::KeyL, "l", Screen::LoadGame),
+        (OpenReplay, KeyCode::KeyP, "P", Screen::Replay),
+        (OpenSettings, KeyCode::KeyS, "s", Screen::Main),
+        (OpenEditor, KeyCode::KeyE, "e", Screen::Main),
+        (Quit, KeyCode::KeyX, "x", Screen::Main),
+    ] {
+        for keyboard in [false, true] {
+            let (mut app, window) = app(1920, 1080, 1.);
+            if keyboard {
+                if target == OpenReplay {
+                    key(
+                        &mut app,
+                        window,
+                        KeyCode::ShiftLeft,
+                        Key::Shift,
+                        ButtonState::Pressed,
+                    );
+                }
+                key(
+                    &mut app,
+                    window,
+                    code,
+                    Key::Character(letter.into()),
+                    ButtonState::Pressed,
+                );
+            } else {
+                hover(&mut app, window, target, 0.);
+                button(&mut app, window, ButtonState::Pressed);
+            }
+            let world = app.world();
+            let menu = world.resource::<MenuState>();
+            assert_eq!(menu.screen, Screen::Main);
+            assert!(!menu.starting && !world.resource::<settings::SettingsScreen>().open);
+            assert!(app.should_exit().is_none());
+            if keyboard {
+                key(
+                    &mut app,
+                    window,
+                    code,
+                    Key::Character(letter.into()),
+                    ButtonState::Released,
+                );
+            } else {
+                button(&mut app, window, ButtonState::Released);
+            }
+            let world = app.world();
+            let menu = world.resource::<MenuState>();
+            assert_eq!(menu.screen, expected, "{target:?}, keyboard={keyboard}");
+            assert_eq!(
+                world.resource::<settings::SettingsScreen>().open,
+                target == OpenSettings
+            );
+            assert_eq!(menu.starting, target == OpenEditor);
+            assert_eq!(menu.pending_editor, target == OpenEditor);
+            assert_eq!(world.contains_resource::<HostGuard>(), target == OpenEditor);
+            assert_eq!(
+                app.should_exit(),
+                (target == Quit).then_some(AppExit::Success)
+            );
+        }
+    }
+}
+
 #[test]
 fn ui_picking_home_navigation_at_window_and_interface_scales() {
     for (w, h, dpi) in [
@@ -120,6 +211,42 @@ fn ui_picking_home_navigation_at_window_and_interface_scales() {
         (3840, 2160, 2.),
     ] {
         let (mut app, window) = app(w, h, dpi);
+        let world = app.world_mut();
+        let mut rows: Vec<_> = world
+            .query::<(
+                &MenuButton,
+                &UiGlobalTransform,
+                &ComputedNode,
+                Option<&bevy::ui::CalculatedClip>,
+            )>()
+            .iter(world)
+            .map(|(&button, transform, node, clip)| {
+                let half = node.size() / 2.;
+                for corner in [-half, half] {
+                    let point = transform.transform_point2(corner);
+                    assert!(
+                        point.cmpge(Vec2::ZERO).all()
+                            && point.cmple(Vec2::new(w as f32, h as f32)).all()
+                    );
+                    assert!(clip.is_none_or(|clip| clip.clip.contains(point)));
+                }
+                (transform.translation.y, button)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(
+            rows.iter().map(|&(_, button)| button).collect::<Vec<_>>(),
+            [
+                MenuButton::OpenNetwork,
+                MenuButton::OpenCustom,
+                MenuButton::OpenGame,
+                MenuButton::OpenReplay,
+                MenuButton::OpenSettings,
+                MenuButton::OpenEditor,
+                MenuButton::Quit,
+            ]
+        );
+        assert_eq!(world.query::<&ui::UiDisabled>().iter(world).count(), 0);
         let custom = hover(&mut app, window, MenuButton::OpenCustom, 0.4);
         button(&mut app, window, ButtonState::Pressed);
         assert_eq!(

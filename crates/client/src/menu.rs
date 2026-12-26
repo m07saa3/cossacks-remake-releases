@@ -524,6 +524,7 @@ fn hotkeys(item: hotkeys::MenuItem) -> MenuButton {
         MenuItem::Multiplayer => MenuButton::OpenNetwork,
         MenuItem::RandomMap => MenuButton::OpenCustom,
         MenuItem::LoadGame => MenuButton::OpenGame,
+        MenuItem::LoadReplay => MenuButton::OpenReplay,
         MenuItem::Settings => MenuButton::OpenSettings,
         MenuItem::Editor => MenuButton::OpenEditor,
         MenuItem::Exit => MenuButton::Quit,
@@ -921,6 +922,7 @@ mod tests {
             MenuItem::Settings,
             MenuItem::RandomMap,
             MenuItem::LoadGame,
+            MenuItem::LoadReplay,
             MenuItem::Editor,
             MenuItem::Exit,
         ] {

@@ -371,6 +371,7 @@ pub enum MenuItem {
     /// `brandommap` — «Своя игра» (одиночная партия на случайной карте).
     RandomMap,
     LoadGame,
+    LoadReplay,
     /// `bsettings` — «Настройки».
     Settings,
     /// `beditor` — «Редактор».
@@ -1413,8 +1414,10 @@ pub struct Shortcuts {
     map_selection_keys: Vec<Key>,
 }
 
-/// Сколько шорткатов в списке движка: зашитые плюс по два на запись файла.
-const REGISTERED: usize = BUILTINS.len() + HOTKEYS_CFG.len() * 2;
+/// Дополнительная клавиша клиента для повтора. В hotkeys.cfg:208-242
+/// отдельной записи нет. Назначения из файла имеют приоритет.
+pub const REPLAY_SHORTCUT: &str = "Shift+P";
+const REGISTERED: usize = BUILTINS.len() + HOTKEYS_CFG.len() * 2 + 1;
 
 impl Default for Shortcuts {
     fn default() -> Self {
@@ -1626,7 +1629,14 @@ fn registered(overrides: Option<&Overrides>) -> impl DoubleEndedIterator<Item = 
             },
         ]
     });
-    builtins.chain(file)
+    let replay = Registered {
+        index: REGISTERED - 1,
+        name: Cow::Borrowed(REPLAY_SHORTCUT),
+        filter: Mods::ALL,
+        press: Press::Up,
+        ours: Some(Action::MainMenu(MenuItem::LoadReplay)),
+    };
+    builtins.chain([replay]).chain(file)
 }
 
 /// Один шорткат списка движка (`FUN_007701f0`, `cossacks.c:440492`): имя с

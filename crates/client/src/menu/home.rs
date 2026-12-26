@@ -21,26 +21,15 @@ impl Row {
     }
 }
 
-// Порядок действий — showmainmenu.inc:130-144. Нет кампаний и обучения,
-// строка bcredits закомментирована. Для отсутствующих экранов нет обработчика.
-const ITEMS: &[(&str, Option<MenuButton>, Row)] = &[
-    ("Сетевая игра", Some(MenuButton::OpenNetwork), Row::Network),
-    (
-        "Случайная карта",
-        Some(MenuButton::OpenCustom),
-        Row::StartGroup,
-    ),
-    ("Загрузить игру", Some(MenuButton::OpenGame), Row::Regular),
-    (
-        "Загрузить повтор",
-        Some(MenuButton::OpenReplay),
-        Row::Regular,
-    ),
-    ("Энциклопедия", None, Row::StartGroup),
-    ("Настройки", Some(MenuButton::OpenSettings), Row::Regular),
-    ("Мастерская модов", None, Row::Regular),
-    ("Редактор", Some(MenuButton::OpenEditor), Row::Regular),
-    ("Выход", Some(MenuButton::Quit), Row::Exit),
+// Порядок доступных действий — showmainmenu.inc:130-144.
+const ITEMS: &[(&str, MenuButton, Row)] = &[
+    ("Сетевая игра", MenuButton::OpenNetwork, Row::Network),
+    ("Случайная карта", MenuButton::OpenCustom, Row::StartGroup),
+    ("Загрузить игру", MenuButton::OpenGame, Row::Regular),
+    ("Загрузить повтор", MenuButton::OpenReplay, Row::Regular),
+    ("Настройки", MenuButton::OpenSettings, Row::StartGroup),
+    ("Редактор", MenuButton::OpenEditor, Row::Regular),
+    ("Выход", MenuButton::Quit, Row::Exit),
 ];
 
 const COLUMN: f32 = 290.;
@@ -160,7 +149,8 @@ pub(super) fn build(
                 left: percent((100. - size) / 2.),
                 top: percent((100. - size) / 2.),
                 align_items: AlignItems::Center,
-                overflow: Overflow::clip(),
+                // Bevy рассчитывает область отсечения до UiTransform.
+                // На 2× рамка окна сама ограничивает содержимое.
                 ..default()
             },
             BackgroundGradient::from(LinearGradient::to_bottom_right(vec![
@@ -177,7 +167,11 @@ pub(super) fn build(
                 height: percent(100),
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::Center,
-                overflow: Overflow::clip(),
+                overflow: if layout.scale == 1. {
+                    Overflow::clip()
+                } else {
+                    Overflow::visible()
+                },
                 ..default()
             })
             .with_children(|p| {
@@ -231,6 +225,9 @@ pub(super) fn build(
                 for &(name, action, kind) in ITEMS {
                     let (width, height) = kind.dimensions();
                     let mut row = p.spawn((
+                        Button,
+                        ui::UiButton,
+                        action,
                         Node {
                             width: px(width),
                             height: px(height),
@@ -239,21 +236,12 @@ pub(super) fn build(
                             align_items: AlignItems::Center,
                             ..default()
                         },
-                        BackgroundColor(if action.is_some() {
-                            ui::BTN_BG
-                        } else {
-                            ui::BTN_BG_DISABLED
-                        }),
+                        BackgroundColor(ui::BTN_BG),
                     ));
-                    if let Some(button) = action {
-                        row.insert((Button, ui::UiButton, button));
+                    let color = if action == MenuButton::OpenNetwork {
+                        Color::srgb(1., 0.9, 0.7)
                     } else {
-                        row.insert(ui::UiDisabled);
-                    }
-                    let color = match action {
-                        Some(MenuButton::OpenNetwork) => Color::srgb(1., 0.9, 0.7),
-                        Some(_) => widgets::BTN_LABEL_COLOR,
-                        None => Color::srgb(0.52, 0.55, 0.51),
+                        widgets::BTN_LABEL_COLOR
                     };
                     row.with_children(|p| {
                         if fonts.is_ready() {
