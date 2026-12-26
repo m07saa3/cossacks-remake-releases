@@ -70,6 +70,8 @@ pub struct Interp {
     pub prev: Vec<UnitView>,
     /// Состояние после последнего исполненного тика — что рисуем.
     pub curr: Vec<UnitView>,
+    /// Сетевая поправка на текущем отрезке, только у непрерывно идущих юнитов.
+    corrections: Vec<(f32, f32)>,
     /// Сглаженный yaw по слоту юнита (радианы).
     pub facing: Vec<f32>,
     /// Поза при расстановке до первого действия. Вне редактора вектор пуст.
@@ -87,6 +89,7 @@ impl Interp {
     /// prev = curr — телепорт без lerp, смертей не ищем (иначе весь догон
     /// высыпался бы горой трупов).
     pub fn resync(&mut self, snap: Vec<UnitView>) {
+        self.corrections.clear();
         self.palette_pose.clear();
         self.prev = snap.clone();
         self.curr = snap;
@@ -113,6 +116,16 @@ impl Interp {
     /// Из копии мира читаем только режим сессии и справочник классов.
     /// Переходы позы ведём по снимкам тиков, включая промежуточные при догоне.
     pub fn push_with_world(&mut self, snap: Vec<UnitView>, world: Option<&sim::World>) {
+        self.corrections.clear();
+        self.push_snapshot(snap, world);
+    }
+
+    pub fn push_paced(&mut self, snap: Vec<UnitView>, world: Option<&sim::World>) {
+        self.smooth_walk(&snap);
+        self.push_snapshot(snap, world);
+    }
+
+    fn push_snapshot(&mut self, snap: Vec<UnitView>, world: Option<&sim::World>) {
         std::mem::swap(&mut self.prev, &mut self.curr);
         self.curr = snap;
         self.sync_facing_len();
@@ -182,6 +195,35 @@ impl Interp {
         }
     }
 
+    /// Выравниваем входящую скорость по двум уже исполненным шагам.
+    /// Кубическая поправка затухает к концу отрезка, не меняя его концов.
+    /// Резкие повороты, остановки и смена состояния сохраняют обычный lerp.
+    fn smooth_walk(&mut self, next: &[UnitView]) {
+        self.corrections.clear();
+        for ((a, b), c) in self.prev.iter().zip(&self.curr).zip(next) {
+            let mut correction = (0.0, 0.0);
+            if [a, b, c].iter().all(|u| {
+                u.id == b.id
+                    && u.alive
+                    && !u.hidden
+                    && !u.birth
+                    && u.walking
+                    && u.strike_seq == b.strike_seq
+                    && !u.clip_after_strike
+            }) {
+                let dx = c.x - b.x;
+                let dy = c.y - b.y;
+                let ex = b.x - a.x - dx;
+                let ey = b.y - a.y - dy;
+                let change = ex * ex + ey * ey;
+                if change <= 0.25 * (dx * dx + dy * dy) && change <= 0.04 {
+                    correction = (ex, ey);
+                }
+            }
+            self.corrections.push(correction);
+        }
+    }
+
     fn sync_facing_len(&mut self) {
         if self.facing.len() < self.curr.len() {
             self.facing.resize(self.curr.len(), 0.0);
@@ -213,7 +255,13 @@ impl Interp {
                     return Some((c.x, c.y));
                 }
                 let a = alpha.clamp(0.0, 1.0);
-                Some((p.x + (c.x - p.x) * a, p.y + (c.y - p.y) * a))
+                let (mut x, mut y) = (p.x + (c.x - p.x) * a, p.y + (c.y - p.y) * a);
+                if let Some(&(dx, dy)) = self.corrections.get(i) {
+                    let weight = a * (1.0 - a) * (1.0 - a);
+                    x += weight * dx;
+                    y += weight * dy;
+                }
+                Some((x, y))
             }
             _ => Some((c.x, c.y)),
         }
@@ -400,6 +448,33 @@ mod tests {
     fn dead(mut u: UnitView) -> UnitView {
         u.alive = false;
         u
+    }
+
+    #[test]
+    fn pacing_small_walk_corrections_stop_at_discontinuities() {
+        let walking = |x| UnitView {
+            walking: true,
+            ..uv(0, 0, x, 2.0)
+        };
+        let mut it = Interp::new();
+        it.resync(vec![walking(0.0)]);
+        it.push_paced(vec![walking(0.4)], None);
+        it.push_paced(vec![walking(0.7)], None);
+        assert_eq!(it.pos(0, 0.0), Some((0.4, 2.0)));
+        assert_eq!(it.pos(0, 1.0), Some((0.7, 2.0)));
+        assert!((it.pos(0, 0.5).unwrap().0 - 0.5625).abs() < 0.0001);
+        it.push_paced(vec![walking(5.0)], None);
+        assert!((it.pos(0, 0.5).unwrap().0 - 2.85).abs() < 0.0001);
+        let mut attack = walking(5.3);
+        attack.strike_seq += 1;
+        it.push_paced(vec![attack], None);
+        assert_eq!(it.pos(0, 0.0), Some((5.3, 2.0)));
+        it.push_paced(vec![dead(attack)], None);
+        assert_eq!(it.pos(0, 0.5), None);
+        it.push_paced(vec![uv(0, 1, 8.0, 8.0)], None);
+        assert_eq!(it.pos(0, 0.0), Some((8.0, 8.0)));
+        it.resync(vec![walking(3.0)]);
+        assert_eq!(it.pos(0, 0.5), Some((3.0, 2.0)));
     }
 
     fn inside(mut u: UnitView) -> UnitView {

@@ -222,6 +222,8 @@ pub struct Game {
     /// пара `prev`/`curr` шагает по фазе рендера
     /// ([`logic::pacing::Pacer::render_step`]).
     pub tickbuf: VecDeque<Box<simthread::TickOut>>,
+    /// Видимые по свежему миру, но ещё не появившиеся на экране слоты.
+    waiting_for_view: Vec<usize>,
     pub side: Option<u8>,
     pub state: ClientState,
     /// Хост закрыл сессию. Итог игрока определяется только миром.
@@ -365,6 +367,7 @@ impl Game {
             winter: false,
             alpha: 0.0,
             tickbuf: VecDeque::new(),
+            waiting_for_view: Vec::new(),
             side: None,
             state: ClientState::Connecting,
             host_closed: false,
@@ -656,10 +659,10 @@ pub fn pump(
         net.mirror.tick_rate = rate;
     }
     let delta = world_delta(time.delta(), Some(net), host.as_deref());
-    game.world_time += delta;
-    let dt = delta.as_secs_f32();
-    game.anim.advance(dt);
-    game.particles.advance(dt);
+    let network = !net.is_replay()
+        && host
+            .as_ref()
+            .is_none_or(|h| h.0.mode() == crate::hostctl::HostMode::Multiplayer);
     game.cues.clear();
     // Флаг «ворота доделаны» кадровый, как в оригинале: гаснет в начале кадра,
     // взводится ниже сравнением счётчика свежей копии мира с прошлой (см.
@@ -706,19 +709,21 @@ pub fn pump(
     }
     probe.split("pump: прочее");
 
-    // Темп исполнения (M3): аккумулятор 50 мс остался В КАДРЕ, потому что он
-    // же считает фазу интерполяции `alpha` — а она обязана идти по часам
-    // кадра. Наружу уезжает только БЮДЖЕТ тиков; исполняет их поток.
+    // Бюджет зависит от очереди команд и времени кадра. На сетевой показ
+    // влияют только уже исполненные тики.
     if net.state() == ClientState::Live && !net.closed() {
-        let budget = net.tick_budget(&mut game.pacer, dt);
+        let budget = net.tick_budget(&mut game.pacer, delta.as_secs_f32());
         net.sim.add_budget(budget);
-    } else {
+    } else if !net.closed() {
         // Вне Live мир едет пачкой (догон, лечение снапшотом) — темп не
         // копим, интерполятору поток пришлёт `Resync`.
         game.pacer.reset();
+        game.tickbuf.clear();
     }
     probe.split("pump: сеть");
 
+    let mut received = false;
+    let mut resynced = false;
     for out in net.sim.drain() {
         match out {
             simthread::SimOut::Log(line) => game.push_log(line),
@@ -746,23 +751,45 @@ pub fn pump(
                 game.pacer.reset();
                 // Мир телепортировался — копить показ прежних тиков незачем.
                 game.tickbuf.clear();
+                resynced = true;
+                received = false;
             }
             // Снимок ПРИНЯТ, но ещё не показан: очередь разбирается ниже, по
             // фазе рендера. Разбор — `logic::pacing`, шапка модуля.
-            simthread::SimOut::Tick(t) => game.tickbuf.push_back(t),
+            simthread::SimOut::Tick(t) => {
+                game.tickbuf.push_back(t);
+                received = true;
+            }
         }
     }
 
-    // Шаг картинки: по одному снимку на каждые 50 мс фазы и не быстрее, чем
-    // снимки доезжают. Клапан переполнения — мягкий догон исполняет два тика
-    // за кадр, а фаза выпускает один: буфер длиннее
-    // [`logic::pacing::MAX_BUFFERED_TICKS`] разбирается без ожидания фазы,
-    // иначе картинка отстала бы от мира на всю его длину.
+    let paced = network && net.state() == ClientState::Live;
+    let waiting = network && !paced;
+    let dt = if paced {
+        game.pacer.advance_network(
+            if resynced {
+                0.0
+            } else {
+                delta.as_secs_f32() * 1000.0
+            },
+            game.tickbuf.len(),
+            received,
+            net.closed(),
+        ) / 1000.0
+    } else if waiting {
+        game.tickbuf.clear();
+        0.0
+    } else {
+        delta.as_secs_f32()
+    };
+    game.world_time += std::time::Duration::from_secs_f32(dt);
+    game.anim.advance(dt);
+    game.particles.advance(dt);
     let mut show: Vec<Box<simthread::TickOut>> = Vec::new();
     while game.pacer.render_step(!game.tickbuf.is_empty()) {
         show.extend(game.tickbuf.pop_front());
     }
-    while game.tickbuf.len() > logic::pacing::MAX_BUFFERED_TICKS {
+    while !paced && (net.closed() || game.tickbuf.len() > logic::pacing::MAX_BUFFERED_TICKS) {
         show.extend(game.tickbuf.pop_front());
     }
     let ground = |x, z| relief.as_ref().map_or(0.0, |r| r.y(x, z));
@@ -775,7 +802,11 @@ pub fn pump(
         probe.ticks += 1;
         probe.hash_tick |= t.tick.is_multiple_of(net::HASH_PERIOD);
         let first_new = game.interp.corpses.len();
-        game.interp.push_with_world(t.units, net.world());
+        if paced {
+            game.interp.push_paced(t.units, net.world());
+        } else {
+            game.interp.push_with_world(t.units, net.world());
+        }
         for corpse in &mut game.interp.corpses[first_new..] {
             let artillery = net
                 .world()
@@ -1003,7 +1034,45 @@ pub fn pump(
     game.side = net.side();
     game.lag = net.lag_ticks();
     game.rtt_ms = net.rtt_ms();
-    game.alpha = game.pacer.alpha();
+    if !waiting || resynced {
+        game.alpha = game.pacer.alpha();
+    }
+    if !fresh_world {
+        for i in game.waiting_for_view.drain(..) {
+            game.units[i].hidden = false;
+        }
+    }
+    game.waiting_for_view.clear();
+    if paced {
+        // Ввод проверяет владельца, поколение и доступность по свежему миру,
+        // а геометрию — по той же позиции, что и модель на экране.
+        for (i, u) in game.units.iter_mut().enumerate() {
+            if !u.alive || u.hidden {
+                continue;
+            }
+            let shown = game.interp.curr.get(i).filter(|c| c.id == u.id);
+            if let Some((c, (x, y))) = shown.zip(game.interp.pos(i, game.alpha)) {
+                // Звук шага и индикатор удара читают тот же показанный тик,
+                // что и аниматор. Приказы проверяются по текущему владельцу.
+                u.walking = c.walking;
+                u.strike_seq = c.strike_seq;
+                u.work_beat = c.work_beat;
+                u.hp_frac = c.hp_frac;
+                if (u.x, u.y) != (x, y) {
+                    if u.naval.surface().is_none() {
+                        let height = game.terrain.height(x, y) - game.terrain.height(u.x, u.y);
+                        u.pick_box.min.1 += height;
+                        u.pick_box.max.1 += height;
+                    }
+                    u.x = x;
+                    u.y = y;
+                }
+            } else {
+                u.hidden = true;
+                game.waiting_for_view.push(i);
+            }
+        }
+    }
 
     game.interp.update_facing(&game.squad_yaws, dt);
     if let Some(w) = net.world() {
@@ -1020,6 +1089,9 @@ pub fn pump(
     game.interp.age_corpses(dt);
     game.projs.age_bursts(dt);
 }
+
+#[cfg(test)]
+mod pacing_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

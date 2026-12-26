@@ -1,0 +1,953 @@
+use super::*;
+use client::logic::{anim::resolve_cycles, pick::Ray, select};
+use net::{ClientSession, HostMsg, HostSession};
+use sim::{snapshot::state_hash, Command, Map};
+use std::time::{Duration, Instant};
+
+struct Match {
+    app: App,
+    session: ClientSession,
+    host: HostSession,
+    pending: Vec<HostMsg>,
+    scout: sim::UnitId,
+}
+
+impl Match {
+    fn new(side: u8, rate: u32) -> Self {
+        let mut classes = sim::scenario::m1_classes();
+        classes[0].usage = sim::class::USAGE_PEASANT;
+        classes[0].weapon = None;
+        classes[0].speed = sim::Fx::from_num(8);
+        let mut world = sim::World::new(17, Map::open(256, 32), classes);
+        let scout = world.spawn(side, 0, Map::tile_center(4, 12));
+        world.spawn(1 - side, 0, Map::tile_center(230, 28));
+        world.start_match(&[0, 1]);
+        let mut m = Self::with_world(world, scout, side, rate);
+        m.net().send_commands(vec![Command::Move {
+            units: vec![scout],
+            goal: Map::tile_center(220, 12),
+            attack: false,
+            dir: sim::V2::new(sim::Fx::ONE, sim::Fx::ZERO),
+        }]);
+        m.transfer();
+        assert_eq!(m.host.replay().commands.len(), 0);
+        m
+    }
+
+    fn with_world(world: sim::World, scout: sim::UnitId, side: u8, rate: u32) -> Self {
+        let mut host = HostSession::new(world, vec![], default());
+        host.enable_lan_migration(rate, 0);
+        let mut session = ClientSession::new("test", Some(side));
+        host.on_connect(1);
+        session.on_connected();
+        for msg in session.drain_outbox() {
+            host.on_msg(1, msg);
+        }
+        host.advance(0);
+        for (_, msg) in host.drain_outbox() {
+            session.on_msg(msg);
+        }
+        session.poll(0);
+        assert_eq!(session.state(), ClientState::Live);
+        assert_eq!(session.tick_rate(), rate);
+        let sim = simthread::Shared::new();
+        sim.test_publish(&mut session, true);
+        let mut game = Game::new();
+        let cycles =
+            [("idle", 0, 9), ("walk", 10, 109), ("attack0", 110, 124)].map(|(name, start, end)| {
+                importer::AnimCycle {
+                    name: name.into(),
+                    start,
+                    end,
+                    kind: "morph".into(),
+                }
+            });
+        for class in 0..host.world().classes.len() {
+            game.anim
+                .install_class(class as u16, resolve_cycles("test", &cycles, 125, 30).0);
+        }
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .init_resource::<crate::perfprobe::FrameProbe>()
+            .insert_resource(crate::GameDirRes(None))
+            .insert_resource(game)
+            .insert_resource(NetRes {
+                name: "test".into(),
+                sim,
+                join: None,
+                world: None,
+                mirror: default(),
+            })
+            .add_systems(Update, pump);
+        app.update();
+        Self {
+            app,
+            session,
+            host,
+            pending: vec![],
+            scout,
+        }
+    }
+
+    fn net(&self) -> &NetRes {
+        self.app.world().resource()
+    }
+
+    fn game(&self) -> &Game {
+        self.app.world().resource()
+    }
+
+    fn transfer(&mut self) {
+        let commands = self.net().sim.take_test_commands();
+        self.session.send_commands(commands);
+        for msg in self.session.drain_outbox() {
+            self.host.on_msg(1, msg);
+        }
+    }
+
+    fn frame(&mut self, dt: Duration, head: u64, deliver: bool) -> u128 {
+        self.publish(head, deliver);
+        self.draw(dt)
+    }
+
+    fn publish(&mut self, head: u64, deliver: bool) {
+        self.host.advance(head * 50);
+        self.pending
+            .extend(self.host.drain_outbox().into_iter().map(|(_, msg)| msg));
+        if deliver {
+            for msg in self.pending.drain(..) {
+                self.session.on_msg(msg);
+            }
+        }
+        let sim = self.net().sim.clone();
+        let before = self.session.world().unwrap().tick;
+        sim.test_publish(&mut self.session, false);
+        assert!(self.session.world().unwrap().tick - before <= 2);
+        self.transfer();
+    }
+
+    fn draw(&mut self, dt: Duration) -> u128 {
+        self.app.world_mut().resource_mut::<Time>().advance_by(dt);
+        let start = Instant::now();
+        self.app.update();
+        start.elapsed().as_micros()
+    }
+}
+
+#[test]
+fn pacing_reset_disconnect_pause_and_first_resync() {
+    let mut m = Match::new(0, 28);
+    for frame in 1..=60 {
+        m.frame(Duration::from_millis(17), frame * 28 / 60, true);
+    }
+    let before = (
+        m.game().world_time,
+        m.game().alpha,
+        m.game().craters.display_tick(),
+    );
+    for _ in 0..5 {
+        m.draw(Duration::ZERO);
+    }
+    assert_eq!(
+        before,
+        (
+            m.game().world_time,
+            m.game().alpha,
+            m.game().craters.display_tick()
+        )
+    );
+    let sim = m.net().sim.clone();
+    m.session.on_disconnected();
+    sim.test_frame(&mut m.session);
+    m.draw(Duration::from_secs(1));
+    assert!(!m.game().pacer.network_active());
+    assert!(m.game().tickbuf.is_empty());
+    assert_eq!(before.0, m.game().world_time);
+    assert_eq!(before.1, m.game().alpha);
+    let mut restarted = Match::new(0, 14);
+    sim.test_publish(&mut restarted.session, true);
+    m.draw(Duration::from_millis(17));
+    assert_eq!(m.net().mirror.tick_rate, 14);
+    assert!(m.game().pacer.network_active());
+    assert_eq!(m.game().interp.prev, m.game().interp.curr);
+    assert_eq!(m.game().alpha, 1.0);
+    assert_eq!(m.game().craters.display_tick(), restarted.host.world().tick);
+}
+
+#[test]
+fn pacing_pick_tracks_class_box_at_shown_position() {
+    let mut m = Match::new(0, 28);
+    let bounds = logic::pick::HitBox {
+        min: (-0.35, 0.1, -0.35),
+        max: (0.35, 0.6, 0.35),
+    };
+    m.app.world_mut().resource_mut::<Game>().pick_boxes[0] = bounds;
+    for frame in 1..=60 {
+        m.frame(Duration::from_millis(17), frame * 28 / 60, true);
+    }
+    let game = m.game();
+    let pos = game.interp.pos(0, game.alpha).unwrap();
+    assert_eq!(game.units[0].pick_box, bounds);
+    assert!(
+        m.net()
+            .world()
+            .unwrap()
+            .unit(m.scout)
+            .unwrap()
+            .pos
+            .x
+            .to_num::<f32>()
+            > pos.0 + 0.1
+    );
+    let edge = Ray::vertical((pos.0 - 0.30, pos.1));
+    assert_eq!(select::click_pick_own(&game.units, 0, edge), Some(m.scout));
+    let outside = Ray::vertical((pos.0 - 0.36, pos.1));
+    assert_eq!(select::click_pick_own(&game.units, 0, outside), None);
+}
+
+#[test]
+fn pacing_manual_pause_and_menu_follow_host_mode() {
+    use crate::hostctl::{HostGuard, HostMode};
+    use std::sync::atomic::Ordering;
+
+    for mode in [HostMode::Solo, HostMode::Multiplayer] {
+        let mut m = Match::new(0, 20);
+        let paused = crate::hostctl::tests::install(&mut m.app, mode);
+        m.net().sim.clone().test_publish(&mut m.session, true);
+        m.app
+            .init_resource::<crate::pause::PauseRes>()
+            .init_resource::<crate::hud::BannerRes>()
+            .init_resource::<crate::stats_flow::StatsFlow>()
+            .add_systems(PreUpdate, crate::pause::sim_pause);
+        for frame in 1..=60 {
+            m.frame(Duration::from_millis(17), frame / 3, true);
+        }
+        let solo = mode == HostMode::Solo;
+        assert_eq!(m.game().pacer.network_active(), !solo);
+        let before = (
+            m.game().world_time,
+            m.game().alpha,
+            m.game().craters.display_tick(),
+        );
+        m.app
+            .world_mut()
+            .resource_mut::<HostGuard>()
+            .0
+            .toggle_manual_pause();
+        m.frame(Duration::from_millis(300), 20, true);
+        assert_eq!(paused.load(Ordering::Relaxed), solo);
+        let settled = (
+            m.game().world_time,
+            m.game().alpha,
+            m.game().craters.display_tick(),
+        );
+        if solo {
+            // Бюджет предыдущего кадра уже выдан: снимок приходит при
+            // включении паузы. Позиция на шкале показа сохраняется.
+            assert_eq!(settled.0, before.0);
+            assert_eq!(settled.2, before.2 + 1);
+            assert!((settled.1 - 0.06).abs() < 0.001);
+        }
+        m.app
+            .world_mut()
+            .resource_mut::<crate::pause::PauseRes>()
+            .open = true;
+        m.app
+            .world_mut()
+            .resource_mut::<HostGuard>()
+            .0
+            .toggle_manual_pause();
+        m.frame(Duration::from_millis(300), if solo { 20 } else { 26 }, true);
+        assert_eq!(paused.load(Ordering::Relaxed), solo);
+        if solo {
+            assert_eq!(
+                settled,
+                (
+                    m.game().world_time,
+                    m.game().alpha,
+                    m.game().craters.display_tick()
+                )
+            );
+        } else {
+            assert!(m.game().world_time > before.0);
+        }
+        m.app
+            .world_mut()
+            .resource_mut::<crate::pause::PauseRes>()
+            .open = false;
+        let resume_head = if solo { 20 } else { 26 };
+        m.frame(Duration::from_millis(17), resume_head, true);
+        assert!(!paused.load(Ordering::Relaxed));
+        if solo {
+            assert!(
+                (m.game().world_time - before.0).abs_diff(Duration::from_millis(17))
+                    < Duration::from_micros(1)
+            );
+        }
+        for frame in 1..=60 {
+            m.frame(Duration::from_millis(17), resume_head + frame / 3, true);
+        }
+        for _ in 0..30 {
+            m.frame(Duration::from_millis(17), resume_head + 20, true);
+        }
+        assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+        assert_eq!(
+            state_hash(m.session.world().unwrap()),
+            state_hash(m.host.world())
+        );
+    }
+}
+
+#[test]
+fn pacing_long_frame_has_no_time_debt() {
+    let mut m = Match::new(1, 28);
+    for frame in 1..=60 {
+        m.frame(Duration::from_millis(17), frame * 28 / 60, true);
+    }
+    let before = m.game().world_time;
+    m.frame(Duration::from_millis(300), 34, true);
+    assert!(m.game().world_time - before <= Duration::from_millis(118));
+    for frame in 1..=120 {
+        m.frame(Duration::from_millis(17), 34 + frame * 28 / 60, true);
+    }
+    for _ in 0..60 {
+        m.frame(Duration::from_millis(17), 90, true);
+    }
+    assert!(m.game().tickbuf.is_empty());
+    assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+    assert_eq!(m.game().alpha, 1.0);
+    assert_eq!(
+        m.app
+            .world()
+            .resource::<crate::perfprobe::FrameProbe>()
+            .ticks as u64,
+        m.host.world().tick - 1
+    );
+    assert_eq!(
+        state_hash(m.session.world().unwrap()),
+        state_hash(m.host.world())
+    );
+}
+
+#[test]
+fn pacing_long_frame_delivers_strike_and_impact_once() {
+    use logic::soundgrid::Cue;
+    use sim::scenario::{CLASS_ARCHER, CLASS_DRUMMER, CLASS_PIKEMAN};
+    let mut world = sim::World::new(17, Map::open(64, 64), sim::scenario::m1_classes());
+    world.set_resources(0, [1000; sim::NUM_RESOURCES]);
+    let pike = world.spawn(0, CLASS_PIKEMAN, Map::tile_center(10, 10));
+    let archer = world.spawn(0, CLASS_ARCHER, Map::tile_center(10, 30));
+    world.spawn(1, CLASS_DRUMMER, Map::tile_center(11, 10));
+    world.spawn(1, CLASS_DRUMMER, Map::tile_center(20, 30));
+    world.start_match(&[0, 1]);
+    let mut m = Match::with_world(world, pike, 0, 28);
+    let mut shots = 0;
+    let mut strikes = 0;
+    let mut bursts = 0;
+    let mut impacts = 0;
+    let mut long_frames = 0;
+    for frame in 1..=30 {
+        let before = m.game().craters.display_tick();
+        let previous = m.game().world_time;
+        let long = matches!(frame, 9 | 22);
+        // Перед длинным кадром приходит пачка. Два снимка за один
+        // проход pump должны сохранить и события промежуточного тика.
+        let head = match frame {
+            1..=6 => frame,
+            7..=20 => frame + 6,
+            _ => frame + 12,
+        };
+        m.frame(
+            Duration::from_millis(if long { 300 } else { 36 }),
+            head,
+            true,
+        );
+        let game = m.game();
+        let shown = game.craters.display_tick();
+        let cues = &game.cues;
+        let count = |cue| cues.iter().filter(|c| c.cue == cue).count();
+        let hits = count(Cue::Pike);
+        let arrows = count(Cue::Arrow);
+        let landed = count(Cue::ArrowImpact);
+        let effects = game.projs.bursts.iter().filter(|b| b.key >= bursts).count();
+        if long {
+            assert!(game.world_time - previous <= Duration::from_millis(118));
+            long_frames += usize::from(hits + landed > 0);
+        }
+        if hits + arrows + landed > 0 || long {
+            println!("head={head} shown={before}..{shown} long={long} pike={hits} arrows={arrows} impacts={landed} effects={effects}");
+        }
+        if hits > 0 {
+            assert_eq!(
+                game.anim
+                    .sample(pike.index as usize, CLASS_PIKEMAN)
+                    .unwrap()
+                    .start,
+                110
+            );
+        }
+        if arrows > 0 {
+            assert_eq!(
+                game.anim
+                    .sample(archer.index as usize, CLASS_ARCHER)
+                    .unwrap()
+                    .start,
+                110
+            );
+        }
+        strikes += hits;
+        shots += arrows;
+        impacts += landed;
+        bursts += effects as u64;
+    }
+    assert_eq!(
+        (strikes, shots, impacts, bursts, long_frames),
+        (2, 1, 1, 1, 2)
+    );
+    for _ in 0..30 {
+        m.frame(Duration::from_millis(17), 42, true);
+        strikes += m.game().cues.iter().filter(|c| c.cue == Cue::Pike).count();
+        assert!(m.game().cues.iter().all(|c| c.cue == Cue::Pike));
+    }
+    assert_eq!(
+        strikes,
+        usize::from(m.host.world().unit(pike).unwrap().strike_seq)
+    );
+    assert_eq!(strikes, 3);
+    assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+    assert_eq!(
+        state_hash(m.session.world().unwrap()),
+        state_hash(m.host.world())
+    );
+}
+
+#[test]
+fn pacing_closing_delivers_all_ticks_and_death_once() {
+    let mut m = Match::new(0, 20);
+    for frame in 1..=60 {
+        m.frame(Duration::from_millis(17), frame / 3, true);
+    }
+    let before = m.game().craters.display_tick();
+    let shown = m
+        .app
+        .world()
+        .resource::<crate::perfprobe::FrameProbe>()
+        .ticks;
+    m.host.on_msg(
+        1,
+        net::ClientMsg::Commands {
+            cmds: vec![Command::Demolish {
+                owner: 0,
+                units: vec![m.scout],
+                buildings: vec![],
+            }],
+        },
+    );
+    m.host.advance(23 * 50);
+    for (_, msg) in m.host.drain_outbox() {
+        m.session.on_msg(msg);
+    }
+    let sim = m.net().sim.clone();
+    sim.test_close(
+        &mut m.session,
+        HostMsg::Closing {
+            tick: m.host.world().tick,
+            hash: state_hash(m.host.world()),
+            replay: false,
+        },
+    );
+    m.draw(Duration::ZERO);
+    assert!(m.net().closed());
+    assert_eq!(
+        state_hash(m.session.world().unwrap()),
+        state_hash(m.host.world())
+    );
+    assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+    assert_eq!(m.game().alpha, 1.0);
+    assert_eq!(
+        m.app
+            .world()
+            .resource::<crate::perfprobe::FrameProbe>()
+            .ticks
+            - shown,
+        (m.host.world().tick - before) as u32
+    );
+    assert!(m.game().tickbuf.is_empty());
+    let cues = m.game().cues.len();
+    assert_eq!(cues, 1);
+    assert_eq!(m.game().cues[0].cue, logic::soundgrid::Cue::DeathInf);
+    m.draw(Duration::from_millis(17));
+    assert!(m.game().cues.is_empty());
+    assert_eq!(m.game().alpha, 1.0);
+    println!(
+        "closing from {before} to {} with {cues} cues",
+        m.host.world().tick
+    );
+}
+
+#[test]
+fn pacing_cost_of_steps_snapshots_and_hashes() {
+    use std::hint::black_box;
+    for count in [225, 1000] {
+        let replay = sim::scenario::battle(count, 100, 1);
+        let mut w = replay.world();
+        let mut timings = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let commands = replay
+            .commands
+            .iter()
+            .take_while(|(t, _)| *t == 0)
+            .map(|(_, cmd)| cmd.clone())
+            .collect::<Vec<_>>();
+        w.step(&commands);
+        for _ in 0..32 {
+            let start = Instant::now();
+            w.step(&[]);
+            timings[0].push(start.elapsed().as_micros());
+            let start = Instant::now();
+            black_box(simthread::snapshot(&w));
+            timings[1].push(start.elapsed().as_micros());
+            let start = Instant::now();
+            black_box(w.view_clone());
+            timings[2].push(start.elapsed().as_micros());
+            let start = Instant::now();
+            black_box(state_hash(&w));
+            timings[3].push(start.elapsed().as_micros());
+        }
+        let median = timings.map(|mut v| {
+            v.sort_unstable();
+            v[16]
+        });
+        println!(
+            "units={} median us step/snapshot/view_clone/hash {median:?}",
+            count * 2
+        );
+    }
+}
+
+#[test]
+fn pacing_active_battle_with_command_batches_and_hashes() {
+    use logic::soundgrid::Cue;
+    use sim::scenario::CLASS_ARCHER;
+    for per_side in [225, 1000] {
+        let mut world = sim::World::new(17, Map::open(96, 80), sim::scenario::m1_classes());
+        let mut archers = Vec::new();
+        for side in 0..=1 {
+            world.set_resources(side, [100_000; sim::NUM_RESOURCES]);
+            for i in 0..per_side {
+                let pos = Map::tile_center(8 + i % 20 + i32::from(side) * 30, 8 + i / 20);
+                let id = world.spawn(side, CLASS_ARCHER, pos);
+                if side == 0 {
+                    archers.push(id);
+                }
+            }
+        }
+        world.start_match(&[0, 1]);
+        let mut m = Match::with_world(world, archers[0], 0, 28);
+        let mut publish = Vec::new();
+        let mut draw = Vec::new();
+        let mut hashes = Vec::new();
+        let mut batches = Vec::new();
+        let mut shots = 0;
+        let mut impacts = 0;
+        let mut max_queue = 0;
+        for frame in 1..=240 {
+            let head = frame * 28 / 60;
+            let before = m.session.world().unwrap().tick;
+            let next = m.host.world().tick;
+            let batch = head >= next && (next + 1).is_multiple_of(8);
+            if batch {
+                m.net().send_commands(
+                    archers
+                        .iter()
+                        .map(|id| Command::StandGround {
+                            units: vec![*id],
+                            on: true,
+                        })
+                        .collect(),
+                );
+                m.transfer();
+            }
+            let start = Instant::now();
+            m.publish(head, true);
+            let cost = start.elapsed().as_micros();
+            let after = m.session.world().unwrap().tick;
+            if after != before {
+                publish.push(cost);
+                if after.is_multiple_of(net::HASH_PERIOD) {
+                    hashes.push(cost);
+                    assert_eq!(
+                        state_hash(m.session.world().unwrap()),
+                        state_hash(m.host.world())
+                    );
+                }
+            }
+            if batch {
+                batches.push(cost);
+            }
+            draw.push(m.draw(Duration::from_secs_f64(1.0 / 60.0)));
+            max_queue = max_queue.max(m.game().tickbuf.len());
+            for event in &m.game().cues {
+                match event.cue {
+                    Cue::Arrow => shots += 1,
+                    Cue::ArrowImpact => impacts += 1,
+                    _ => (),
+                }
+            }
+        }
+        for _ in 0..10 {
+            m.frame(Duration::from_millis(17), 112, true);
+        }
+        assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(batches.len(), 14);
+        assert!(shots > 0 && impacts > 0);
+        assert_eq!(
+            state_hash(m.session.world().unwrap()),
+            state_hash(m.host.world())
+        );
+        let stats = |mut samples: Vec<u128>| {
+            samples.sort_unstable();
+            [
+                samples[samples.len() / 2],
+                samples[samples.len() * 95 / 100],
+            ]
+        };
+        println!("battle units={} shots={shots} impacts={impacts} max_queue={max_queue} us median/p95 publish={:?} batch={:?} hash={:?} pump={:?}",
+            per_side * 2, stats(publish), stats(batches), stats(hashes), stats(draw));
+    }
+}
+
+#[derive(Default)]
+struct Sample {
+    stops: usize,
+    longest: f32,
+    stop: f32,
+    max_step: f32,
+    max_change: f32,
+    speed: f32,
+    delay: Vec<f32>,
+    max_queue: usize,
+    missed: usize,
+    walk_error: f32,
+    cost: Vec<u128>,
+}
+
+fn run(side: u8, rate: u32, fps: u32, gap: u32, repeat: bool) -> Sample {
+    let mut m = Match::new(side, rate);
+    let mut sample = Sample::default();
+    let mut last = m.game().units[0].x;
+    let mut phase = 0.0;
+    let mut time = Duration::ZERO;
+    for frame in 1..=fps * 12 {
+        let now = Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
+        let dt = now - time;
+        time = now;
+        let ms = now.as_millis() as u32;
+        let hold = ms >= 2000 && ms < if repeat { 8000 } else { 3000 } && ms % 1000 < gap;
+        let head = u64::from(frame * rate / fps);
+        let cost = m.frame(dt, head, !hold);
+        let game = m.game();
+        let pos = game.interp.pos(0, game.alpha).unwrap();
+        let walk = game.anim.sample(0, 0).unwrap();
+        let step = (pos.0 - last) / 0.4;
+        assert!(step >= -0.0001);
+        if ms >= 1000 {
+            let speed = step / (dt.as_secs_f32() * rate as f32);
+            if step < 0.0001 {
+                sample.stops += 1;
+                sample.stop += dt.as_secs_f32() * 1000.0;
+                sample.longest = sample.longest.max(sample.stop);
+            } else {
+                sample.stop = 0.0;
+            }
+            sample.max_step = sample.max_step.max(step);
+            if !sample.delay.is_empty() {
+                sample.max_change = sample.max_change.max((speed - sample.speed).abs());
+            }
+            sample.speed = speed;
+            sample.delay.push(
+                (m.net()
+                    .world()
+                    .unwrap()
+                    .unit(m.scout)
+                    .unwrap()
+                    .pos
+                    .x
+                    .to_num::<f32>()
+                    - pos.0)
+                    / 0.4,
+            );
+            sample.max_queue = sample.max_queue.max(game.tickbuf.len());
+            sample.missed += usize::from(
+                select::click_target(&game.units, &[], side, Ray::vertical(pos))
+                    != Some(select::ClickTarget::Unit(m.scout)),
+            );
+            assert_eq!(walk.start, 10);
+            let frames = (walk.phase - phase).rem_euclid(100.0);
+            sample.walk_error = sample.walk_error.max((frames - step * 1.5).abs());
+            sample.cost.push(cost);
+        }
+        last = pos.0;
+        phase = walk.phase;
+    }
+    let final_delay = sample.delay.last().copied().unwrap();
+    for _ in 0..fps {
+        m.frame(
+            Duration::from_secs_f64(1.0 / f64::from(fps)),
+            u64::from(rate * 12),
+            true,
+        );
+    }
+    assert_eq!(
+        state_hash(m.host.world()),
+        state_hash(m.session.world().unwrap())
+    );
+    assert_eq!(m.host.replay().commands.len(), 1);
+    assert!(
+        final_delay < 2.1,
+        "задержка после выравнивания {final_delay}"
+    );
+    assert!(m.game().tickbuf.is_empty());
+    assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+    assert_eq!(m.game().alpha, 1.0);
+    sample.delay.sort_by(f32::total_cmp);
+    sample.cost.sort_unstable();
+    sample
+}
+
+#[test]
+fn pacing_matrix() {
+    for rate in [14, 20, 28] {
+        for fps in [20, 60, 120] {
+            for (side, gap, repeat) in [(0, 0, false), (0, 130, false), (1, 150, true)] {
+                let s = run(side, rate, fps, gap, repeat);
+                assert_eq!(s.missed, 0);
+                assert!(s.walk_error < 0.005);
+                assert!(s.max_queue <= logic::pacing::NETWORK_BUFFER);
+                assert!(s.max_step <= 1.2 * rate as f32 / fps as f32);
+                if gap == 0 {
+                    assert_eq!(s.stops, 0);
+                    assert!(s.max_change < 0.05);
+                } else {
+                    assert!(s.longest < gap as f32);
+                    assert!(s.stops as f32 * 1000.0 / fps as f32 <= s.longest + 0.1);
+                }
+                println!("{rate}/{fps} {side} {gap} stops={} longest={:.1} step={:.2} change={:.2} lag={:.2}/{:.2} q={} miss={} walk={:.2} cost={}/{}",
+                    s.stops, s.longest, s.max_step, s.max_change, s.delay[s.delay.len()/2], s.delay.last().unwrap(), s.max_queue, s.missed, s.walk_error, s.cost[s.cost.len()/2], s.cost[s.cost.len()*95/100]);
+            }
+        }
+    }
+}
+
+#[test]
+fn pacing_hud_delivery() {
+    let mut m = Match::new(1, 28);
+    let mut index = 1;
+    let mut last = 0;
+    let mut previous = 0;
+    let mut pos = m.game().units[0].x;
+    let mut max = 0.0_f32;
+    let mut stops = 0;
+    let mut delay = Vec::new();
+    let mut longest = 0;
+    let mut stopped = 0;
+    let mut speed = 0.0_f32;
+    let mut change = 0.0_f32;
+    let mut queue = 0;
+    for frame in 1..=281 {
+        let now = frame * 1_000_000 / 60;
+        let dt = now - previous;
+        previous = now;
+        let mut head = last;
+        while index < HUD.len() && HUD[index].0 <= now {
+            head = HUD[index].1;
+            index += 1;
+        }
+        m.host.advance(head * 50);
+        for (_, msg) in m.host.drain_outbox() {
+            m.session.on_msg(msg);
+        }
+        let sim = m.net().sim.clone();
+        sim.test_ready(&mut m.session, (head - last) as u32);
+        m.transfer();
+        last = head;
+        m.app
+            .world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_micros(dt));
+        m.app.update();
+        let game = m.game();
+        let new = game.interp.pos(0, game.alpha).unwrap().0;
+        let step = (new - pos) / 0.4;
+        assert!(step >= 0.0);
+        pos = new;
+        if now < 200_000 {
+            continue;
+        }
+        let v = step * 1_000_000.0 / (dt as f32 * 28.0);
+        change = change.max((speed - v).abs());
+        speed = v;
+        max = max.max(step);
+        queue = queue.max(game.tickbuf.len());
+        if step == 0.0 {
+            stops += 1;
+            stopped += dt;
+            longest = longest.max(stopped);
+        } else {
+            stopped = 0;
+        }
+        delay.push(
+            (m.net()
+                .world()
+                .unwrap()
+                .unit(m.scout)
+                .unwrap()
+                .pos
+                .x
+                .to_num::<f32>()
+                - pos)
+                / 0.4,
+        );
+    }
+    delay.sort_by(f32::total_cmp);
+    println!("HUD stops={stops} longest={longest}us step={max:.2} change={change:.2} lag={:.2}/{:.2} q={queue}",delay[delay.len()/2],delay.last().unwrap());
+    assert_eq!(index, HUD.len());
+    assert!(max <= 0.56 && longest < 133_000);
+    assert_eq!(
+        state_hash(m.host.world()),
+        state_hash(m.session.world().unwrap())
+    );
+}
+
+// Время от начала в мкс и смещение тика относительно 9974.
+const HUD: &[(u64, u64)] = &[
+    (0, 0),
+    (39504, 1),
+    (72707, 2),
+    (106181, 3),
+    (139696, 4),
+    (181115, 5),
+    (214510, 5),
+    (247885, 7),
+    (297969, 8),
+    (339552, 9),
+    (373316, 9),
+    (422997, 11),
+    (456276, 11),
+    (489731, 11),
+    (522964, 11),
+    (556186, 11),
+    (589931, 13),
+    (622966, 13),
+    (664795, 15),
+    (698009, 15),
+    (731264, 17),
+    (764349, 17),
+    (806397, 19),
+    (840942, 19),
+    (889756, 21),
+    (931225, 21),
+    (964489, 23),
+    (997946, 23),
+    (1047912, 25),
+    (1081260, 25),
+    (1114724, 27),
+    (1147901, 27),
+    (1181175, 29),
+    (1214516, 29),
+    (1248098, 31),
+    (1297982, 31),
+    (1339509, 33),
+    (1372958, 33),
+    (1422900, 35),
+    (1456546, 35),
+    (1489513, 37),
+    (1522647, 37),
+    (1556280, 39),
+    (1589625, 39),
+    (1622954, 41),
+    (1672926, 41),
+    (1706344, 43),
+    (1739554, 43),
+    (1772893, 45),
+    (1806270, 45),
+    (1839692, 47),
+    (1872963, 50),
+    (1914863, 51),
+    (1948128, 52),
+    (1981331, 53),
+    (2022673, 54),
+    (2056388, 55),
+    (2091026, 56),
+    (2139724, 57),
+    (2181158, 58),
+    (2214559, 59),
+    (2248091, 60),
+    (2298159, 62),
+    (2331582, 62),
+    (2364833, 63),
+    (2398234, 64),
+    (2431464, 65),
+    (2464667, 66),
+    (2497896, 67),
+    (2548104, 69),
+    (2590141, 69),
+    (2622835, 70),
+    (2673047, 72),
+    (2706270, 72),
+    (2739633, 73),
+    (2773025, 75),
+    (2806486, 75),
+    (2839836, 77),
+    (2872974, 77),
+    (2922964, 77),
+    (2956281, 80),
+    (2989646, 81),
+    (3024012, 81),
+    (3056252, 82),
+    (3089466, 83),
+    (3122918, 84),
+    (3164658, 86),
+    (3197883, 86),
+    (3231240, 88),
+    (3264700, 88),
+    (3306563, 91),
+    (3339629, 92),
+    (3373014, 93),
+    (3423043, 94),
+    (3456369, 95),
+    (3489742, 96),
+    (3523234, 97),
+    (3556444, 97),
+    (3590758, 99),
+    (3622924, 99),
+    (3672900, 101),
+    (3706512, 101),
+    (3739519, 103),
+    (3773060, 103),
+    (3806403, 105),
+    (3839697, 105),
+    (3873137, 106),
+    (3923012, 108),
+    (3956210, 109),
+    (3989653, 110),
+    (4023006, 111),
+    (4056231, 112),
+    (4089558, 113),
+    (4122975, 115),
+    (4173734, 116),
+    (4206184, 117),
+    (4239641, 118),
+    (4273327, 119),
+    (4306274, 120),
+    (4339719, 121),
+    (4373226, 122),
+    (4422992, 123),
+    (4456259, 124),
+    (4489595, 125),
+    (4522932, 126),
+    (4556411, 126),
+    (4589804, 128),
+    (4622873, 128),
+    (4673185, 129),
+];

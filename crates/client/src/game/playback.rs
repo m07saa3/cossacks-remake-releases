@@ -210,6 +210,7 @@ mod tests {
             .add_systems(Update, pump);
         app.update();
         assert_eq!(app.world().resource::<Game>().tick, Some(0));
+        assert!(!app.world().resource::<Game>().pacer.network_active());
         app
     }
 

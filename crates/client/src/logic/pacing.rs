@@ -32,9 +32,9 @@
 //!   Данных нет — `alpha` держится на 1 (стоп-кадр на `curr`), и картинка
 //!   ждёт, но НЕ едет назад.
 //!
-//! Задержка потока в один кадр съедается сама: фаза отстаёт от темпа ровно
-//! на неё, поэтому в установившемся режиме шаг рендера всегда находит
-//! готовый снимок.
+//! В сетевом Live фаза идёт по отдельным часам показа. Запас измеряется
+//! в исполненных тиках, а паузы доставки — между приходами снимков.
+//! Бюджет по-прежнему зависит только от кадрового времени и очереди команд.
 
 /// Миллисекунд на тик симуляции (20 Гц).
 pub const TICK_MS: f32 = 1000.0 / sim::TICK_RATE as f32;
@@ -48,6 +48,19 @@ pub const SOFT_LAG: u64 = 3;
 /// картинка отстала бы от мира на всю его длину.
 pub const MAX_BUFFERED_TICKS: usize = SOFT_LAG as usize;
 
+/// Четыре тика запаса и два пакета догона. В измеренном профиле HUD
+/// на 60 FPS очередь достигала семи, а при лимите шесть — скачок в два тика.
+pub const NETWORK_BUFFER: usize = 8;
+
+#[derive(Debug)]
+struct NetworkClock {
+    /// Игровые тики с последнего принятого снимка, без времени паузы.
+    gap: f32,
+    reserve: f32,
+    hold: f32,
+    speed: f32,
+}
+
 /// Потолок долга фазы при голоде и вклада одного спайка кадра: два тика.
 /// При наличии снимков дробный остаток предыдущего кадра сохраняется.
 const PHASE_CAP_MS: f32 = 2.0 * TICK_MS;
@@ -60,6 +73,7 @@ pub struct Pacer {
     accum_ms: f32,
     /// Фаза рендера: тратится приходом снимка ([`Pacer::render_step`]).
     phase_ms: f32,
+    network: Option<NetworkClock>,
 }
 
 impl Pacer {
@@ -71,6 +85,67 @@ impl Pacer {
     pub fn reset(&mut self) {
         self.accum_ms = 0.0;
         self.phase_ms = 0.0;
+        self.network = None;
+    }
+
+    pub fn network_active(&self) -> bool {
+        self.network.is_some()
+    }
+
+    /// Длительность показанного отрезка в игровых мс. Перед вызовом кадр
+    /// уже принял снимки. После него render_step списывает целые интервалы.
+    pub fn advance_network(
+        &mut self,
+        dt_ms: f32,
+        queued: usize,
+        received: bool,
+        finished: bool,
+    ) -> f32 {
+        let clock = self.network.get_or_insert_with(|| {
+            // После Resync prev == curr. Первый интервал начинается с
+            // текущего снимка, а не за тик до него.
+            self.phase_ms = TICK_MS;
+            NetworkClock {
+                gap: 0.0,
+                reserve: 0.0,
+                hold: 0.0,
+                speed: 1.0,
+            }
+        });
+        let dt = dt_ms / TICK_MS;
+        let ahead = queued as f32 + 1.0 - self.phase_ms / TICK_MS;
+        if finished {
+            self.phase_ms = (queued as f32 + 1.0) * TICK_MS;
+            return ahead * TICK_MS;
+        }
+        if dt == 0.0 {
+            return 0.0;
+        }
+        clock.gap += dt;
+        clock.hold = (clock.hold - dt).max(0.0);
+        if received {
+            // Один тик плюс квантование кадром — обычная доставка.
+            // Долгий кадр сам по себе не считается сетевой паузой.
+            if clock.gap > 1.5 + dt {
+                clock.reserve = clock.reserve.max((clock.gap - 0.5).min(4.0));
+                clock.hold = 24.0;
+            }
+            clock.gap = 0.0;
+        }
+        if clock.hold == 0.0 {
+            clock.reserve = (clock.reserve - dt / 20.0).max(0.0);
+        }
+        // Половина тика покрывает обычное ожидание, ещё полкадра —
+        // дискретную доставку. На редких кадрах запас ограничен одним тиком.
+        let base = (0.5 + dt * 0.5).min(1.0);
+        let error = ahead - dt - base - clock.reserve;
+        let target = 1.0 + (error * 0.13).clamp(-0.30, 0.18);
+        clock.speed += (target - clock.speed) * (dt / 3.0).min(1.0);
+        let step = (dt.min(2.0) * clock.speed)
+            .max((queued.saturating_sub(NETWORK_BUFFER)) as f32)
+            .min(ahead);
+        self.phase_ms += step * TICK_MS;
+        step * TICK_MS
     }
 
     /// Прошло `dt_ms`, в очереди `queue` готовых тиков — сколько исполнять.
@@ -79,7 +154,9 @@ impl Pacer {
     pub fn budget(&mut self, dt_ms: f32, queue: u64) -> u32 {
         let dt = dt_ms.max(0.0);
         self.accum_ms += dt;
-        self.phase_ms += dt.min(PHASE_CAP_MS);
+        if self.network.is_none() {
+            self.phase_ms += dt.min(PHASE_CAP_MS);
+        }
         if queue == 0 {
             // Голод: исполнять нечего, alpha упирается в 1 (стоп-кадр).
             self.accum_ms = self.accum_ms.min(TICK_MS);

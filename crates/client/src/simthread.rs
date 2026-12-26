@@ -254,6 +254,36 @@ impl Shared {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_ready(&self, session: &mut ClientSession, count: u32) {
+        self.budget.store(count, Ordering::Relaxed);
+        self.test_publish(session, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_publish(&self, session: &mut ClientSession, resync: bool) {
+        let mut out = lock(&self.inbox);
+        let mut dirty = resync;
+        if resync {
+            out.push_back(SimOut::Resync(Box::new(snapshot(session.world().unwrap()))));
+        }
+        let mut ticks = Vec::new();
+        dirty |= self
+            .publish_ticks(
+                session,
+                self.budget.swap(0, Ordering::Relaxed),
+                0,
+                &mut ticks,
+            )
+            .is_some();
+        out.extend(ticks);
+        if dirty {
+            self.test_frame(session);
+        } else {
+            lock(&self.frame).mirror = Mirror::from_session(session, 0.0);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_frame(&self, session: &mut ClientSession) {
         if session.closed() {
             self.finish_replay(None, session.take_final_replay().map(Arc::new));
@@ -351,6 +381,52 @@ impl Shared {
         SimOut::Tick(Box::new(tick))
     }
 
+    /// Несколько тиков за один оборот всё равно дают отдельные снимки.
+    fn publish_ticks(
+        &self,
+        session: &mut ClientSession,
+        budget: u32,
+        now_ms: u64,
+        out: &mut Vec<SimOut>,
+    ) -> Option<u64> {
+        if session.state() != ClientState::Live || session.closed() || session.closing() {
+            return None;
+        }
+        let mut last = None;
+        for _ in 0..budget {
+            let launches = session.world().map(balloon::pending).unwrap_or_default();
+            let (events, executed) = session.poll_paced(now_ms, 1);
+            out.extend(events.into_iter().map(SimOut::Event));
+            if executed == 0 {
+                break;
+            }
+            let w = session.world()?;
+            out.push(self.completed_tick(w, launches));
+            last = Some(w.tick);
+        }
+        last
+    }
+
+    /// Closing сам исполняет хвост команд без бюджета. Забираем те же
+    /// тики до проверки итогового хеша, чтобы не потерять события показа.
+    fn finish_live_ticks(
+        &self,
+        session: &mut ClientSession,
+        now_ms: u64,
+        out: &mut Vec<SimOut>,
+    ) -> Option<u64> {
+        self.publish_ticks(session, session.lag_ticks() as u32, now_ms, out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_close(&self, session: &mut ClientSession, msg: HostMsg) {
+        let mut out = Vec::new();
+        self.finish_live_ticks(session, 0, &mut out);
+        session.on_msg(msg);
+        lock(&self.inbox).extend(out);
+        self.test_frame(session);
+    }
+
     /// Забрать всё наработанное потоком.
     pub fn drain(&self) -> Vec<SimOut> {
         lock(&self.inbox).drain(..).collect()
@@ -428,6 +504,7 @@ fn run(
     let mut retry_at = Instant::now();
     // «Мир телепортировался»: следующий снимок уйдёт кадру как `Resync`.
     let mut resync = true;
+    let mut last_view_tick = None;
     // Мир изменился с прошлой публикации: копия делается только после тика,
     // а не на каждый оборот потока (кадров втрое больше, чем тиков).
     let mut world_dirty = true;
@@ -479,7 +556,18 @@ fn run(
                         }
                     }
                     TransportEvent::Message(_, bytes) => match HostMsg::decode(&bytes) {
-                        Ok(msg) => session.on_msg(msg),
+                        Ok(msg) => {
+                            if matches!(msg, HostMsg::Closing { .. }) && !resync {
+                                last_view_tick = shared
+                                    .finish_live_ticks(
+                                        &mut session,
+                                        started.elapsed().as_millis() as u64,
+                                        &mut out,
+                                    )
+                                    .or(last_view_tick);
+                            }
+                            session.on_msg(msg);
+                        }
                         Err(e) => out.push(SimOut::Log(format!("bad host msg: {e}"))),
                     },
                 }
@@ -568,6 +656,7 @@ fn run(
                 // интерполятор на чужом кадре.
                 if let Some(w) = session.world() {
                     out.push(SimOut::Resync(Box::new(snapshot(w))));
+                    last_view_tick = Some(w.tick);
                     resync = false;
                 }
             }
@@ -575,17 +664,9 @@ fn run(
             let budget = shared.budget.swap(0, Ordering::Relaxed);
             let (evs, _) = session.poll_paced(now_ms, 0);
             out.extend(evs.into_iter().map(SimOut::Event));
-            for _ in 0..budget {
-                let launches = session.world().map(balloon::pending).unwrap_or_default();
-                let (evs, executed) = session.poll_paced(now_ms, 1);
-                out.extend(evs.into_iter().map(SimOut::Event));
-                if executed == 0 {
-                    break;
-                }
-                if let Some(w) = session.world() {
-                    out.push(shared.completed_tick(w, launches));
-                    world_dirty = true;
-                }
+            if let Some(tick) = shared.publish_ticks(&mut session, budget, now_ms, &mut out) {
+                last_view_tick = Some(tick);
+                world_dirty = true;
             }
         } else {
             // Догон (`CatchingUp`) исполняется пачкой и БЕЗ темпа — раньше он
@@ -653,11 +734,13 @@ fn run(
                 retry: session.migration_available(),
             };
         }
-        // Хост мог закрыть партию до следующего бюджета кадра. Последний
-        // снимок заменяет даже непрочитанный, а Resync снимает очередь показа.
+        // При штатном закрытии очередь уже содержит последний снимок.
+        // Resync нужен только если Closing сам довёл мир до новой границы.
         if closed {
             let world = session.world_mut().map(|w| {
-                out.push(SimOut::Resync(Box::new(snapshot(w))));
+                if resync || last_view_tick != Some(w.tick) {
+                    out.push(SimOut::Resync(Box::new(snapshot(w))));
+                }
                 Arc::new(w.view_clone())
             });
             lock(&shared.inbox).extend(out);
@@ -706,7 +789,7 @@ fn frame_copy(shared: &Shared, w: &mut sim::World) -> Arc<sim::World> {
 }
 
 /// Снимок тика для кадра.
-fn snapshot(w: &sim::World) -> TickOut {
+pub(crate) fn snapshot(w: &sim::World) -> TickOut {
     TickOut {
         launches: Vec::new(),
         units: logic::view_units(w),
