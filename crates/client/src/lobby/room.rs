@@ -20,6 +20,10 @@ pub(super) enum Endpoint {
 
 pub(super) struct Connection {
     endpoint: Endpoint,
+    // При CR_LOOPBACK_ONLY интернет-транспорт запрещён. В тестах подставляем
+    // только его признак, оставляя настоящие опрос комнаты и проверку ревизии.
+    #[cfg(test)]
+    simulate_internet: bool,
     view: Option<RoomState>,
     dlcs: u8,
     pub(super) copied: [bool; 10],
@@ -30,6 +34,8 @@ impl Connection {
     fn new(endpoint: Endpoint, dlcs: u8) -> Self {
         Self {
             endpoint,
+            #[cfg(test)]
+            simulate_internet: false,
             view: None,
             dlcs,
             copied: default(),
@@ -116,9 +122,15 @@ impl LobbyState {
     }
 
     pub(crate) fn internet(&self) -> bool {
-        self.room.as_ref().is_some_and(|c| match &c.endpoint {
-            Endpoint::Guest(guest, ..) => guest.is_internet(),
-            Endpoint::Host(host, ..) => host.is_internet(),
+        self.room.as_ref().is_some_and(|c| {
+            #[cfg(test)]
+            if c.simulate_internet {
+                return true;
+            }
+            match &c.endpoint {
+                Endpoint::Guest(guest, ..) => guest.is_internet(),
+                Endpoint::Host(host, ..) => host.is_internet(),
+            }
         })
     }
 
@@ -347,16 +359,33 @@ impl LobbyState {
         menu: &mut MenuState,
         game_dir: &GameDirRes,
     ) {
-        if !self.can_start() {
-            return;
-        }
-        let Some(mut conn) = self.room.take() else {
+        let Some((args, start)) = self.take_start(menu) else {
             return;
         };
+        use crate::hostctl::{HostGuard, HostHandle, HostMode};
+        commands.insert_resource(HostGuard(HostHandle::spawn_with_room(
+            args,
+            HostMode::Multiplayer,
+            Some((start, GameDirRes(game_dir.0.clone()))),
+        )));
+    }
+
+    /// Гость подтверждает ревизию. Только у хозяина после проверки состава
+    /// есть комната для передачи в хост-поток.
+    fn take_start(
+        &mut self,
+        menu: &mut MenuState,
+    ) -> Option<(server::HostArgs, server::room::RoomStart)> {
+        if !self.can_start() {
+            return None;
+        }
+        let internet = self.internet();
+        let mut conn = self.room.take()?;
         match conn.endpoint {
             Endpoint::Guest(ref mut guest, ..) => {
                 guest.ready();
                 self.room = Some(conn);
+                None
             }
             Endpoint::Host(host, seed) => {
                 let name = self.slots[0].name.clone();
@@ -368,20 +397,20 @@ impl LobbyState {
                         menu.pending_colors = match_colors(self);
                         menu.starting = true;
                         menu.error = None;
-                        use crate::hostctl::{HostGuard, HostHandle, HostMode};
-                        commands.insert_resource(HostGuard(HostHandle::spawn_with_room(
-                            args,
-                            HostMode::Multiplayer,
-                            Some((start, GameDirRes(game_dir.0.clone()))),
-                        )));
                         self.leave_room();
-                        menu.screen = Screen::Host;
+                        menu.screen = if internet {
+                            Screen::InternetStarting
+                        } else {
+                            Screen::Host
+                        };
+                        Some((args, start))
                     }
                     Err(host) => {
                         conn.endpoint = Endpoint::Host(*host, seed);
                         self.room = Some(conn);
                         self.refresh();
                         menu.error = Some("Состав комнаты изменился. Проверьте готовность.".into());
+                        None
                     }
                 }
             }

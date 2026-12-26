@@ -163,6 +163,14 @@ fn escape(app: &mut App, open: bool) {
 
 /// Тот же флаг, который читает сервер. Для проверки одного кадра поток не нужен.
 pub(crate) fn install(app: &mut App, mode: HostMode) -> Arc<AtomicBool> {
+    install_events(app, mode).0
+}
+
+pub(crate) fn install_events(
+    app: &mut App,
+    mode: HostMode,
+) -> (Arc<AtomicBool>, std::sync::mpsc::Sender<HostEvent>) {
+    let (tx, rx) = std::sync::mpsc::channel();
     let pause = Arc::new(AtomicBool::new(false));
     app.insert_resource(HostGuard(HostHandle {
         stop: Arc::default(),
@@ -172,10 +180,10 @@ pub(crate) fn install(app: &mut App, mode: HostMode) -> Arc<AtomicBool> {
         speed: Arc::new(AtomicU8::new(server::DEFAULT_MATCH_SPEED)),
         pause: pause.clone(),
         thread: None,
-        rx: Mutex::new(std::sync::mpsc::channel().1),
+        rx: Mutex::new(rx),
         local_host: None,
     }));
-    pause
+    (pause, tx)
 }
 
 #[test]

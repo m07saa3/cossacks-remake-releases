@@ -157,6 +157,7 @@ fn user_blend(parent: f32, local: f32) -> f32 {
 /// `blend` — `SetGUIElementUserBlend`: 0.7 у постоянно приглушённых кнопок
 /// нижнего ряда (`:431`, `:439`) и у недоступной «Начать игру» (`:425`).
 pub struct ButtonLabel<'a> {
+    enabled: bool,
     pub text: &'a str,
     pub font: &'a str,
     pub blend: f32,
@@ -172,11 +173,16 @@ pub struct ButtonLabel<'a> {
 impl<'a> ButtonLabel<'a> {
     pub fn new(text: &'a str) -> Self {
         ButtonLabel {
+            enabled: true,
             text,
             font: BTN_LABEL_FONT,
             blend: 1.0,
             tint: (1.0, 1.0, 1.0, 1.0),
         }
+    }
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
     /// Тон материала (`SetGUIElementUserColor`).
     pub fn with_tint(mut self, tint: (f32, f32, f32, f32)) -> Self {
@@ -193,7 +199,7 @@ impl<'a> ButtonLabel<'a> {
     }
 }
 
-/// Создать кнопку: узел `Button` с картинкой `<base>.normal` и подписью-BitText
+/// Создать кнопку: узел `Button` с картинкой состояния и подписью-BitText
 /// по центру. `marker` — компонент-обработчик конкретного экрана. Размер берётся
 /// из материала `.normal` (спека §4.5). Без копии игры картинка не ставится —
 /// узел остаётся с размером-фолбэком.
@@ -227,6 +233,7 @@ pub fn spawn_button_checked(
     let mut btn = parent.spawn((
         Button,
         WidgetButton {
+            enabled: label.enabled,
             checked,
             ..WidgetButton::new(base)
         },
@@ -239,7 +246,8 @@ pub fn spawn_button_checked(
             ..default()
         },
     ));
-    if let Some(img) = atlas.button_image(base, ".normal", images) {
+    let state = ButtonState::resolve(label.enabled, false, false, false);
+    if let Some(img) = atlas.button_image(base, state.suffix(), images) {
         // Два множителя на один узел: `UserColor` красит материал целиком
         // (`showmainmenu.inc:22-23`), `UserBlend` гасит его альфу (спека §4.5).
         // Складываются они умножением — у Bevy `ImageNode.color` ровно такой
@@ -252,7 +260,7 @@ pub fn spawn_button_checked(
         });
         // Звук только у кнопок с непустым материалом (onmousehook.inc:15–27).
         // Убираем заливку после ImageNode, иначе Bevy добавит её снова.
-        if !matches!(base, "misc.blank" | "misc.color.black") {
+        if label.enabled && !matches!(base, "misc.blank" | "misc.color.black") {
             btn.insert(crate::ui::UiButton).remove::<BackgroundColor>();
         }
     }

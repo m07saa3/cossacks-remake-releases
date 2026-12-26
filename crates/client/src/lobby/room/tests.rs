@@ -2,6 +2,7 @@ use super::*;
 use std::time::{Duration, Instant};
 
 mod battle_ui;
+mod internet_start;
 mod rematch;
 
 fn peer(lobby: LobbyState, screen: Screen) -> App {

@@ -446,6 +446,7 @@ pub(super) fn build(
         // Доступность «Начать игру» (`:424-425`): оффлайн — ВСЕГДА; в сети —
         // когда все готовы (с учётом `lobby-fixes` п.3: слот 0 тоже считается).
         let start_enabled = lobby.can_start();
+        let disable_start = !start_enabled && lobby.internet() && !lobby.guest();
         // `UserBlend`: у «Начать игру» 1 при доступности и 0.7 при недоступности
         // (`:425`), у остальных кнопок ряда ВСЕГДА 0.7 (`:431`, `:439`).
         let dim = |on: bool| if on { 1.0 } else { BTN_DIM_BLEND };
@@ -464,6 +465,7 @@ pub(super) fn build(
             let x = WINDOW_W / 2.0 + button_dx(n, count) - btn_w / 2.0;
             let label = widgets::ButtonLabel::new(text)
                 .with_font(BTN_LABEL_FONT)
+                .with_enabled(n != 0 || !disable_start)
                 .with_blend(blend);
             w.spawn(at(x, btn_y)).with_children(|p| match click {
                 Some(c) => widgets::spawn_button(p, atlas, images, fonts, "btn.medium", &label, c),

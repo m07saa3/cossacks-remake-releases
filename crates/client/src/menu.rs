@@ -27,6 +27,7 @@ pub enum Screen {
     Network,
     Internet,
     Invitations,
+    InternetStarting,
     Host,
     Join,
     /// «Своя игра» — старт настоящей партии с выбором нации и опций
@@ -257,6 +258,12 @@ pub fn sync_screen(
             store.last_external.as_deref().unwrap_or_default(),
         ),
         Screen::Network => build_network(&mut commands, &ui_font),
+        Screen::InternetStarting => {
+            let root = screen_root(&mut commands);
+            commands
+                .entity(root)
+                .with_children(|p| status_line(p, &ui_font));
+        }
         Screen::Host => build_host(&mut commands, &ui_font),
         Screen::Join => build_join(
             &mut commands,
@@ -391,6 +398,7 @@ fn build_network(commands: &mut Commands, ui_font: &UiFont) {
             MenuButton::OpenInternet,
         );
         ui::spawn_button(p, ui::font(ui_font, 17.), "Назад", 340., MenuButton::Back);
+        status_line(p, ui_font);
     });
 }
 
@@ -876,6 +884,10 @@ pub fn host_poll(
     }
     let Some(host) = host else {
         menu.starting = false;
+        if menu.screen == Screen::InternetStarting {
+            menu.screen = Screen::Network;
+            menu.error = Some("Поток хоста недоступен".into());
+        }
         return;
     };
     match host.0.try_event() {
@@ -894,6 +906,9 @@ pub fn host_poll(
         }
         Some(HostEvent::Finished(res)) => {
             menu.starting = false;
+            if menu.screen == Screen::InternetStarting {
+                menu.screen = Screen::Network;
+            }
             menu.error = Some(match res {
                 Err(e) => format!("Хост не запустился: {e}"),
                 Ok(()) => "Хост завершился, не открыв порт".into(),
