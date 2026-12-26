@@ -32,8 +32,11 @@ fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, NetError> {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, NetError> {
-    let (msg, _len) = bincode::serde::decode_from_slice(bytes, config())
-        .map_err(|e| NetError::Decode(e.to_string()))?;
+    let (msg, _len) = bincode::serde::decode_from_slice(
+        bytes,
+        bincode::config::standard().with_limit::<{ 8 * 1024 * 1024 }>(),
+    )
+    .map_err(|e| NetError::Decode(e.to_string()))?;
     Ok(msg)
 }
 
@@ -73,6 +76,7 @@ pub enum ClientMsg {
         id: u64,
         offset: u32,
     },
+    Handoff(crate::handoff::Request),
 }
 
 /// Хост → клиент.
@@ -138,6 +142,7 @@ pub enum HostMsg {
     },
     /// Этот играющий LAN-гость может запросить историю для переноса.
     MigrationAvailable,
+    Handoff(crate::handoff::Response),
 }
 
 /// Уведомления хоста (для UI и логов).

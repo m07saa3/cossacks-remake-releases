@@ -20,16 +20,27 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub(in crate::udp) struct Code {
     address: SocketAddr,
-    pub(super) base: u64,
-    expiry: u32,
+    pub(in crate::udp) base: u64,
+    pub(in crate::udp) expiry: u32,
+    alternate: bool,
     key: [u8; 32],
 }
 
 impl Code {
+    pub(in crate::udp) fn alternate(mut self, addr: SocketAddr) -> Self {
+        self.address = addr;
+        self.alternate = true;
+        self
+    }
+
+    pub(in crate::udp) fn same_right(&self, other: &Self) -> bool {
+        self.base == other.base && self.expiry == other.expiry && self.key == other.key
+    }
     pub(super) fn new(address: SocketAddr, seat: u64, now: Duration) -> io::Result<Self> {
         let expiry = u32::try_from(now.as_secs() + LIFETIME).map_err(|_| invalid())?;
         Ok(Self {
             address,
+            alternate: false,
             base: (seat << 56)
                 | (u64::from_be_bytes(generate_random_bytes()) & 0x00ff_ffff_ffff_ff00),
             expiry,
@@ -50,11 +61,11 @@ impl Code {
         self.seal(&token).ok()
     }
 
-    pub(super) fn address(&self) -> SocketAddr {
+    pub(in crate::udp) fn address(&self) -> SocketAddr {
         self.address
     }
 
-    pub(super) fn encode(&self) -> String {
+    pub(in crate::udp) fn encode(&self) -> String {
         let IpAddr::V4(ip) = self.address.ip() else {
             unreachable!("IPv4 only");
         };
@@ -66,7 +77,7 @@ impl Code {
         format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
     }
 
-    pub(super) fn parse(text: &str, port: u16) -> io::Result<Self> {
+    pub(in crate::udp) fn parse(text: &str, port: u16) -> io::Result<Self> {
         let body = text.trim().strip_prefix(PREFIX).ok_or_else(invalid)?;
         if body.len() != 64 {
             return Err(invalid());
@@ -76,6 +87,7 @@ impl Code {
             .decode_slice(body, &mut bytes)
             .map_err(|_| invalid())?;
         let code = Self {
+            alternate: false,
             address: (Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]), port).into(),
             base: u64::from_be_bytes(bytes[4..12].try_into().unwrap()),
             expiry: u32::from_be_bytes(bytes[12..16].try_into().unwrap()),
@@ -87,7 +99,7 @@ impl Code {
         Ok(code)
     }
 
-    fn expired(&self) -> bool {
+    pub(in crate::udp) fn expired(&self) -> bool {
         unix_now().as_secs() >= u64::from(self.expiry)
     }
 
@@ -136,9 +148,17 @@ impl Code {
     }
 }
 
+impl Drop for Code {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
+}
+
 struct Batch {
     code: Code,
     packets: Vec<Vec<u8>>,
+    alternate: Vec<Vec<u8>>,
 }
 
 pub(in crate::udp) struct Book(Vec<Batch>);
@@ -154,7 +174,18 @@ impl Book {
                 let token = authority.token(now, authority.primary, code.base + index as u64)?;
                 packets.push(code.seal(&token)?);
             }
-            batches.push(Batch { code, packets });
+            let mut alternate = Vec::new();
+            if let Some(addr) = authority.alternative {
+                for index in 0..TICKETS {
+                    let token = authority.token(now, addr, code.base + index as u64)?;
+                    alternate.push(code.seal(&token)?);
+                }
+            }
+            batches.push(Batch {
+                code,
+                packets,
+                alternate,
+            });
         }
         Ok(Self(batches))
     }
@@ -191,7 +222,12 @@ impl Book {
         if !batch.code.matches(id) {
             return None;
         }
-        batch.packets.get((id & 255) as usize).map(Vec::as_slice)
+        let packets = match request[HEADER] {
+            0 => &batch.packets,
+            1 => &batch.alternate,
+            _ => return None,
+        };
+        packets.get((id & 255) as usize).map(Vec::as_slice)
     }
 }
 
@@ -253,6 +289,7 @@ impl Fetch {
         if now >= self.retry_at {
             packet[..8].copy_from_slice(REQUEST);
             packet[8..HEADER].copy_from_slice(&self.id.to_be_bytes());
+            packet[HEADER] = u8::from(code.alternate);
             match self.socket.send_to(&packet, code.address) {
                 Ok(_) => self.retry_at = now + RETRY,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -320,6 +357,36 @@ mod tests {
         first.expiry = unix_now().as_secs() as u32;
         assert!(Invitation::from_code(&first.encode(), PathBuf::new()).is_err());
         assert!(book.code(1).is_none());
+    }
+
+    #[test]
+    fn dual_routes_share_one_ticket_series_but_each_token_has_its_own_address() {
+        let wan = ([1, 2, 3, 4], INTERNET_PORT).into();
+        let lan = ([192, 168, 1, 20], INTERNET_PORT).into();
+        let mut authority = Authority::at(wan);
+        authority.alternative = Some(lan);
+        let book = Book::new(&authority).unwrap();
+        let code = &book.0[0].code;
+        let mut request = [0; NETCODE_MAX_PACKET_BYTES];
+        request[..8].copy_from_slice(REQUEST);
+        request[8..HEADER].copy_from_slice(&code.base.to_be_bytes());
+        for (route, expected) in [(0, wan), (1, lan)] {
+            request[HEADER] = route;
+            let reply = book.response(&request).unwrap();
+            let bytes = code.open(code.base, reply).unwrap();
+            let token = ConnectToken::read(&mut bytes.as_slice()).unwrap();
+            assert!(valid_ticket(&token, expected, code.base));
+        }
+        request[HEADER] = 2;
+        assert!(book.response(&request).is_none());
+        let dir = std::env::temp_dir().join(format!("c3-routes-{}", fresh_client_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let public = Invitation::with_code(code.clone(), dir.clone());
+        let private = Invitation::with_code(code.clone().alternate(lan), dir.clone());
+        assert!(public.claim(code.base).unwrap());
+        assert_eq!(Fetch::next_id(&private).unwrap(), code.base + 1);
+        assert!(!private.claim(code.base).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

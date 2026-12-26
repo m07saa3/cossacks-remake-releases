@@ -96,7 +96,11 @@ enum SnapshotStream {
     Invalid,
 }
 
+mod handoff;
+
 pub struct ClientSession {
+    handoff: handoff::State,
+    returned: Option<crate::udp::MatchReturn>,
     tick_rate: u32,
     session: Option<u64>,
     closing: Option<(u64, u64)>,
@@ -124,6 +128,8 @@ pub struct ClientSession {
 impl ClientSession {
     pub fn new(name: impl Into<String>, side_hint: Option<u8>) -> Self {
         ClientSession {
+            handoff: Default::default(),
+            returned: None,
             tick_rate: sim::TICK_RATE,
             session: None,
             closing: None,
@@ -155,6 +161,12 @@ impl ClientSession {
     ) -> Self {
         Self {
             session: transport.room_session,
+            returned: transport.returned.clone(),
+            side_hint: if transport.returned.is_some() {
+                None
+            } else {
+                side_hint
+            },
             ..Self::new(name, side_hint)
         }
     }
@@ -279,6 +291,12 @@ impl ClientSession {
     }
 
     fn close(&mut self, tick: u64, hash: u64, replay: bool) {
+        if let Some(entry) = self.returned.take() {
+            entry.remove();
+        }
+        let notice = self.handoff.notice.take();
+        self.end_handoff();
+        self.handoff.notice = notice;
         // Closing следует за последним Batch в том же упорядоченном канале.
         while self.step_next() {}
         self.outbox.clear();
@@ -316,6 +334,7 @@ impl ClientSession {
             return;
         }
         match msg {
+            HostMsg::Handoff(response) => self.handoff_response(response),
             HostMsg::Closing { tick, hash, replay } => self.close(tick, hash, replay),
             HostMsg::ReplayChunk {
                 id,
@@ -354,9 +373,21 @@ impl ClientSession {
                 colors,
                 roster,
             } => {
+                if self.returned.as_ref().is_some_and(|entry| {
+                    self.session != Some(session)
+                        || entry.side() != side
+                        || entry.name() != self.name
+                        || (side != crate::SIDE_OBSERVER
+                            && !roster.contains(&(side, self.name.clone())))
+                }) {
+                    self.refuse_connection("Не совпало место в перенесённом матче".into());
+                    return;
+                }
                 if self.session != Some(session) {
+                    self.end_handoff();
                     self.migration = Archive::default();
                 }
+                self.old_host_welcomed();
                 if self.migration.side != Some(side) {
                     self.migration.offered = false;
                 }
@@ -595,10 +626,10 @@ impl ClientSession {
     }
 
     fn migration_eligible(&self) -> bool {
-        !self.connected
+        (self.migration_committed() || (!self.connected && self.state == ClientState::Connecting))
             && self.closing.is_none()
-            && self.state == ClientState::Connecting
             && self.migration.offered
+            && self.handoff.can_promote()
     }
 
     /// Причина отказа при аварийном обрыве подходящей LAN-партии.
@@ -608,6 +639,13 @@ impl ClientSession {
         }
         if self.bad_snapshot {
             return Some("Получен повреждённый снимок мира");
+        }
+        if self
+            .world
+            .as_ref()
+            .is_some_and(|w| self.handoff.host_surrendered(w))
+        {
+            return Some("Ведущий выбыл из матча");
         }
         if self
             .world
@@ -628,7 +666,9 @@ impl ClientSession {
         if let Some(reason) = self.migration_error() {
             return Err(reason.into());
         }
-        self.migration.prepare(self.world.as_ref())
+        let mut recovery = self.migration.prepare(self.world.as_ref())?;
+        self.handoff.install(&mut recovery)?;
+        Ok(recovery)
     }
 
     pub fn drain_outbox(&mut self) -> Vec<ClientMsg> {

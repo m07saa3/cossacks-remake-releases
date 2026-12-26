@@ -19,6 +19,7 @@ use sim::snapshot::{save, state_hash};
 use sim::{Command, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod handoff;
 #[cfg(test)]
 mod local_tests;
 #[cfg(test)]
@@ -130,6 +131,7 @@ pub struct HostSession {
     /// Только наблюдатели исходной комнаты. Имена переживают обрыв до Hello.
     room_observers: BTreeSet<String>,
     pub(crate) internet_names: Option<BTreeMap<PeerId, String>>,
+    pub(crate) handoff: Option<handoff::Plan>,
     peers: BTreeMap<PeerId, Peer>,
     outbox: Vec<(PeerId, HostMsg)>,
     /// Эпоха расписания соответствует первому тику этой сессии.
@@ -227,6 +229,7 @@ impl HostSession {
             room_sides: BTreeMap::new(),
             room_observers: BTreeSet::new(),
             internet_names: None,
+            handoff: None,
             peers: BTreeMap::new(),
             outbox: Vec::new(),
             epoch_ms: None,
@@ -348,8 +351,8 @@ impl HostSession {
             allow_spawn,
         } = prefix;
         let mut host = Self::from_replay_start(&replay, scripted, colors, allow_spawn)?;
-        if slots.len() != 2
-            || slots[0] == slots[1]
+        if !(2..=8).contains(&slots.len())
+            || slots.iter().collect::<BTreeSet<_>>().len() != slots.len()
             || !slots.contains(&side)
             || slots.iter().any(|&s| {
                 s as usize >= sim::MAX_PLAYERS || host.world.is_bot(s) || !roster.contains_key(&s)
@@ -389,6 +392,11 @@ impl HostSession {
     }
 
     fn migration_allowed(&self, peer: PeerId) -> bool {
+        if let Some(plan) = &self.handoff {
+            return self.migration.is_some()
+                && plan.candidate(peer)
+                && self.world.stage() != sim::MatchStage::Over;
+        }
         self.migration.is_some()
             && self.internet_names.is_none()
             && self.slots.len() == 2
@@ -501,6 +509,19 @@ impl HostSession {
 
     pub fn on_msg(&mut self, peer: PeerId, msg: ClientMsg) {
         match msg {
+            ClientMsg::Handoff(request) => self.handoff_request(peer, request),
+            ClientMsg::Hello { session: None, .. }
+                if self.migrated
+                    && self.internet_names.is_some()
+                    && self.local_peer != Some(peer) =>
+            {
+                self.outbox.push((
+                    peer,
+                    HostMsg::Refuse {
+                        reason: "Нужен идентификатор матча".into(),
+                    },
+                ));
+            }
             ClientMsg::ClosedAck => {}
             ClientMsg::Hello {
                 session: Some(id), ..
@@ -627,8 +648,13 @@ impl HostSession {
         // Internet tickets identify the participant independently of their
         // per-connection peer ID. Never accept a different name or side hint.
         if let Some(names) = &self.internet_names {
-            if self.local_peer != Some(peer)
-                && (names.get(&(peer >> 8)) != Some(&name) || side_hint.is_some())
+            if self.local_peer == Some(peer)
+                && self
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|p| p.local_name() != name)
+                || self.local_peer != Some(peer)
+                    && (names.get(&(peer >> 8)) != Some(&name) || side_hint.is_some())
             {
                 self.outbox.push((
                     peer,
@@ -637,6 +663,22 @@ impl HostSession {
                     },
                 ));
                 return;
+            }
+        }
+        if let Some(plan) = &self.handoff {
+            if let Some(side) = plan.remote_side(peer) {
+                if side != SIDE_OBSERVER && !self.room_sides.contains_key(&peer) {
+                    let occupied = self
+                        .slots
+                        .iter()
+                        .any(|slot| slot.side == side && slot.peer.is_some())
+                        || self.room_sides.values().any(|s| *s == side);
+                    if !occupied {
+                        self.room_sides.insert(peer, side);
+                    }
+                } else if side == SIDE_OBSERVER {
+                    self.room_sides.insert(peer, side);
+                }
             }
         }
         // Встроенный LAN. Участники комнаты уже договорились о ролях,
@@ -721,9 +763,10 @@ impl HostSession {
                     .collect(),
             },
         ));
-        if self.migration_allowed(peer) {
+        if self.migration_allowed(peer) && self.handoff.is_none() {
             self.outbox.push((peer, HostMsg::MigrationAvailable));
         }
+        self.handoff_welcome(peer);
         // Вход, реджойн и наблюдатель — один механизм: снапшот + хвост.
         self.send_state(peer);
         let joined = Info::Joined { name, side };

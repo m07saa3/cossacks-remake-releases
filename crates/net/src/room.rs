@@ -637,6 +637,31 @@ impl RoomStart {
             })
             .collect();
         if room.is_internet() {
+            let mut members = vec![crate::handoff::Member {
+                row: 0,
+                side: if room.state.slots[0].playing() {
+                    0
+                } else {
+                    SIDE_OBSERVER
+                },
+                name: room.state.slots[0].name.clone(),
+            }];
+            let mut rights = BTreeMap::new();
+            for (&peer, &row) in &room.members {
+                let slot = &room.state.slots[row];
+                members.push(crate::handoff::Member {
+                    row: row as u8,
+                    side: if slot.playing() {
+                        row as u8
+                    } else {
+                        SIDE_OBSERVER
+                    },
+                    name: slot.name.clone(),
+                });
+                rights.insert(peer >> 8, row as u8);
+            }
+            members.sort_by_key(|m| m.row);
+            host.set_internet_roster(members, rights, 0);
             host.internet_names = Some(
                 room.members
                     .iter()

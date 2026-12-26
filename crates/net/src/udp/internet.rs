@@ -7,8 +7,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-mod codes;
-mod password;
+pub(super) mod codes;
+pub(super) mod password;
 pub(super) use codes::{Book, Fetch};
 pub(super) use password::{Login, PasswordRoom};
 
@@ -47,6 +47,9 @@ pub(super) struct Authority {
     alternative: Option<SocketAddr>,
 }
 impl Authority {
+    pub(super) fn routes(&self) -> (SocketAddr, Option<SocketAddr>) {
+        (self.primary, self.alternative)
+    }
     pub(super) fn new(ip: Ipv4Addr) -> io::Result<Self> {
         if loopback_only() || !public(ip) {
             return Err(io::Error::other(
@@ -77,7 +80,6 @@ impl Authority {
             alternative: None,
         }
     }
-    #[cfg(test)]
     pub(super) fn loopback(port: u16) -> Self {
         Self::at((Ipv4Addr::LOCALHOST, port).into())
     }
@@ -87,7 +89,6 @@ impl Authority {
         self.alternative = Some(relay);
         self
     }
-    #[cfg(test)]
     pub(super) fn set_test_port(&mut self, port: u16) {
         assert!(self.primary.ip().is_loopback());
         self.primary.set_port(port);
@@ -165,6 +166,7 @@ enum Source {
     File(Arc<Mutex<VecDeque<ConnectToken>>>),
     Code(codes::Code),
     Password(Arc<Mutex<password::Guest>>),
+    Memory(codes::Code, Arc<Mutex<u64>>),
 }
 
 impl Invitation {
@@ -223,11 +225,19 @@ impl Invitation {
         Ok(Self::with_code(code, spent))
     }
 
-    fn with_code(code: codes::Code, spent: PathBuf) -> Self {
+    pub(super) fn with_code(code: codes::Code, spent: PathBuf) -> Self {
         Self {
             address: code.address(),
             source: Source::Code(code),
             spent,
+        }
+    }
+
+    pub(super) fn in_memory(code: codes::Code, used: Arc<Mutex<u64>>) -> Self {
+        Self {
+            address: code.address(),
+            source: Source::Memory(code, used),
+            spent: PathBuf::new(),
         }
     }
 
@@ -246,13 +256,16 @@ impl Invitation {
 
     fn code(&self) -> io::Result<codes::Code> {
         match &self.source {
-            Source::Code(code) => Ok(code.clone()),
+            Source::Code(code) | Source::Memory(code, _) => Ok(code.clone()),
             Source::Password(guest) => guest.lock().unwrap().code.clone().ok_or_else(invalid),
             Source::File(_) => Err(invalid()),
         }
     }
 
     fn used(&self, id: u64) -> io::Result<bool> {
+        if let Source::Memory(_, used) = &self.source {
+            return Ok(*used.lock().unwrap() & (1 << (id & 255)) != 0);
+        }
         if let Source::Password(guest) = &self.source {
             let guest = guest.lock().unwrap();
             if !guest.persisted {
@@ -267,6 +280,13 @@ impl Invitation {
     }
 
     fn claim(&self, id: u64) -> io::Result<bool> {
+        if let Source::Memory(_, used) = &self.source {
+            let mut used = used.lock().unwrap();
+            let bit = 1 << (id & 255);
+            let fresh = *used & bit == 0;
+            *used |= bit;
+            return Ok(fresh);
+        }
         if let Source::Password(guest) = &self.source {
             let mut guest = guest.lock().unwrap();
             if !guest.persisted {
@@ -288,14 +308,14 @@ impl Invitation {
     }
 
     pub(super) fn fetch(&self, socket: UdpSocket) -> io::Result<Fetch> {
-        if !matches!(self.source, Source::Password(_)) {
+        if matches!(self.source, Source::Code(_)) {
             fs::create_dir_all(&self.spent)?;
         }
         Fetch::new(self.clone(), socket)
     }
 
     pub(super) fn needs_fetch(&self) -> bool {
-        matches!(self.source, Source::Code(_) | Source::Password(_))
+        !matches!(self.source, Source::File(_))
     }
 
     pub(super) fn next_auth(&self) -> io::Result<(u64, ClientAuthentication)> {

@@ -15,7 +15,7 @@ use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
 mod client;
-mod profile;
+pub(in crate::udp) mod profile;
 mod server;
 pub(in crate::udp) use client::Login;
 pub(in crate::udp) use server::PasswordRoom;

@@ -732,7 +732,7 @@ pub fn run_migrated_host(
         pause,
         Some(local),
         None,
-        Some(ResumeHistory::Lan(Box::new(recovery))),
+        Some(ResumeHistory::Migration(Box::new(recovery))),
         None,
         status,
     )
@@ -892,7 +892,7 @@ fn refuse_solo_archive(
 
 enum ResumeHistory {
     Solo(Box<sim::Replay>),
-    Lan(Box<net::MigrationRecovery>),
+    Migration(Box<net::MigrationRecovery>),
 }
 
 #[allow(clippy::too_many_arguments)] // Транспорт, история и управление часами независимы.
@@ -911,9 +911,10 @@ fn run(
     // обслуживаем сеть, не начиная матч и не трогая файлы.
     let mut waiting_for_solo = matches!(&history, Some(ResumeHistory::Solo(_)));
     let migrated_rate = match &history {
-        Some(ResumeHistory::Lan(recovery)) => Some(recovery.tick_rate()),
+        Some(ResumeHistory::Migration(recovery)) => Some(recovery.tick_rate()),
         _ => None,
     };
+    let mut reserve = None;
     let (mut host, count, total) = match history {
         Some(ResumeHistory::Solo(history)) => {
             let host = HostSession::resume_solo(*history, args.lobby.colors.clone(), || {
@@ -922,7 +923,10 @@ fn run(
             .map_err(anyhow::Error::msg)?;
             (host, 0, 0)
         }
-        Some(ResumeHistory::Lan(recovery)) => ((*recovery).into_host(), 0, 0),
+        Some(ResumeHistory::Migration(mut recovery)) => {
+            reserve = recovery.take_transport();
+            ((*recovery).into_host(), 0, 0)
+        }
         None => fresh_host(&args),
     };
     let record_path = record_path(&args);
@@ -936,13 +940,18 @@ fn run(
     if local.is_some() {
         host = host.with_local_host();
     }
-    let mut transport = match room {
-        Some(room) => {
+    let mut transport = match (room, reserve) {
+        (_, Some(transport)) => {
+            archive_room_replay(&record_path, args.seed)
+                .with_context(|| format!("архивация {}", record_path.display()))?;
+            transport
+        }
+        (Some(room), None) => {
             archive_room_replay(&record_path, args.seed)
                 .with_context(|| format!("архивация {}", record_path.display()))?;
             room.attach(&mut host)?
         }
-        None => {
+        (None, None) => {
             let transport = UdpServerTransport::bind(args.port, args.lan)
                 .or_else(|err| {
                     if migrated_rate.is_some()
@@ -1009,7 +1018,16 @@ fn run(
     loop {
         // 0) Стоп-флаг (host & play: Disconnect в меню клиента).
         if stop.load(Ordering::Relaxed) {
-            transport.close_match(&host);
+            if local
+                .as_ref()
+                .is_some_and(net::udp::LocalHostLink::migration_suppressed)
+                || !host.transfer_on_exit(&mut transport)
+            {
+                host.finish_handoff();
+                transport.close_match(&host);
+            } else if let (Some(link), Some(entry)) = (&local, host.take_match_return()) {
+                link.retain_match_return(entry);
+            }
             if waiting_for_solo {
                 break;
             }
@@ -1085,6 +1103,7 @@ fn run(
             );
         }
 
+        host.poll_handoff(&transport);
         // 3) Рассылка (плюс лог значимых сообщений).
         for (peer, mut msg) in host.drain_outbox() {
             if let HostMsg::Welcome {
@@ -1196,6 +1215,7 @@ fn run(
 
         // 6) Лимит матча.
         if args.ticks > 0 && head >= args.ticks {
+            host.finish_handoff();
             transport.close_match(&host);
             write_replay(&record_path, &host)?;
             println!(

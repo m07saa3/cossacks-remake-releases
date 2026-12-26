@@ -21,6 +21,7 @@ pub(crate) struct MigrationPrefix {
 
 /// Verified host, prepared in the old ClientSession's owning thread.
 pub struct MigrationRecovery {
+    pub(crate) secure: Option<crate::UdpServerTransport>,
     pub(crate) host: HostSession,
     pub(crate) side: u8,
     pub(crate) name: String,
@@ -30,6 +31,15 @@ pub struct MigrationRecovery {
 }
 
 impl MigrationRecovery {
+    pub fn secure_address(&self) -> Option<std::net::SocketAddr> {
+        self.secure
+            .as_ref()
+            .map(|socket| (std::net::Ipv4Addr::LOCALHOST, socket.local_addr().port()).into())
+    }
+
+    pub fn take_transport(&mut self) -> Option<crate::UdpServerTransport> {
+        self.secure.take()
+    }
     pub fn side(&self) -> u8 {
         self.side
     }
@@ -61,6 +71,7 @@ impl MigrationRecovery {
 
 #[derive(Default)]
 pub(crate) struct Archive {
+    pub internet_sides: Option<Vec<u8>>,
     pub offered: bool,
     pub side: Option<u8>,
     pub roster: BTreeMap<u8, String>,
@@ -82,6 +93,17 @@ pub(crate) struct Archive {
 }
 
 impl Archive {
+    pub fn reset_transfer(&mut self) {
+        *self = Self {
+            side: self.side,
+            roster: std::mem::take(&mut self.roster),
+            colors: std::mem::take(&mut self.colors),
+            ..Self::default()
+        };
+    }
+    pub fn at_boundary(&self, tick: u64) -> bool {
+        self.head == tick && self.ready().is_ok()
+    }
     pub fn batch(&mut self, tick: u64, cmds: &[Command]) {
         if !self.offered {
             return;
@@ -153,8 +175,19 @@ impl Archive {
                 .scripted
                 .first()
                 .is_some_and(|c| c.0 < prefix.replay.ticks)
-            || prefix.slots.len() != 2
-            || prefix.slots[0] == prefix.slots[1]
+            || self
+                .internet_sides
+                .as_ref()
+                .map_or(prefix.slots.len() != 2, |sides| {
+                    prefix.slots.len() != sides.len()
+                        || !sides.iter().all(|s| prefix.slots.contains(s))
+                })
+            || prefix
+                .slots
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != prefix.slots.len()
             || prefix.slots.iter().any(|&s| s as usize >= sim::MAX_PLAYERS)
             || !self.side.is_some_and(|s| prefix.slots.contains(&s))
             || prefix.tick_rate != tick_rate
@@ -218,6 +251,9 @@ impl Archive {
     }
 
     pub fn ready(&self) -> Result<(), &str> {
+        if self.internet_sides.is_some() && self.head < self.required_head {
+            return Err("Неполная история переноса");
+        }
         if !self.offered {
             return Err("Перенос недоступен в этой партии");
         }
@@ -276,6 +312,7 @@ impl Archive {
             &checks,
         )?;
         Ok(MigrationRecovery {
+            secure: None,
             host,
             side,
             name,

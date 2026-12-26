@@ -20,10 +20,12 @@
 //!   unsecure») — для LAN достаточно bind 0.0.0.0 без выяснения своего IP.
 
 mod internet;
+pub(crate) mod returns;
 mod routes;
 mod secure;
 use internet::Authority;
 pub use internet::{public as is_public_ipv4, Invitation, INTERNET_PORT};
+pub use returns::{saved_matches, MatchReturn};
 pub use routes::{is_private_ipv4, local_ipv4_addresses};
 
 use crate::transport::{PeerId, Transport, TransportEvent};
@@ -82,11 +84,30 @@ fn fresh_client_id() -> u64 {
 /// и портом живого loopback-сокета. В Hello нет признака «я хост».
 #[derive(Clone, Default)]
 pub struct LocalHostLink {
+    returned: Arc<Mutex<Option<MatchReturn>>>,
+    suppress: Arc<std::sync::atomic::AtomicBool>,
     endpoint: Arc<Mutex<Option<(PeerId, SocketAddr)>>>,
     authority: Arc<Mutex<Option<Authority>>>,
 }
 
 impl LocalHostLink {
+    /// One-shot handover to the local UI, including when DPAPI is unavailable.
+    pub fn take_match_return(&self) -> Option<MatchReturn> {
+        self.returned.lock().unwrap().take()
+    }
+
+    pub fn retain_match_return(&self, entry: MatchReturn) {
+        *self.returned.lock().unwrap() = Some(entry);
+    }
+
+    pub fn suppress_migration(&self) {
+        self.suppress
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn migration_suppressed(&self) -> bool {
+        self.suppress.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// Зарегистрировать роль при Connected до разбора Hello.
     pub fn on_connect(
         &self,
@@ -212,11 +233,10 @@ impl UdpServerTransport {
             Some(room),
         )
     }
-    #[cfg(test)]
     pub(crate) fn internet_loopback(port: u16) -> io::Result<Self> {
         Self::bind_inner(port, false, Some(Authority::loopback(port)))
     }
-    fn client_addr(&self, peer: PeerId) -> Option<SocketAddr> {
+    pub(crate) fn client_addr(&self, peer: PeerId) -> Option<SocketAddr> {
         match &self.transport {
             ServerTransport::Lan(t) => t.client_addr(peer),
             ServerTransport::Internet(t) => t.client_addr(peer),
@@ -269,7 +289,6 @@ impl UdpServerTransport {
         let addr = SocketAddr::new(ip, port);
         let socket = UdpSocket::bind(addr)?;
         let addr = socket.local_addr()?;
-        #[cfg(test)]
         let authority = authority.map(|mut auth| {
             if port == 0 {
                 auth.set_test_port(addr.port());
@@ -464,6 +483,7 @@ impl Transport for UdpServerTransport {
 /// Клиентский линк на хоста. Одноразовый: после обрыва netcode-сессия не
 /// реанимируется — на реконнект создаётся новый транспорт (и новый client_id).
 pub struct UdpClientTransport {
+    pub(crate) returned: Option<MatchReturn>,
     pub(crate) ticket_error: Option<String>,
     pub(crate) room_session: Option<u64>,
     invitation: Option<Invitation>,
@@ -594,6 +614,7 @@ impl UdpClientTransport {
             (link.clone(), client_id, addr)
         });
         Ok(UdpClientTransport {
+            returned: None,
             ticket_error: None,
             invitation,
             client: RenetClient::new(connection_config()),

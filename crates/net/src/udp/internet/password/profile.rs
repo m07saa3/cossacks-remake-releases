@@ -66,7 +66,7 @@ pub(super) fn load(invitation: &Invitation, room: Id, name: &str) -> Option<code
 }
 
 #[cfg(windows)]
-fn dpapi(input: &[u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+pub(in crate::udp) fn dpapi(input: &[u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,

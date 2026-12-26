@@ -8,6 +8,7 @@
 //! [`MemNet`], в бою — UDP поверх renet ([`udp`]).
 
 pub mod client;
+mod handoff;
 pub mod host;
 pub mod mem;
 mod migration;
@@ -32,7 +33,8 @@ pub use udp::{UdpClientTransport, UdpServerTransport};
 /// 3 — имена сторон в Welcome, запрос и подтверждения порций повтора.
 /// 4 — идентификатор сессии и подтверждаемое завершение.
 /// 5 — независимая реплика истории для ручного переноса LAN-хоста.
-pub const PROTO_VERSION: u32 = 5;
+/// 6 — защищённое назначение преемника и подтверждение границы передачи.
+pub const PROTO_VERSION: u32 = 6;
 /// Период hash-сверки: клиент шлёт HashReport на тиках `% HASH_PERIOD == 0`
 /// (hash считается между step'ами, когда `world.tick == T`).
 pub const HASH_PERIOD: u64 = 32;
