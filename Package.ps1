@@ -11,9 +11,13 @@ if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $out)) {
     throw 'Use a new version or output directory. Existing files are never replaced.'
 }
 $old = $env:REMAKE_BUILD
+$oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$oldTarget = $env:CARGO_TARGET_DIR
 Push-Location -LiteralPath $root
 try {
     $env:REMAKE_BUILD = $Version
+    $env:CARGO_TARGET_DIR = Join-Path $root 'target/public-release'
+    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=/user","--remap-path-prefix=$root=/workspace") -join [char]31
     & ./dist.ps1 -OutputDirectory $out
     & ./tools/verify-dist.ps1 -OutputDirectory $out
     foreach ($file in 'LICENSE','NOTICE','THIRD-PARTY-NOTICES.txt','CHANGELOG.md') {
@@ -27,5 +31,7 @@ try {
     Write-Output $zip
 } finally {
     $env:REMAKE_BUILD = $old
+    $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
+    $env:CARGO_TARGET_DIR = $oldTarget
     Pop-Location
 }
