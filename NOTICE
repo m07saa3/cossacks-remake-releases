@@ -1,0 +1,12 @@
+Cossacks Remake
+
+Independent, unofficial implementation. Cossacks 3 and the original game
+assets belong to their respective owners. Install the original game
+separately. This package grants no rights to redistribute its content.
+
+Fira Sans is distributed under the SIL Open Font License 1.1.
+See OFL-FiraSans.txt and THIRD-PARTY-NOTICES.txt for dependency notices.
+
+Research reference: C3, https://github.com/c3-unofficial-remake/c3-source-code
+Revision 1d330d4cdd0a7d70248f047c7d3fd15e2697cad7.
+The Unity runtime and the C3 source tree are not included.
