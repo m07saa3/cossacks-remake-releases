@@ -135,6 +135,35 @@ fn key(app: &mut App, window: Entity, key_code: KeyCode, logical_key: Key, state
 
 #[test]
 fn ui_picking_home_all_actions_by_mouse_and_keyboard() {
+    // The editor host writes its replay on shutdown. Scope the server's
+    // recording override to this test, even when other tests run in parallel.
+    const CHILD: &str = "CR_HOME_PICKING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let record = std::path::absolute(std::env::temp_dir())
+            .unwrap()
+            .join(format!("home-picking-{}", std::process::id()));
+        std::fs::create_dir(&record).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .env("CR_LOOPBACK_ONLY", "1")
+            .env("CR_RECORD_DIR", &record)
+            .args([
+                "--exact",
+                "menu::home::picking_tests::ui_picking_home_all_actions_by_mouse_and_keyboard",
+                "--nocapture",
+            ])
+            .output();
+        std::fs::remove_dir_all(record).unwrap();
+        let output = output.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     use MenuButton::*;
     for (target, code, letter, expected) in [
         (OpenNetwork, KeyCode::KeyM, "m", Screen::Network),
