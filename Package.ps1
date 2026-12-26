@@ -1,0 +1,31 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$SourceRoot,
+    [Parameter(Mandatory)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$')][string]$Version
+)
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath $SourceRoot).Path
+$out = Join-Path $root "dist/public-$Version"
+$zip = Join-Path $root "dist/Cossacks-Remake-Windows-x64-$Version.zip"
+if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $out)) {
+    throw 'Use a new version or output directory. Existing files are never replaced.'
+}
+$old = $env:REMAKE_BUILD
+Push-Location -LiteralPath $root
+try {
+    $env:REMAKE_BUILD = $Version
+    & ./dist.ps1 -OutputDirectory $out
+    & ./tools/verify-dist.ps1 -OutputDirectory $out
+    foreach ($file in 'LICENSE','NOTICE','THIRD-PARTY-NOTICES.txt','CHANGELOG.md') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $out
+    }
+    $names = @('cossacks-remake.exe','net-host.exe','OFL-FiraSans.txt','README-player.md','Test-Battle.cmd','LICENSE','NOTICE','THIRD-PARTY-NOTICES.txt','CHANGELOG.md')
+    $paths = $names | ForEach-Object {Join-Path $out $_}
+    Compress-Archive -LiteralPath $paths -DestinationPath $zip -CompressionLevel Optimal
+    $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$digest  $([IO.Path]::GetFileName($zip))" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+    Write-Output $zip
+} finally {
+    $env:REMAKE_BUILD = $old
+    Pop-Location
+}
