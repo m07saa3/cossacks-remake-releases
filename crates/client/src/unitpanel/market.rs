@@ -396,9 +396,13 @@ pub(crate) fn update_market(
     }
     let draft = &panel.market;
     for (selected, mut mask) in &mut masks {
-        mask.set_if_neq(visible(
-            selected.0 == if selected.1 { draft.sell } else { draft.buy },
-        ));
+        let resource = if selected.1 { draft.sell } else { draft.buy };
+        // Visible обходит скрытый MarketRoot при смене выделения.
+        mask.set_if_neq(if selected.0 == resource {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
     }
     let enabled = draft.plan(w, id).is_some_and(|p| p.sell_amount > 0);
     for (action, mut icon) in &mut actions {
@@ -508,6 +512,7 @@ pub fn click_market(
 mod tests {
     use super::*;
     use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+    use bevy::ecs::system::RunSystemOnce;
     use bevy::input::{mouse::MouseButtonInput, ButtonState, InputPlugin};
     use bevy::window::{PrimaryWindow, WindowPlugin};
     use sim::building::{BuildingClass, Footprint};
@@ -666,6 +671,138 @@ mod tests {
                 64.
             )
             .is_none());
+        }
+    }
+
+    fn market_and_hall(app: &mut App) -> (BuildingId, BuildingId) {
+        let (mut world, market) = market_world();
+        world.classes = sim::scenario::m1_classes();
+        world.classes[0].build_ticks = 100;
+        world.classes[0].sid = "peaaus".into();
+        let mut hall = BuildingClass::simple("algcen", 1000, Footprint::rect(3, 3));
+        hall.produces = vec![sim::production::ProduceEntry::new(0, 0, 0)];
+        world.building_classes.push(hall);
+        let hall = world
+            .place_building_forced(0, 1, sim::Map::tile_center(20, 10))
+            .unwrap();
+        world.buildings[hall.index as usize].orders = vec![sim::production::ProduceOrder {
+            class: 0,
+            amount: sim::production::INFINITE,
+            restype: 0,
+            progress: 50,
+        }];
+        app.world_mut().resource_mut::<Game>().buildings = client::logic::view_buildings(&world);
+        app.insert_resource(NetRes::for_test_world(world));
+        app.world_mut().resource_mut::<SelRes>().buildings = vec![market];
+        (market, hall)
+    }
+
+    #[test]
+    fn market_masks_follow_selection_and_restore_draft() {
+        for size in [UVec2::new(1280, 720), UVec2::new(640, 480)] {
+            let (mut app, _) = scene(size);
+            let (market, hall) = market_and_hall(&mut app);
+            app.init_resource::<crate::resbar::IdleRes>()
+                .add_systems(Update, crate::unitpanel::update.after(update_market));
+            app.world_mut()
+                .run_system_once(crate::unitpanel::setup)
+                .unwrap();
+            let check = |app: &mut App, expected: Option<(u8, u8)>| {
+                app.update();
+                let world = app.world_mut();
+                let mut masks =
+                    world.query::<(&Selected, &InheritedVisibility, &UiGlobalTransform)>();
+                assert_eq!(masks.iter(world).count(), 12);
+                let mut shown: Vec<_> = masks
+                    .iter(world)
+                    .filter(|(_, vis, _)| vis.get())
+                    .map(|(mask, _, tf)| (mask.1, mask.0, tf.translation))
+                    .collect();
+                if let Some((sell, buy)) = expected {
+                    shown.sort_by_key(|(selling, _, _)| !selling);
+                    assert_eq!(shown.len(), 2);
+                    assert_eq!((shown[0].0, shown[0].1), (true, sell));
+                    assert_eq!((shown[1].0, shown[1].1), (false, buy));
+                    if sell == RES_FOOD && buy == RES_FOOD {
+                        assert_eq!(shown[1].2 - shown[0].2, Vec2::new(322., 0.));
+                    }
+                } else {
+                    assert!(
+                        shown.is_empty(),
+                        "маски остались при скрытом рынке: {shown:?}"
+                    );
+                    let mut actions = world.query::<(&MarketAction, &InheritedVisibility)>();
+                    assert!(actions.iter(world).all(|(_, vis)| !vis.get()));
+                }
+            };
+            check(&mut app, Some((RES_FOOD, RES_FOOD)));
+            app.world_mut().resource_mut::<SelRes>().buildings = vec![hall];
+            check(&mut app, None);
+            let world = app.world_mut();
+            let mut overlays = world.query::<(&SlotOverlay, &InheritedVisibility)>();
+            for kind in [OverlayKind::Infinity, OverlayKind::Progress] {
+                assert!(overlays
+                    .iter(world)
+                    .any(|(slot, vis)| slot.kind == kind && vis.get()));
+            }
+            let mut meter =
+                world.query_filtered::<(&Node, &InheritedVisibility), With<SlotMeter>>();
+            assert!(meter
+                .iter(world)
+                .any(|(node, vis)| vis.get() && matches!(node.width, Val::Px(w) if w > 0.)));
+            app.world_mut().resource_mut::<SelRes>().buildings = vec![market];
+            check(&mut app, Some((RES_FOOD, RES_FOOD)));
+
+            let (left, top) = if size.x == 1280 {
+                (209., 560.)
+            } else {
+                (0., 50.)
+            };
+            for (x, y) in [(34., 79.), (402., 126.), (171., 32.)] {
+                click(&mut app, left + x, top + y);
+            }
+            let expected = Some((RES_WOOD, RES_GOLD));
+            check(&mut app, expected);
+            for selection in [vec![], vec![market, hall], vec![hall]] {
+                app.world_mut().resource_mut::<SelRes>().buildings = selection;
+                check(&mut app, None);
+                app.world_mut().resource_mut::<SelRes>().buildings = vec![market];
+                check(&mut app, expected);
+            }
+            app.init_resource::<crate::replay_menu::Watching>();
+            check(&mut app, None);
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            windows
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(Vec2::new(left + 171., top + 32.)));
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+            world.run_system_once(click_market).unwrap();
+            assert_eq!(world.resource::<PanelRes>().market.amount, 10);
+            world.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+            app.world_mut()
+                .remove_resource::<crate::replay_menu::Watching>();
+            check(&mut app, expected);
+            app.insert_resource(crate::GameDirRes(None))
+                .insert_resource(crate::menu::PendingSession {
+                    addr: "127.0.0.1:0".parse().unwrap(),
+                    label: String::new(),
+                    name: String::new(),
+                    side: Some(0),
+                    editor: true,
+                    colors: vec![],
+                });
+            app.world_mut()
+                .run_system_once(crate::editor::setup)
+                .unwrap();
+            check(&mut app, None);
+            app.world_mut()
+                .remove_resource::<crate::editor::EditorRes>();
+            check(&mut app, expected);
+            assert_eq!(app.world().resource::<PanelRes>().market.amount, 10);
         }
     }
 
