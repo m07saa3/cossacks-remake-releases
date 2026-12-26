@@ -21,15 +21,12 @@ fn exclude_local_and_shared_addresses() {
 fn personal_tickets_survive_reopening_without_reusing_a_socket_identity() {
     let dir = std::env::temp_dir().join(format!("c3-invites-{}", fresh_client_id()));
     // File round trip only, never connect to the address.
-    let auth = Authority {
-        key: generate_random_bytes(),
-        public: ([1, 2, 3, 4], INTERNET_PORT).into(),
-    };
+    let auth = Authority::at(([1, 2, 3, 4], INTERNET_PORT).into());
     Book::new(&auth).unwrap().write_files(&dir).unwrap();
     let spent = dir.join("spent");
     let read = |n| Invitation::open(&dir.join(format!("guest-{n}.c3join")), spent.clone()).unwrap();
     let first = read(1);
-    assert_eq!(first.address(), auth.public);
+    assert_eq!(first.address(), auth.primary);
     let (a, mode) = first.next_auth().unwrap();
     assert!(matches!(mode, ClientAuthentication::Secure { .. }));
     let b = read(1).next_auth().unwrap().0;

@@ -147,7 +147,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("c3-dpapi-{}", fresh_client_id()));
         let invitation =
             Invitation::loopback_password(port, "password", "guest", dir.clone()).unwrap();
-        let code = codes::Code::new(&Authority::loopback(port), 1, unix_now()).unwrap();
+        let code = codes::Code::new(Authority::loopback(port).primary, 1, unix_now()).unwrap();
         let clear = code.encode();
         let room = [5; 16];
         let sealed = prepare(room, "guest", clear.as_bytes()).unwrap();

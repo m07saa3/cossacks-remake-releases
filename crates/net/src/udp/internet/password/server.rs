@@ -205,18 +205,19 @@ impl PasswordRoom {
             )
             .ok()?;
         let (prefix, sealed) = packet.split_at_checked(offset)?;
-        let name = open(&login.session_key[..32], prefix, sealed).ok()?;
-        let name = std::str::from_utf8(&name).ok()?;
+        let identity = open(&login.session_key[..32], prefix, sealed).ok()?;
+        let (route, name) = requested_route(authority, &identity)?;
+        let name = std::str::from_utf8(name).ok()?;
         if !crate::room::valid_text(name, crate::room::NAME) {
             return None;
         }
-        let payload = self.grant(authority, name.into())?;
+        let payload = self.grant(route, name.into())?;
         let response = seal(&login.session_key[32..], header(GRANT, id), &payload).ok()?;
         self.pending.get_mut(&key)?.reply = Some((body.to_vec(), response.clone()));
         Some(response)
     }
 
-    fn grant(&mut self, authority: &Authority, name: String) -> Option<Zeroizing<Vec<u8>>> {
+    fn grant(&mut self, route: SocketAddr, name: String) -> Option<Zeroizing<Vec<u8>>> {
         if self.grants.values().any(|g| g.confirmed && g.name == name) {
             return Some(Zeroizing::new(RESUME.to_vec()));
         }
@@ -230,7 +231,7 @@ impl PasswordRoom {
         let Some(seat) = seat.filter(|_| !self.frozen) else {
             return Some(Zeroizing::new(FULL.to_vec()));
         };
-        let code = codes::Code::new(authority, seat, unix_now()).ok()?;
+        let code = codes::Code::new(route, seat, unix_now()).ok()?;
         let payload = Zeroizing::new(code.encode().into_bytes());
         self.grants.insert(
             seat,
@@ -266,4 +267,19 @@ impl PasswordRoom {
         self.frozen = true;
         self.grants.retain(|_, g| g.confirmed);
     }
+}
+
+fn requested_route<'a>(
+    authority: &Authority,
+    identity: &'a [u8],
+) -> Option<(SocketAddr, &'a [u8])> {
+    // Never grant the built-in player's loopback address as a guest route.
+    let Some(data) = identity.strip_prefix(&[0]) else {
+        return Some((authority.primary, identity));
+    };
+    let (route, name) = data.split_at_checked(6)?;
+    let ip: [u8; 4] = route[..4].try_into().ok()?;
+    let port = u16::from_be_bytes(route[4..].try_into().ok()?);
+    let addr = SocketAddr::from((ip, port));
+    (authority.primary == addr || authority.alternative == Some(addr)).then_some((addr, name))
 }

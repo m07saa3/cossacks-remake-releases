@@ -26,10 +26,10 @@ pub(in crate::udp) struct Code {
 }
 
 impl Code {
-    pub(super) fn new(authority: &Authority, seat: u64, now: Duration) -> io::Result<Self> {
+    pub(super) fn new(address: SocketAddr, seat: u64, now: Duration) -> io::Result<Self> {
         let expiry = u32::try_from(now.as_secs() + LIFETIME).map_err(|_| invalid())?;
         Ok(Self {
-            address: authority.public,
+            address,
             base: (seat << 56)
                 | (u64::from_be_bytes(generate_random_bytes()) & 0x00ff_ffff_ffff_ff00),
             expiry,
@@ -148,10 +148,10 @@ impl Book {
         let now = unix_now();
         let mut batches = Vec::new();
         for seat in 1..=10u64 {
-            let code = Code::new(authority, seat, now)?;
+            let code = Code::new(authority.primary, seat, now)?;
             let mut packets = Vec::with_capacity(TICKETS);
             for index in 0..TICKETS {
-                let token = authority.token(now, authority.public, code.base + index as u64)?;
+                let token = authority.token(now, authority.primary, code.base + index as u64)?;
                 packets.push(code.seal(&token)?);
             }
             batches.push(Batch { code, packets });

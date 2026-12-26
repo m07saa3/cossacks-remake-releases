@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn encrypted_route_is_limited_to_configured_guest_endpoints() {
+    let wan: SocketAddr = ([1, 2, 3, 4], INTERNET_PORT).into();
+    let lan: SocketAddr = ([192, 168, 1, 1], INTERNET_PORT).into();
+    let mut authority = Authority::at(wan);
+    authority.alternative = Some(lan);
+    let name = b"guest".as_slice();
+    assert_eq!(requested_route(&authority, name), Some((wan, name)));
+    let mut request = vec![0, 192, 168, 1, 1];
+    request.extend_from_slice(&INTERNET_PORT.to_be_bytes());
+    request.extend_from_slice(name);
+    assert_eq!(requested_route(&authority, &request), Some((lan, name)));
+    assert!(authority.addresses().contains(&lan));
+    assert!(authority.addresses().contains(&wan));
+    request[6] ^= 1;
+    assert!(requested_route(&authority, &request).is_none());
+    request[6] ^= 1;
+    for ip in [[127, 0, 0, 1], [192, 168, 1, 2], [4, 3, 2, 1]] {
+        request[1..5].copy_from_slice(&ip);
+        assert!(requested_route(&authority, &request).is_none());
+    }
+    assert!(requested_route(&authority, &[0]).is_none());
+    let local = Authority::at(lan);
+    assert!(!local.accepts_source(wan.ip()));
+    assert!(local.accepts_source(lan.ip()));
+    let code = codes::Code::new(lan, 1, unix_now()).unwrap();
+    assert!(Invitation::from_code(&code.encode(), PathBuf::new()).is_err());
+    let token = authority.token(unix_now(), lan, code.base).unwrap();
+    assert!(valid_ticket(&token, lan, code.base));
+    assert!(!valid_ticket(&token, wan, code.base));
+}
+
 fn start(id: Id) -> Vec<u8> {
     let client = ClientLogin::<Suite>::start(&mut OsRng, b"secret").unwrap();
     let mut packet = header(START, id);
@@ -90,7 +122,7 @@ fn completed_logins_cache_retries_without_occupying_ipv4_slots() {
 fn lost_grant_expires_without_a_lobby_seat() {
     let mut room = PasswordRoom::new("secret").unwrap();
     let authority = Authority::loopback(1);
-    room.grant(&authority, "guest".into()).unwrap();
+    room.grant(authority.primary, "guest".into()).unwrap();
     room.grants.get_mut(&1).unwrap().issued -= codes::TIMEOUT;
     room.begin_poll();
     assert!(room.grants.is_empty());
@@ -100,9 +132,9 @@ fn lost_grant_expires_without_a_lobby_seat() {
 fn ticket_generation_is_bounded_and_retries_reuse_the_packet() {
     let mut room = PasswordRoom::new("secret").unwrap();
     let authority = Authority::loopback(1);
-    room.grant(&authority, "guest".into()).unwrap();
+    room.grant(authority.primary, "guest".into()).unwrap();
     let code = codes::Code::parse(
-        std::str::from_utf8(&room.grant(&authority, "another".into()).unwrap()).unwrap(),
+        std::str::from_utf8(&room.grant(authority.primary, "another".into()).unwrap()).unwrap(),
         1,
     )
     .unwrap();

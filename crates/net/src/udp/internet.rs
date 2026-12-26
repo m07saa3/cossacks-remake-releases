@@ -43,7 +43,8 @@ pub fn public(ip: Ipv4Addr) -> bool {
 #[derive(Clone)]
 pub(super) struct Authority {
     key: [u8; NETCODE_KEY_BYTES],
-    public: SocketAddr,
+    primary: SocketAddr,
+    alternative: Option<SocketAddr>,
 }
 impl Authority {
     pub(super) fn new(ip: Ipv4Addr) -> io::Result<Self> {
@@ -55,22 +56,57 @@ impl Authority {
         Ok(Self::at((ip, INTERNET_PORT).into()))
     }
 
-    fn at(public: SocketAddr) -> Self {
+    pub(super) fn protected(local: Option<Ipv4Addr>, public: Option<Ipv4Addr>) -> io::Result<Self> {
+        if loopback_only() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let adapters = local
+            .map(|_| local_ipv4_addresses())
+            .transpose()?
+            .unwrap_or_default();
+        routes::validate_host(local, public, &adapters)?;
+        let mut authority = Self::at((public.or(local).ok_or_else(invalid)?, INTERNET_PORT).into());
+        authority.alternative = public.and(local).map(|ip| (ip, INTERNET_PORT).into());
+        Ok(authority)
+    }
+
+    fn at(primary: SocketAddr) -> Self {
         Self {
             key: generate_random_bytes(),
-            public,
+            primary,
+            alternative: None,
         }
     }
     #[cfg(test)]
     pub(super) fn loopback(port: u16) -> Self {
         Self::at((Ipv4Addr::LOCALHOST, port).into())
     }
+    #[cfg(test)]
+    pub(super) fn with_relay(mut self, relay: SocketAddr) -> Self {
+        assert!(relay.ip().is_loopback());
+        self.alternative = Some(relay);
+        self
+    }
+    #[cfg(test)]
+    pub(super) fn set_test_port(&mut self, port: u16) {
+        assert!(self.primary.ip().is_loopback());
+        self.primary.set_port(port);
+    }
+
+    pub(super) fn accepts_source(&self, source: IpAddr) -> bool {
+        matches!(self.primary.ip(), IpAddr::V4(ip) if public(ip))
+            || source.is_loopback()
+            || matches!(source, IpAddr::V4(ip) if is_private_ipv4(ip))
+    }
 
     pub(super) fn addresses(&self) -> Vec<SocketAddr> {
-        vec![
-            self.public,
-            (Ipv4Addr::LOCALHOST, self.public.port()).into(),
-        ]
+        let mut addresses = vec![self.primary];
+        addresses.extend(self.alternative);
+        let local = (Ipv4Addr::LOCALHOST, self.primary.port()).into();
+        if !addresses.contains(&local) {
+            addresses.push(local);
+        }
+        addresses
     }
     pub(super) fn authentication(&self) -> ServerAuthentication {
         ServerAuthentication::Secure {
@@ -91,7 +127,7 @@ impl Authority {
         .map_err(io::Error::other)
     }
     pub(super) fn local_auth(&self, addr: SocketAddr) -> io::Result<(u64, ClientAuthentication)> {
-        if !addr.ip().is_loopback() || addr.port() != self.public.port() {
+        if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || addr.port() != self.primary.port() {
             return Err(invalid());
         }
         let id = u64::from_le_bytes(generate_random_bytes()) | (255u64 << 56);

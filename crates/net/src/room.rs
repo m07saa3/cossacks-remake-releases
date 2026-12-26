@@ -285,8 +285,19 @@ impl RoomHost {
         options: Vec<u8>,
         password: &str,
     ) -> io::Result<Self> {
+        Self::protected(None, Some(ip), name, options, password)
+    }
+
+    /// Одна защищённая комната UDP 7778 на выбранных адресах LAN/VPN и интернета.
+    pub fn protected(
+        local: Option<std::net::Ipv4Addr>,
+        public: Option<std::net::Ipv4Addr>,
+        name: String,
+        options: Vec<u8>,
+        password: &str,
+    ) -> io::Result<Self> {
         Self::new(
-            UdpServerTransport::internet_password(ip, password)?,
+            UdpServerTransport::protected(local, public, password)?,
             name,
             options,
         )

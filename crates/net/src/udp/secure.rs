@@ -57,6 +57,9 @@ impl SecureServer {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(e) => return Err(e),
             };
+            if !self.authority.accepts_source(addr.ip()) {
+                continue;
+            }
             if let Some(response) = self
                 .book
                 .as_ref()

@@ -20,9 +20,11 @@
 //!   unsecure») — для LAN достаточно bind 0.0.0.0 без выяснения своего IP.
 
 mod internet;
+mod routes;
 mod secure;
 use internet::Authority;
 pub use internet::{public as is_public_ipv4, Invitation, INTERNET_PORT};
+pub use routes::{is_private_ipv4, local_ipv4_addresses};
 
 use crate::transport::{PeerId, Transport, TransportEvent};
 use renet::{ChannelConfig, ConnectionConfig, RenetClient, RenetServer, SendType, ServerEvent};
@@ -186,8 +188,12 @@ impl UdpServerTransport {
         let authority = Authority::new(public)?;
         Self::bind_inner(INTERNET_PORT, true, Some(authority))
     }
-    pub(crate) fn internet_password(public: Ipv4Addr, password: &str) -> io::Result<Self> {
-        let authority = Authority::new(public)?;
+    pub(crate) fn protected(
+        local: Option<Ipv4Addr>,
+        public: Option<Ipv4Addr>,
+        password: &str,
+    ) -> io::Result<Self> {
+        let authority = Authority::protected(local, public)?;
         let room = internet::PasswordRoom::new(password)?;
         Self::bind_with_password(INTERNET_PORT, true, Some(authority), Some(room))
     }
@@ -195,6 +201,16 @@ impl UdpServerTransport {
     pub(crate) fn password_loopback(port: u16, password: &str) -> io::Result<Self> {
         let room = internet::PasswordRoom::new(password)?;
         Self::bind_with_password(port, false, Some(Authority::loopback(port)), Some(room))
+    }
+    #[cfg(test)]
+    pub(crate) fn password_loopback_relay(relay: SocketAddr, password: &str) -> io::Result<Self> {
+        let room = internet::PasswordRoom::new(password)?;
+        Self::bind_with_password(
+            0,
+            false,
+            Some(Authority::loopback(0).with_relay(relay)),
+            Some(room),
+        )
     }
     #[cfg(test)]
     pub(crate) fn internet_loopback(port: u16) -> io::Result<Self> {
@@ -254,12 +270,13 @@ impl UdpServerTransport {
         let socket = UdpSocket::bind(addr)?;
         let addr = socket.local_addr()?;
         #[cfg(test)]
-        let authority = if port == 0 && authority.is_some() {
-            Some(Authority::loopback(addr.port()))
-        } else {
-            authority
-        };
-        if authority.is_none() && !addr.ip().is_loopback() && addr.port() == INTERNET_PORT {
+        let authority = authority.map(|mut auth| {
+            if port == 0 {
+                auth.set_test_port(addr.port());
+            }
+            auth
+        });
+        if authority.is_none() && addr.port() == INTERNET_PORT {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "UDP 7778 зарезервирован для интернет-комнат по приглашению",
@@ -543,6 +560,12 @@ impl UdpClientTransport {
         disable_udp_connreset(&socket)?;
         let addr = socket.local_addr()?;
         let authority = link.and_then(|l| l.authority.lock().expect("local auth").clone());
+        if server.port() == INTERNET_PORT && authority.is_none() && invitation.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "UDP 7778 требует защищённого подключения",
+            ));
+        }
         let transport = if let Some(inv) = invitation.as_ref().filter(|inv| inv.needs_login()) {
             ClientTransport::Login(internet::Login::start(inv.clone(), socket)?)
         } else if let Some(inv) = invitation.as_ref().filter(|inv| inv.needs_fetch()) {

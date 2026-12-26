@@ -85,7 +85,19 @@ fn authenticate(
     drop(password);
     let mut finish = header(FINISH, id);
     finish.extend_from_slice(&authenticated.message.serialize());
-    let finish = seal(&authenticated.session_key[..32], finish, name.as_bytes())?;
+    let SocketAddr::V4(route) = address else {
+        return Err(invalid());
+    };
+    // Keep the original public login wire format. A NUL cannot start a valid
+    // name, so the encrypted private route has an unambiguous discriminator.
+    let mut identity = Vec::new();
+    if !public(*route.ip()) {
+        identity.push(0);
+        identity.extend_from_slice(&route.ip().octets());
+        identity.extend_from_slice(&route.port().to_be_bytes());
+    }
+    identity.extend_from_slice(name.as_bytes());
+    let finish = seal(&authenticated.session_key[..32], finish, &identity)?;
     let prefix = header(GRANT, id);
     let reply = exchange(socket, address, &finish, &prefix, deadline, stop)?;
     let payload = open(&authenticated.session_key[32..], &prefix, &reply)?;

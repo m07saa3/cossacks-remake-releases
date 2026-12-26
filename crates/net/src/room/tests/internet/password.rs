@@ -223,11 +223,61 @@ fn in_memory_rejoin_when_profile_is_unavailable() {
 
 #[test]
 fn two_players_match_rejoin_and_hash() {
+    match_rejoin(None);
+}
+
+#[test]
+fn two_routes_one_match_and_rejoin() {
+    let relay = std::net::UdpSocket::bind(std::net::SocketAddr::from(([127, 0, 0, 2], 0))).unwrap();
+    match_rejoin(Some(relay));
+}
+
+fn match_rejoin(relay: Option<std::net::UdpSocket>) {
     let profile = Profile::new();
-    let mut room = password_room(0);
+    let mut room = if let Some(socket) = &relay {
+        RoomHost::new(
+            UdpServerTransport::password_loopback_relay(socket.local_addr().unwrap(), PASSWORD)
+                .unwrap(),
+            "host".into(),
+            vec![7],
+        )
+        .unwrap()
+    } else {
+        password_room(0)
+    };
+    let addr = room.local_addr();
     let port = room.local_addr().port();
     let mut a = join(port, PASSWORD, "guest", &profile.0);
-    let mut b = join(port, PASSWORD, "second", &profile.0);
+    let (_stop, stopped) = std::sync::mpsc::channel::<()>();
+    let mut b = if let Some(socket) = relay {
+        let via = socket.local_addr().unwrap();
+        let invitation =
+            Invitation::relay_password(via, PASSWORD, "second", profile.0.clone()).unwrap();
+        // A one-client UDP forwarder models a second route without binding
+        // any external interface. The host still has one socket and session.
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        std::thread::spawn(move || {
+            let mut client = None;
+            let mut buf = [0; 2048];
+            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                let Ok((n, from)) = socket.recv_from(&mut buf) else {
+                    continue;
+                };
+                let to = if from == addr {
+                    client.unwrap()
+                } else {
+                    client = Some(from);
+                    addr
+                };
+                socket.send_to(&buf[..n], to).unwrap();
+            }
+        });
+        RoomGuest::invited(invitation, "second".into()).unwrap()
+    } else {
+        join(port, PASSWORD, "second", &profile.0)
+    };
     until(|| {
         room.poll();
         a.poll() == GuestStatus::Lobby
@@ -260,8 +310,18 @@ fn two_players_match_rejoin_and_hash() {
     let ticket = socket.invitation().unwrap();
     let mut client = ClientSession::from_transport("guest", None, &socket);
     let mut second_socket = b.into_transport();
+    let second_ticket = second_socket.invitation().unwrap();
+    let mixed = ticket.address() != second_ticket.address();
     let mut second = ClientSession::from_transport("second", None, &second_socket);
     let link = LocalHostLink::default();
+    server.authorize_local(&link);
+    let mut local = UdpClientTransport::connect_with_host(addr, Some(&link)).unwrap();
+    let mut player = ClientSession::new("host", Some(0));
+    until(|| {
+        exchange(&mut server, &mut host, &mut local, &mut player, &link);
+        player.state() == ClientState::Live
+    });
+    assert_eq!(player.side(), Some(0));
     until(|| {
         exchange(&mut server, &mut host, &mut socket, &mut client, &link);
         exchange(
@@ -291,6 +351,28 @@ fn two_players_match_rejoin_and_hash() {
         state_hash(second.world().unwrap()),
         state_hash(host.world())
     );
+    if mixed {
+        let second_side = second.side();
+        drop(second_socket);
+        let mut second_socket = UdpClientTransport::connect_invited(second_ticket).unwrap();
+        let mut resumed = ClientSession::new("second", None);
+        until(|| {
+            exchange(
+                &mut server,
+                &mut host,
+                &mut second_socket,
+                &mut resumed,
+                &link,
+            );
+            resumed.state() == ClientState::Live
+                && resumed.world().unwrap().tick == host.world().tick
+        });
+        assert_eq!(resumed.side(), second_side);
+        assert_eq!(
+            state_hash(resumed.world().unwrap()),
+            state_hash(host.world())
+        );
+    }
     drop(socket);
     drop(client);
     let mut impostor = join(port, PASSWORD, "guest", &profile.0.join("other"));

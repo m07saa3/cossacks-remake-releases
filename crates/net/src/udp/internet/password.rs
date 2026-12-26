@@ -106,10 +106,10 @@ impl Invitation {
         name: &str,
         spent: PathBuf,
     ) -> io::Result<Self> {
-        if loopback_only() || !public(ip) {
+        if loopback_only() || !(public(ip) || is_private_ipv4(ip)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Укажите внешний IPv4",
+                "Укажите локальный или внешний IPv4",
             ));
         }
         Self::password_at((ip, INTERNET_PORT).into(), password, name, spent)
@@ -134,6 +134,17 @@ impl Invitation {
                 used: 0,
             }))),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relay_password(
+        address: SocketAddr,
+        password: &str,
+        name: &str,
+        spent: PathBuf,
+    ) -> io::Result<Self> {
+        assert!(address.ip().is_loopback());
+        Self::password_at(address, password, name, spent)
     }
 
     #[cfg(test)]
