@@ -23,7 +23,7 @@
 //!
 //! Размер промежуточных буферов — [`BLUR_SIZE`]; выбор объяснён там же.
 
-use crate::settings::PostOptions;
+use crate::settings::{PostOptions, SettingsScreen, SettingsStore};
 use bevy::asset::AssetServer;
 use bevy::core_pipeline::{Core2d, Core2dSystems, FullscreenShader};
 use bevy::prelude::*;
@@ -127,7 +127,7 @@ impl Plugin for TonePlugin {
         render_app
             .init_resource::<SeasonIndex>()
             .init_resource::<ToneFog>()
-            .add_systems(ExtractSchedule, (extract_season, extract_fog))
+            .add_systems(ExtractSchedule, (extract_season, extract_fog, extract_post))
             .add_systems(RenderStartup, init_tone)
             .add_systems(RenderStartup, init_ui_gamma.after(init_ui_pipeline))
             // Тон-ядро оригинала — последнее, что трогает кадр сцены; UI
@@ -142,8 +142,7 @@ impl Plugin for TonePlugin {
             .get_resource::<crate::settings::SettingsStore>()
             .map(|s| s.video.post)
             .unwrap_or_default();
-        // Камере и рендеру нужен один снимок параметров даже при повторном
-        // входе в партию. Пайплайны создаются один раз при старте.
+        // DOF определяет layout глубины камеры на весь запуск.
         app.insert_resource(post);
         let presets = Presets::load(
             app.world()
@@ -151,9 +150,55 @@ impl Plugin for TonePlugin {
                 .and_then(|d| d.0.as_deref()),
         );
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.insert_resource(post).insert_resource(presets);
+            render_app
+                .insert_resource(post)
+                .insert_resource(presets)
+                .insert_resource(ToneSelection::new(post));
         }
     }
+}
+
+#[derive(Resource)]
+struct ToneSelection {
+    requested: usize,
+    ready: usize,
+}
+
+impl ToneSelection {
+    fn new(post: PostOptions) -> Self {
+        let index = Self::index(post);
+        Self {
+            requested: index,
+            ready: index,
+        }
+    }
+
+    fn index(post: PostOptions) -> usize {
+        if post.dof {
+            usize::from(post.ssao) | (usize::from(post.fxaa) << 1)
+        } else {
+            0
+        }
+    }
+}
+
+fn extract_post(
+    screen: Extract<Option<Res<SettingsScreen>>>,
+    store: Extract<Option<Res<SettingsStore>>>,
+    startup: Res<PostOptions>,
+    mut selection: ResMut<ToneSelection>,
+) {
+    let mut post = *startup;
+    if let Some(video) = screen
+        .as_ref()
+        .filter(|s| s.open)
+        .map(|s| s.draft.video)
+        .or_else(|| store.as_ref().map(|s| s.video))
+    {
+        post.ssao = video.post.ssao;
+        post.fxaa = video.post.fxaa;
+    }
+    selection.requested = ToneSelection::index(post);
 }
 
 fn tone_defs(post: PostOptions, multisampled: bool, vendor: u32) -> Vec<ShaderDefVal> {
@@ -198,7 +243,7 @@ struct ToneRes {
     depth_layout: Option<BindGroupLayoutDescriptor>,
     fog_layout: Option<BindGroupLayoutDescriptor>,
     sampler: Sampler,
-    tone: CachedRenderPipelineId,
+    tone: Vec<CachedRenderPipelineId>,
     filter: CachedRenderPipelineId,
     copy: CachedRenderPipelineId,
     gauss: CachedRenderPipelineId,
@@ -324,7 +369,19 @@ fn init_tone(
         )
     });
     tone.layout.extend(fog_layout.iter().cloned());
-    tone.fragment.as_mut().unwrap().shader_defs = tone_defs(*post, multisampled, adapter.vendor);
+    let variants = (0..if post.dof { 4 } else { 1 })
+        .map(|index| {
+            let mut variant = tone.clone();
+            let options = PostOptions {
+                ssao: index & 1 != 0,
+                fxaa: index & 2 != 0,
+                ..*post
+            };
+            variant.fragment.as_mut().unwrap().shader_defs =
+                tone_defs(options, multisampled, adapter.vendor);
+            cache.queue_render_pipeline(variant)
+        })
+        .collect();
     commands.insert_resource(ToneRes {
         contrast,
         filter: cache.queue_render_pipeline(offscreen("tone_filter", "filter_pass")),
@@ -332,7 +389,7 @@ fn init_tone(
         gauss: cache.queue_render_pipeline(offscreen("tone_gauss", "gauss_pass")),
         hdr: [make("tone_hdr_a"), make("tone_hdr_b")],
         blur: [make("tone_blur_a"), make("tone_blur_b")],
-        tone: cache.queue_render_pipeline(tone),
+        tone: variants,
         depth_layout,
         fog_layout,
         layout,
@@ -351,7 +408,7 @@ fn tone_pass(
     ),
     cache: Res<PipelineCache>,
     res: Res<ToneRes>,
-    season: Res<SeasonIndex>,
+    options: (Res<SeasonIndex>, ResMut<ToneSelection>),
     mut ctx: RenderContext,
 ) {
     // В меню игровой камеры нет. В матче готовый кадр первой камеры
@@ -359,11 +416,18 @@ fn tone_pass(
     let Ok((scene_target, depth, scene_view)) = scenes.single() else {
         return;
     };
+    let (season, mut selection) = options;
+    if cache
+        .get_render_pipeline(res.tone[selection.requested])
+        .is_some()
+    {
+        selection.ready = selection.requested;
+    }
     let (Some(filter), Some(copy), Some(gauss), Some(tone)) = (
         cache.get_render_pipeline(res.filter),
         cache.get_render_pipeline(res.copy),
         cache.get_render_pipeline(res.gauss),
-        cache.get_render_pipeline(res.tone),
+        cache.get_render_pipeline(res.tone[selection.ready]),
     ) else {
         // Во время компиляции видна подложка экрана загрузки.
         return;

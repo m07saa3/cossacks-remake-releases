@@ -336,45 +336,62 @@ pub fn spawn_checkbox(
     on: bool,
     marker: impl Bundle,
 ) {
+    spawn_optional_checkbox(parent, atlas, images, fonts, label, on, Some(marker));
+}
+
+/// При недоступной опции остаётся только изображение и подпись.
+pub fn spawn_optional_checkbox(
+    parent: &mut ChildSpawnerCommands,
+    atlas: &mut HudAtlasRes,
+    images: &mut Assets<Image>,
+    fonts: &BitFonts,
+    label: &str,
+    on: bool,
+    marker: Option<impl Bundle>,
+) {
     let (w, h) = atlas.size_or(&normal_of(atlas, CHECKBOX_MATERIAL), CHECKBOX_SIZE);
     let text_w = fonts.text_width(COMBOBOX_FONT, label);
-    parent
-        .spawn((
-            Button,
-            WidgetCheckbox { on },
-            crate::ui::UiButton,
-            marker,
+    let mut root = parent.spawn(Node {
+        width: Val::Px(checkbox_hitbox_width(text_w)),
+        height: Val::Px(h),
+        flex_shrink: 0.0,
+        ..default()
+    });
+    let enabled = marker.is_some();
+    if let Some(marker) = marker {
+        root.insert((Button, WidgetCheckbox { on }, crate::ui::UiButton, marker))
+            .remove::<BackgroundColor>();
+    }
+    root.with_children(|row| {
+        let mut square = row.spawn(Node {
+            width: Val::Px(w),
+            height: Val::Px(h),
+            ..default()
+        });
+        let state = ButtonState::resolve(enabled, on, false, false);
+        if let Some(img) = atlas.button_image(CHECKBOX_MATERIAL, state.suffix(), images) {
+            square.insert(ImageNode::new(img));
+        }
+        row.spawn((
+            BitText::new(
+                COMBOBOX_FONT,
+                label,
+                if enabled {
+                    BTN_LABEL_COLOR
+                } else {
+                    BTN_LABEL_COLOR.with_alpha(BTN_LABEL.3 * crate::lobby::BTN_DIM_BLEND)
+                },
+            ),
             Node {
-                width: Val::Px(checkbox_hitbox_width(text_w)),
-                height: Val::Px(h),
-                flex_shrink: 0.0,
+                position_type: PositionType::Absolute,
+                left: Val::Px(CHECKBOX_LABEL_DX),
+                top: Val::Px(CHECKBOX_LABEL_DY),
+                width: Val::Px(text_w),
+                height: Val::Px(fonts.char_height(COMBOBOX_FONT)),
                 ..default()
             },
-        ))
-        // UiButton включает звук. У общей зоны нет заливки для ui::button_colors.
-        .remove::<BackgroundColor>()
-        .with_children(|row| {
-            let mut square = row.spawn(Node {
-                width: Val::Px(w),
-                height: Val::Px(h),
-                ..default()
-            });
-            let state = ButtonState::resolve(true, on, false, false);
-            if let Some(img) = atlas.button_image(CHECKBOX_MATERIAL, state.suffix(), images) {
-                square.insert(ImageNode::new(img));
-            }
-            row.spawn((
-                BitText::new(COMBOBOX_FONT, label, BTN_LABEL_COLOR),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(CHECKBOX_LABEL_DX),
-                    top: Val::Px(CHECKBOX_LABEL_DY),
-                    width: Val::Px(text_w),
-                    height: Val::Px(fonts.char_height(COMBOBOX_FONT)),
-                    ..default()
-                },
-            ));
-        });
+        ));
+    });
 }
 
 /// Одно переключение по тому же фронту, что и в settings::buttons.

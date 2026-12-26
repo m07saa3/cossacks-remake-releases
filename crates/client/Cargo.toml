@@ -38,6 +38,7 @@ ron.workspace = true
 half.workspace = true
 # dds — DXT-текстуры игры (диффузки юнитов, терраин)
 bevy = { workspace = true, features = ["dds"] }
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

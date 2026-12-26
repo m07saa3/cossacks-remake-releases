@@ -42,15 +42,15 @@
 //!
 //! **Долги вкладки «Видео»** (N-C20c, замер `docs/port/bricks/N-C20c.md`).
 //! Опции без виджета: язык интерфейса (одна зашитая локаль), качество текстур, фильтрация/анизотропия
-//! (у нас всегда 1×), тип шейдеров, отражения воды, SSAO, FXAA — правая
+//! (у нас всегда 1×), тип шейдеров, отражения воды — правая
 //! колонка «Качество» короче оригинала на все эти пункты разом. Разрешение
 //! КАРТЫ ТЕНЕЙ (`shadow_map`) хранится и переживает «Принять», но
 //! применяется только со следующего запуска: наш `render/vat.wgsl` печёт шаг
 //! тапа тени в шейдер-деф `SHADOW_MAP_SIZE` (`render/mod.rs`), а не читает
 //! его из ресурса каждый кадр, — живая смена расползлась бы несовпадением
 //! текстуры и шага выборки (оригинал меняет её вживую, `SetShadowMapSize`,
-//! `eventsettings.inc:490`). Остальные пять полей вкладки (разрешение окна,
-//! режим дисплея, vsync, фиксация мыши, «Тени» вкл/выкл) применяются К
+//! `eventsettings.inc:490`). Остальные поля вкладки (разрешение окна,
+//! режим дисплея, vsync, фиксация мыши, «Тени», SSAO, FXAA) применяются К
 //! ДВИЖКУ СРАЗУ, как и в оригинале ([`apply_video`]).
 //!
 //! **Протокол §11 «Смена разрешения»** (круг 2 N-C20c). Явный выбор пункта
@@ -114,6 +114,8 @@ use bevy::window::{
 use client::logic::hotkeys;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+mod window;
 
 // ======================================================================
 // Хранилище (improvements: settings-global-single-store)
@@ -232,18 +234,11 @@ impl GameOptions {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoOptions {
-    /// `Resolution` (§5.1 №2). `None` — «как дал движок»: окно вольно менять
-    /// размер само (перетаскивание рамки, безрамочный полный экран под
-    /// монитор). При откате эксклюзивного режима восстанавливаем фактический
-    /// режим до переключения. `Some((w,h))` — явный выбор
-    /// из списка, построенного по реальным видеорежимам монитора
-    /// ([`resolution_list`]); применяется вживую ТОЛЬКО в эксклюзивном полном
-    /// экране (`display_mode == Fullscreen`) — ровно там, где оригинал вообще
-    /// разрешает его менять (§11 п.3, модалка «доступно только в полном
-    /// экране» в двух других режимах). Нумерация и порядок режимов в
-    /// оригинале — целиком движковые (спека §17 п.4), точного совпадения
-    /// списка не требуется.
+    /// Эксклюзивный видеорежим, None — текущий режим монитора.
     pub resolution: Option<(u32, u32)>,
+    /// Последний принятый физический размер клиентской области обычного окна.
+    #[serde(default)]
+    pub window_resolution: Option<(u32, u32)>,
     /// Старые оконные профили позволяли выбрать размер без подтверждения.
     /// Только подтверждённый размер переносим обратно в полный экран.
     pub fullscreen_confirmed: bool,
@@ -262,8 +257,7 @@ pub struct VideoOptions {
     /// компоненте `DirectionalLight` не завязан на шейдер-деф, в отличие от
     /// разрешения карты.
     pub shadow_enabled: bool,
-    /// Постобработка сцены. Читается из settings.ron при старте,
-    /// независимо от выбора качества теней в интерфейсе.
+    /// DOF и контраст задаются при запуске, SSAO и FXAA переключаются вживую.
     pub post: PostOptions,
 }
 
@@ -298,6 +292,7 @@ impl Default for VideoOptions {
     fn default() -> Self {
         VideoOptions {
             resolution: None,
+            window_resolution: None,
             fullscreen_confirmed: false,
             display_mode: DisplayMode::WindowedFullscreen,
             vsync: false,
@@ -447,11 +442,7 @@ impl ShadowMap {
     }
 }
 
-/// Пункт комбобокса «Качество графики» (`Preset`, §5.3). Сравниваются ТОЛЬКО
-/// два поля, которыми мы реально управляем (`shadow_map`, `shadow_enabled`):
-/// у оригинала их восемь, а шесть остальных (шейдер/текстуры/фильтрация/
-/// вода/SSAO/FXAA) не управляются комбобоксом качества, поэтому
-/// в сравнение не входят.
+/// Качество графики определяется тенями и доступными эффектами сцены.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Preset {
     Low,
@@ -463,18 +454,22 @@ pub enum Preset {
 impl Preset {
     pub const ORDER: [Preset; 4] = [Preset::Low, Preset::Medium, Preset::High, Preset::Custom];
 
-    /// `_gui_FindCurrentVideoPreset` (`gui.script:2533-2602`), урезано до
-    /// двух полей (`config.res:698-753`).
+    /// `_gui_FindCurrentVideoPreset` (`gui.script:2533-2602`).
     pub fn current(video: &VideoOptions) -> Preset {
-        match (video.shadow_map, video.shadow_enabled) {
+        let preset = match (video.shadow_map, video.shadow_enabled) {
             (ShadowMap::S2048, true) => Preset::High,
             (ShadowMap::S1024, true) => Preset::Medium,
             (ShadowMap::S1024, false) => Preset::Low,
             _ => Preset::Custom,
+        };
+        let effects = preset == Preset::High;
+        if video.post.dof && (video.post.ssao != effects || video.post.fxaa != effects) {
+            return Preset::Custom;
         }
+        preset
     }
 
-    /// `SetupVideoPreset` (`config.res:689-753`) для двух наших полей.
+    /// `SetupVideoPreset` (`config.res:689-755`).
     /// `Custom` в списке только «набегает» сам — нажатие на него не меняет
     /// ничего.
     pub fn apply(self, video: &mut VideoOptions) {
@@ -491,7 +486,11 @@ impl Preset {
                 video.shadow_map = ShadowMap::S2048;
                 video.shadow_enabled = true;
             }
-            Preset::Custom => {}
+            Preset::Custom => return,
+        }
+        if video.post.dof {
+            video.post.ssao = self == Preset::High;
+            video.post.fxaa = self == Preset::High;
         }
     }
 }
@@ -545,6 +544,14 @@ pub fn load() -> SettingsStore {
 /// Разбор содержимого файла (вынесен из [`load`] ради теста round-trip).
 pub fn from_ron(text: &str) -> SettingsStore {
     let mut store: SettingsStore = ron::from_str(text).unwrap_or_default();
+    let video = &mut store.video;
+    if !video.fullscreen_confirmed && video.display_mode != DisplayMode::Fullscreen {
+        let legacy = video.resolution.take();
+        if video.display_mode == DisplayMode::Window {
+            video.window_resolution = video.window_resolution.or(legacy);
+        }
+    }
+    video.window_resolution = video.window_resolution.filter(|&(w, h)| w > 0 && h > 0);
     crate::menu::address::validate_saved(&mut store);
     store
 }
@@ -647,6 +654,7 @@ pub struct SettingsScreen {
     /// Протокол §11: `Some` пока не отвечено «Принять»/«Отменить» на смену
     /// разрешения (см. [`ResolutionConfirm`]).
     pub resolution_confirm: Option<ResolutionConfirm>,
+    window: window::Control,
     /// Подстраница вкладки «Горячие клавиши» (`gint_settings_hotkeyspage`,
     /// N-C20d) — глобальная, не вкладочная: оригинал не сбрасывает её при
     /// уходе с вкладки, только при клике по одной из двух кнопок подстраниц
@@ -707,6 +715,7 @@ impl SettingsScreen {
         self.in_match = in_match;
         self.tab = Tab::Video;
         self.draft = store.clone();
+        self.window.enter();
         self.drag = None;
         self.close_combo_lists();
         self.resolution_confirm = None;
@@ -717,6 +726,7 @@ impl SettingsScreen {
     /// настройками. Записью на диск занимается вызывающий
     /// ([`accept_and_save`]) — чистой функции без ввода-вывода нужны тесты.
     pub fn accept(&mut self, store: &mut SettingsStore) {
+        self.window.accept();
         *store = self.draft.clone();
         self.close();
     }
@@ -725,6 +735,7 @@ impl SettingsScreen {
     /// — в том числе того, что уже применено к движку (improvements
     /// `settings-screen-bugfixes`: у оригинала разрешение оставалось).
     pub fn cancel(&mut self, store: &SettingsStore) {
+        self.window.cancel();
         self.draft = store.clone();
         self.close();
     }
@@ -865,7 +876,7 @@ impl SettingsScreen {
 
     /// Клик по полю «Разрешение».
     pub fn toggle_resolution_list(&mut self) {
-        if self.draft.video.display_mode != DisplayMode::Fullscreen {
+        if self.draft.video.display_mode == DisplayMode::WindowedFullscreen {
             return;
         }
         let open = !self.resolution_open;
@@ -881,7 +892,18 @@ impl SettingsScreen {
     /// применяется вживую в тот же кадр ([`apply_video`]), модалка только
     /// СПРАШИВАЕТ подтверждение (`eventsettings.inc:463-476`).
     pub fn pick_resolution(&mut self, value: Option<(u32, u32)>, now: f32) {
-        if self.draft.video.display_mode != DisplayMode::Fullscreen {
+        if self.draft.video.display_mode == DisplayMode::WindowedFullscreen {
+            return;
+        }
+        self.resolution_open = false;
+        self.rev += 1;
+        if self.draft.video.display_mode == DisplayMode::Window {
+            if let Some(size) = value.filter(|&(w, h)| w > 0 && h > 0) {
+                self.window.choose(size);
+            }
+            return;
+        }
+        if value.is_some_and(|(w, h)| w == 0 || h == 0) {
             return;
         }
         let previous = self.draft.video.resolution;
@@ -894,8 +916,6 @@ impl SettingsScreen {
             }
         }
         self.draft.video.resolution = value;
-        self.resolution_open = false;
-        self.rev += 1;
     }
 
     /// Тег 401 «Принять» (`eventmodalmessage.inc:60-65`): новое разрешение
@@ -927,6 +947,10 @@ impl SettingsScreen {
 
     /// Выбор пункта списка режимов дисплея (`:551-558`).
     pub fn pick_display(&mut self, mode: DisplayMode) {
+        self.close_combo_lists();
+        if mode != self.draft.video.display_mode {
+            self.window.change_mode();
+        }
         // Размер оконного режима может быть вдвое уже монитора. Не меняем
         // видеорежим по старому значению без явного выбора и таймера отката.
         if self.draft.video.display_mode == DisplayMode::Fullscreen {
@@ -970,7 +994,7 @@ pub fn defaults_for_tab(draft: &mut Draft, tab: Tab) {
     match tab {
         // `:235` — сбрасывается `bfreezoom := False`. `:841-845` — ЕСЛИ вкладка
         // «Видео», ДОПОЛНИТЕЛЬНО применяется весь пресет High
-        // (`SetupVideoPreset`, восемь полей — у нас два, [`Preset::apply`]).
+        // (`SetupVideoPreset`, [`Preset::apply`]).
         // `:847-848` гасит vsync БЕЗУСЛОВНО, на любой вкладке — сужаем до
         // вкладки «Видео», как и остальные починки `settings-screen-bugfixes`.
         Tab::Video => {
@@ -1235,6 +1259,8 @@ pub enum Check {
     FreeZoom,
     /// `ShadowMapEnabled` (§5.2 №6).
     ShadowEnabled,
+    Ssao,
+    Fxaa,
 }
 
 impl Check {
@@ -1261,6 +1287,8 @@ impl Check {
             Check::ClipMouse => "bclipmouse",
             Check::FreeZoom => "bfreezoom",
             Check::ShadowEnabled => "shadowmapenabled",
+            Check::Ssao => "ssaoenable",
+            Check::Fxaa => "fxaaenable",
         }
     }
 
@@ -1289,6 +1317,8 @@ impl Check {
             Check::ClipMouse => ("gui", "settings.text.clampingmouse", "Фиксация мыши в окне"),
             Check::FreeZoom => ("tools", "CFG.PROFILE.FREEZOOM", "Снять ограничения камеры"),
             Check::ShadowEnabled => ("tools", "CFG.PROFILE.SHADOWMAPENABLED", "Тени"),
+            Check::Ssao => ("tools", "CFG.PROFILE.SSAO", "SSAO"),
+            Check::Fxaa => ("tools", "CFG.PROFILE.FXAA", "FXAA"),
         }
     }
 
@@ -1322,12 +1352,21 @@ impl Check {
             Check::ClipMouse => d.video.clip_mouse,
             Check::FreeZoom => d.video.free_zoom,
             Check::ShadowEnabled => d.video.shadow_enabled,
+            Check::Ssao => d.video.post.ssao,
+            Check::Fxaa => d.video.post.fxaa,
         }
     }
 
     /// Тумблер (`bChecked := not GetGUIElementChecked(elm)`,
     /// `eventsettings.inc:615-657`).
+    fn enabled(self, d: &Draft) -> bool {
+        d.video.post.dof || !matches!(self, Self::Ssao | Self::Fxaa)
+    }
+
     pub fn toggle(self, d: &mut Draft) {
+        if !self.enabled(d) {
+            return;
+        }
         let slot = match self {
             Check::Mute => &mut d.sound.mute,
             Check::Autosave => &mut d.game.autosave,
@@ -1338,6 +1377,8 @@ impl Check {
             Check::ClipMouse => &mut d.video.clip_mouse,
             Check::FreeZoom => &mut d.video.free_zoom,
             Check::ShadowEnabled => &mut d.video.shadow_enabled,
+            Check::Ssao => &mut d.video.post.ssao,
+            Check::Fxaa => &mut d.video.post.fxaa,
         };
         *slot = !*slot;
     }
@@ -1624,8 +1665,8 @@ pub fn video_rows() -> ([f32; 3], [f32; 3]) {
 
 /// Вертикали ПРАВОЙ колонки «Качество» вкладки «Видео» (§5.2). У оригинала
 /// перед «Разрешением карты теней» стоят ещё пять строк (текстуры/
-/// фильтрация/шейдер/вода) — у нас их нет (долг), поэтому наши два пункта
-/// (комбобокс + чекбокс) едут к верху панели, как и укороченная правая
+/// фильтрация/шейдер/вода) — у нас их нет (долг), поэтому четыре пункта
+/// (комбобокс + три чекбокса) едут к верху панели, как и укороченная правая
 /// колонка вкладки «Управление» ([`control_rows`]).
 pub fn video_quality_rows() -> (f32, f32) {
     let combo = BASE_OFFSET_Y;
@@ -1731,6 +1772,7 @@ pub fn sync(
     roots: Query<Entity, With<SettingsRoot>>,
     windows: Query<&Window>,
     monitors: DisplayMonitor,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
 ) {
     let _s = crate::perfprobe::span("  наст: sync");
     if !screen.open {
@@ -1762,7 +1804,12 @@ pub fn sync(
         physical,
         monitor.map(|(id, _)| id),
     ));
-    if screen.built == layout && !roots.is_empty() {
+    if !roots.is_empty()
+        && (screen.built == layout
+            || mouse.is_some_and(|m| {
+                m.pressed(MouseButton::Left) && !m.just_pressed(MouseButton::Left)
+            }))
+    {
         return;
     }
     for e in &roots {
@@ -2210,8 +2257,8 @@ fn control_tab(
 }
 
 /// Вкладка «Видео» (`showsettings.inc:746-849`, каталог §5.1-5.2). Правая
-/// колонка короче оригинала на ШЕСТЬ пунктов (текстуры/фильтрация/шейдер/
-/// вода/SSAO/FXAA) — долг записан в шапке модуля, а не мёртвыми виджетами.
+/// колонка короче оригинала на четыре пункта (текстуры, фильтрация,
+/// шейдеры, отражения воды).
 #[allow(clippy::too_many_arguments)]
 fn video_tab(
     p: &mut ChildSpawnerCommands,
@@ -2270,7 +2317,8 @@ fn video_tab(
     // ---- «Разрешение» ----
     // Фактический размер клиентской области, в том числе при отказе ОС
     // от запрошенного режима и при масштабе рабочего стола выше 100%.
-    let selectable = screen.draft.video.display_mode == DisplayMode::Fullscreen;
+    let selectable = screen.draft.video.display_mode != DisplayMode::WindowedFullscreen
+        && !resolutions.is_empty();
     let res_text = format!("{} x {}", physical.x, physical.y);
     let res_selected = resolutions
         .iter()
@@ -2424,16 +2472,24 @@ fn video_tab(
                 },
             );
         });
-    spawn_check(
-        p,
-        atlas,
-        images,
-        fonts,
-        (quality_x + CHECKBOX_DX, panel3.1 + q_check_y),
-        Check::ShadowEnabled,
-        &labels.shadow_enabled_text,
-        screen,
-    );
+    for (index, check) in [Check::ShadowEnabled, Check::Ssao, Check::Fxaa]
+        .into_iter()
+        .enumerate()
+    {
+        spawn_check(
+            p,
+            atlas,
+            images,
+            fonts,
+            (
+                quality_x + CHECKBOX_DX,
+                panel3.1 + q_check_y + STEP_CHECKBOX * index as f32,
+            ),
+            check,
+            &labels.quality_checks[index],
+            screen,
+        );
+    }
 }
 
 /// Вкладка «Горячие клавиши» (N-C20d, §8): шапка панели — две кнопки
@@ -2730,14 +2786,19 @@ fn spawn_check(
     screen: &SettingsScreen,
 ) {
     p.spawn(at(pos.0, pos.1)).with_children(|c| {
-        widgets::spawn_checkbox(
+        widgets::spawn_optional_checkbox(
             c,
             atlas,
             images,
             fonts,
             label,
             check.get(&screen.draft),
-            SettingsClick::Check(check),
+            check.enabled(&screen.draft).then(|| {
+                (
+                    SettingsClick::Check(check),
+                    crate::hint::GuiHint::Explicit(label.to_owned()),
+                )
+            }),
         );
     });
 }
@@ -2789,8 +2850,8 @@ struct Labels {
     /// локализуются (`config.res:560-574` хранит их как строки значений, а
     /// не ключи локали).
     shadow_map_items: [String; 3],
-    /// Текст чекбокса «Тени».
-    shadow_enabled_text: String,
+    /// Тени, SSAO, FXAA.
+    quality_checks: [String; 3],
 
     /// Кнопки подстраниц (§8, тег 115/116): «Фиксированные», «Изменяемые».
     hotkey_page_fixed: String,
@@ -2871,7 +2932,8 @@ impl Labels {
             shadow_map_label: atlas
                 .tools_text("CFG.PROFILE.SHADOWMAPRESOLUTION", "Разрешение карты теней"),
             shadow_map_items: ShadowMap::ORDER.map(|s| s.texels().to_string()),
-            shadow_enabled_text: atlas.tools_text("CFG.PROFILE.SHADOWMAPENABLED", "Тени"),
+            quality_checks: [Check::ShadowEnabled, Check::Ssao, Check::Fxaa]
+                .map(|c| check_label(&c)),
 
             hotkey_page_fixed: atlas.new_text("settings.hotkey.constant", "Фиксированные"),
             hotkey_page_changeable: atlas.new_text("settings.hotkey.customizable", "Изменяемые"),
@@ -2897,6 +2959,9 @@ fn tab_header(l: &Labels, tab: Tab) -> &str {
 /// (`_profile_SaveUserProfile`, `eventsettings.inc:701`). Файл не записался —
 /// строка в журнал: терять экран из-за диска незачем.
 fn accept_and_save(screen: &mut SettingsScreen, store: &mut SettingsStore) {
+    if screen.window.waiting() {
+        return;
+    }
     screen.accept(store);
     if let Err(e) = save(store) {
         warn!("настройки не записались: {e:#}");
@@ -2943,7 +3008,12 @@ pub fn buttons(
                 // клику. Пересборка стоила бы двойного срабатывания — Bevy
                 // держит `Pressed` всё удержание ЛКМ (CLAUDE.md), и свежий
                 // чекбокс под курсором получил бы нажатие ещё раз.
+                let preset = Preset::current(&screen.draft.video);
                 check.toggle(&mut screen.draft);
+                if Preset::current(&screen.draft.video) != preset {
+                    // sync обновит подпись пресета после отпускания ЛКМ.
+                    screen.rev += 1;
+                }
             }
             SettingsClick::SpeedField => screen.toggle_speed_list(),
             SettingsClick::SpeedPick(i) => screen.pick_speed(*i),
@@ -3173,14 +3243,15 @@ pub fn apply(
 /// в шапке модуля и документацию [`VideoOptions::shadow_map`].
 #[allow(clippy::too_many_arguments)] // настройки стенда отдельно от профиля
 pub fn apply_video(
-    screen: Res<SettingsScreen>,
+    mut screen: ResMut<SettingsScreen>,
     store: Res<SettingsStore>,
     overrides: Option<Res<crate::perfprobe::VideoOverrides>>,
-    mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut lights: Query<&mut DirectionalLight>,
     monitors: DisplayMonitor,
     mut original: Local<Option<(Entity, VideoMode)>>,
     mut pointer: Option<ResMut<crate::pointer::PointerAvailability>>,
+    _main_thread: bevy::ecs::system::NonSendMarker,
 ) {
     let _s = crate::perfprobe::span("  наст: apply-видео");
     let mut want = if screen.open {
@@ -3190,10 +3261,29 @@ pub fn apply_video(
     };
     // Как при создании окна. Подменяем только локальную копию и ДО
     // обработки fullscreen, чтобы CR_WINDOW=window допускал внешний ресайз.
-    if let Some(display) = overrides.as_ref().and_then(|o| o.display) {
+    let display_override = overrides.as_ref().and_then(|o| o.display);
+    if let Some(display) = display_override {
         want.display_mode = display;
     }
-    if let Ok((mut window, mut cursor)) = windows.single_mut() {
+    if let Ok((entity, mut window, mut cursor)) = windows.single_mut() {
+        let open = screen.open;
+        if let Some(size) =
+            screen
+                .window
+                .apply(entity, &mut window, want, open, display_override.is_some())
+        {
+            screen.draft.video.window_resolution = Some(size);
+        }
+        if screen.resolution_confirm.is_some()
+            && want.resolution.is_some_and(|size| {
+                monitors
+                    .current()
+                    .is_none_or(|(_, m)| pick_video_mode(&m.video_modes, size).is_none())
+            })
+        {
+            screen.revert_resolution();
+            want.resolution = screen.draft.video.resolution;
+        }
         // Сохраняем фактический режим ДО переключения (eventsettings.inc:471).
         // При откате к None запрос Current уже вернул бы новый режим. Снимок
         // живёт только до смены монитора или выхода из эксклюзивного режима.
@@ -3223,7 +3313,7 @@ pub fn apply_video(
             }
             window.mode = mode;
         }
-        // winit меняет режим через set_fullscreen. Только полученный от ОС
+        // Для fullscreen winit меняет режим через set_fullscreen. Только полученный от ОС
         // Resized задаёт размер поверхности и карты ввода (bevy_winit 0.19,
         // state.rs:915). Второй request_inner_size в тот же кадр растягивал
         // 2560×1440 на 5120×1440 и мог повторяться после каждого события.
@@ -4045,8 +4135,8 @@ mod tests {
         assert_eq!(ShadowMap::S4096.texels(), 4096);
     }
 
-    /// `_gui_FindCurrentVideoPreset`/`SetupVideoPreset` урезаны до двух полей
-    /// (`config.res:689-753`): High = 2048/вкл, Medium = 1024/вкл,
+    /// `_gui_FindCurrentVideoPreset`/`SetupVideoPreset` (`config.res:689-755`):
+    /// High = 2048/вкл, Medium = 1024/вкл,
     /// Low = 1024/выкл, всё остальное — «Пользовательское».
     #[test]
     fn preset_current_and_apply_round_trip() {
@@ -4192,10 +4282,145 @@ mod tests {
             Check::ClipMouse,
             Check::FreeZoom,
             Check::ShadowEnabled,
+            Check::Ssao,
+            Check::Fxaa,
         ] {
             let before = c.get(&screen.draft);
             c.toggle(&mut screen.draft);
             assert_eq!(c.get(&screen.draft), !before, "{} — тумблер", c.option());
+        }
+    }
+
+    #[test]
+    fn post_flags_and_presets_respect_dof_and_round_trip() {
+        let mut store = SettingsStore::default();
+        let mut screen = SettingsScreen::default();
+        screen.enter(&store, false);
+        for preset in [Preset::Low, Preset::Medium, Preset::High] {
+            screen.pick_preset(preset);
+            let post = screen.draft.video.post;
+            assert_eq!(
+                (post.ssao, post.fxaa),
+                (preset == Preset::High, preset == Preset::High)
+            );
+            for check in [Check::Ssao, Check::Fxaa] {
+                check.toggle(&mut screen.draft);
+                assert_eq!(Preset::current(&screen.draft.video), Preset::Custom);
+                check.toggle(&mut screen.draft);
+            }
+        }
+        Check::Fxaa.toggle(&mut screen.draft);
+        screen.accept(&mut store);
+        let saved = from_ron(&to_ron(&store).unwrap());
+        assert_eq!(saved.video.post, store.video.post);
+        screen.enter(&saved, true);
+        Check::Ssao.toggle(&mut screen.draft);
+        screen.cancel(&saved);
+        assert_eq!(screen.draft.video.post, saved.video.post);
+        let mut draft = saved;
+        draft.video.post.dof = false;
+        let post = draft.video.post;
+        for check in [Check::Ssao, Check::Fxaa] {
+            assert!(!check.enabled(&draft));
+            check.toggle(&mut draft);
+        }
+        for preset in [Preset::Low, Preset::Medium, Preset::High] {
+            preset.apply(&mut draft.video);
+            assert_eq!(Preset::current(&draft.video), preset);
+            assert_eq!(draft.video.post, post);
+        }
+    }
+
+    #[test]
+    fn vsync_click_updates_present_mode_and_reverts_or_survives_restart() {
+        use bevy::window::PresentMode;
+        let mut app = App::new();
+        let store = SettingsStore::default();
+        let mut screen = SettingsScreen::default();
+        screen.enter(&store, false);
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let checkbox = app
+            .world_mut()
+            .spawn((SettingsClick::Check(Check::VSync), Interaction::None))
+            .id();
+        app.insert_resource(store.clone())
+            .insert_resource(screen)
+            .init_resource::<Time<Real>>()
+            .add_systems(Update, (buttons, apply_video).chain());
+        let present = |app: &App| app.world().get::<Window>(window).unwrap().present_mode;
+        app.update();
+        assert_eq!(present(&app), PresentMode::AutoNoVsync);
+        let click = |app: &mut App| {
+            *app.world_mut().get_mut::<Interaction>(checkbox).unwrap() = Interaction::Pressed;
+            app.update();
+            app.update();
+            assert_eq!(present(app), PresentMode::AutoVsync);
+            *app.world_mut().get_mut::<Interaction>(checkbox).unwrap() = Interaction::None;
+        };
+        click(&mut app);
+        app.world_mut()
+            .resource_mut::<SettingsScreen>()
+            .cancel(&store);
+        app.update();
+        assert_eq!(present(&app), PresentMode::AutoNoVsync);
+        app.world_mut()
+            .resource_mut::<SettingsScreen>()
+            .enter(&store, false);
+        click(&mut app);
+        let mut saved = store;
+        app.world_mut()
+            .resource_mut::<SettingsScreen>()
+            .accept(&mut saved);
+        app.insert_resource(from_ron(&to_ron(&saved).unwrap()));
+        app.update();
+        assert_eq!(present(&app), PresentMode::AutoVsync);
+    }
+
+    #[test]
+    fn present_overrides_use_startup_and_live_priority() {
+        use bevy::window::PresentMode;
+        // Изолируем переменные от параллельных тестов.
+        let cases = [
+            ("immediate", "1", PresentMode::Immediate),
+            ("mailbox", "1", PresentMode::Mailbox),
+            ("fifo", "0", PresentMode::Fifo),
+            ("relaxed", "0", PresentMode::FifoRelaxed),
+            ("", "1", PresentMode::AutoVsync),
+            ("", "0", PresentMode::AutoNoVsync),
+        ];
+        if let Ok(case) = std::env::var("CR_WINDOW_TEST_CASE") {
+            let (_, _, expected) = cases[case.parse::<usize>().unwrap()];
+            assert_eq!(crate::perfprobe::present_mode(false), expected);
+            assert_eq!(crate::perfprobe::present_mode(true), expected);
+            let mut app = App::new();
+            crate::perfprobe::install(&mut app);
+            assert_eq!(
+                app.world()
+                    .resource::<crate::perfprobe::VideoOverrides>()
+                    .present,
+                Some(expected)
+            );
+            return;
+        }
+        for (index, (mode, vsync, _)) in cases.into_iter().enumerate() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings::tests::present_overrides_use_startup_and_live_priority",
+                ])
+                .env("CR_WINDOW_TEST_CASE", index.to_string())
+                .env("CR_PRESENT", mode)
+                .env("CR_VSYNC", vsync)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
         }
     }
 
@@ -4384,18 +4609,25 @@ mod tests {
     }
 
     #[test]
-    fn window_modes_ignore_resolution_picks() {
-        for mode in [DisplayMode::Window, DisplayMode::WindowedFullscreen] {
-            let store = SettingsStore::default();
-            let mut screen = SettingsScreen::default();
-            screen.enter(&store, false);
-            screen.pick_display(mode);
-            screen.toggle_resolution_list();
-            assert!(!screen.resolution_open);
-            screen.pick_resolution(Some((1920, 1080)), 5.0);
-            assert!(screen.resolution_confirm.is_none());
-            assert_eq!(screen.draft.video.resolution, None);
-        }
+    fn window_accepts_picks_without_a_timer_and_borderless_ignores_them() {
+        let mut screen = SettingsScreen::default();
+        screen.enter(&SettingsStore::default(), false);
+        screen.pick_display(DisplayMode::Window);
+        screen.toggle_resolution_list();
+        assert!(screen.resolution_open);
+        screen.pick_resolution(Some((1920, 1080)), 5.0);
+        assert!(screen.window.waiting());
+        assert!(screen.resolution_confirm.is_none());
+        assert_eq!(screen.draft.video.resolution, None);
+        screen.toggle_resolution_list();
+        screen.pick_display(DisplayMode::WindowedFullscreen);
+        assert!(!screen.resolution_open);
+        screen.toggle_resolution_list();
+        assert!(!screen.resolution_open);
+        screen.pick_resolution(Some((1920, 1080)), 5.0);
+        assert!(!screen.window.waiting());
+        assert!(screen.resolution_confirm.is_none());
+        assert_eq!(screen.draft.video.resolution, None);
     }
 
     /// «Принять» (тег 401) просто гасит модалку, новое разрешение остаётся.
