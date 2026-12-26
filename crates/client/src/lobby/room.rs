@@ -2,7 +2,7 @@
 //! снимок для показа. Сокет гостя переходит в игровой поток без переподключения.
 use super::*;
 use server::room::{GuestStatus, RoomGuest, RoomHost, RoomState};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 pub(super) const CLOSED: i32 = -3;
 pub(super) const KICK: i32 = -4;
@@ -28,6 +28,7 @@ pub(super) struct Connection {
     dlcs: u8,
     pub(super) copied: [bool; 10],
     pub(super) invite_status: String,
+    host_addresses: Option<String>,
 }
 
 impl Connection {
@@ -40,6 +41,7 @@ impl Connection {
             dlcs,
             copied: default(),
             invite_status: default(),
+            host_addresses: None,
         }
     }
 }
@@ -49,6 +51,24 @@ fn encode(gen: GenSettings, mut add: Additional, dlcs: u8) -> Vec<u8> {
     add.active_option = 0;
     bincode::serde::encode_to_vec((gen, add, dlcs), bincode::config::standard())
         .expect("fixed lobby settings")
+}
+
+fn host_addresses(local: Option<Ipv4Addr>, public: Option<Ipv4Addr>) -> String {
+    let local = local.map_or_else(|| "не найден".into(), |ip| ip.to_string());
+    let public = public.map_or_else(|| "не указан".into(), |ip| ip.to_string());
+    format!("UDP 7778 · Общий пароль\nЛокальный IPv4: {local}\nВнешний IPv4: {public}")
+}
+
+#[test]
+fn protected_host_shows_advertised_addresses() {
+    let local = Some("192.168.1.20".parse().unwrap());
+    let public = Some("8.8.8.8".parse().unwrap());
+    assert_eq!(
+        host_addresses(local, public),
+        "UDP 7778 · Общий пароль\nЛокальный IPv4: 192.168.1.20\nВнешний IPv4: 8.8.8.8"
+    );
+    assert!(host_addresses(local, None).contains("Внешний IPv4: не указан"));
+    assert!(host_addresses(None, public).contains("Локальный IPv4: не найден"));
 }
 
 impl LobbyState {
@@ -62,18 +82,32 @@ impl LobbyState {
             RoomHost::bind(port, name, options)
         })
     }
-    pub(crate) fn create_internet(
+    pub(crate) fn create_invitations(
         &mut self,
-        ip: std::net::Ipv4Addr,
+        ip: Ipv4Addr,
         name: String,
         seed: u64,
-        password: Option<&str>,
     ) -> std::io::Result<()> {
-        self.open_room(name, seed, |name, options| match password {
-            Some(password) => RoomHost::internet_password(ip, name, options, password),
-            None => RoomHost::internet_codes(ip, name, options),
+        self.open_room(name, seed, |name, options| {
+            RoomHost::internet_codes(ip, name, options)
         })
     }
+
+    pub(crate) fn create_protected(
+        &mut self,
+        local: Option<Ipv4Addr>,
+        public: Option<Ipv4Addr>,
+        name: String,
+        seed: u64,
+        password: &str,
+    ) -> std::io::Result<()> {
+        self.open_room(name, seed, |name, options| {
+            RoomHost::protected(local, public, name, options, password)
+        })?;
+        self.room.as_mut().unwrap().host_addresses = Some(host_addresses(local, public));
+        Ok(())
+    }
+
     fn open_room(
         &mut self,
         name: String,
@@ -139,15 +173,22 @@ impl LobbyState {
             Some(Endpoint::Host(host, ..)) if host.is_internet() && !host.password_enabled())
     }
 
-    pub(super) fn password_notice(&self) -> Option<&'static str> {
-        match &self.room.as_deref()?.endpoint {
-            Endpoint::Host(host, ..) if host.password_enabled() => {
-                Some("Передайте друзьям IPv4 хоста и общий пароль комнаты.")
+    pub(super) fn password_notice(&self) -> Option<String> {
+        let conn = self.room.as_deref()?;
+        match &conn.endpoint {
+            Endpoint::Host(..) => conn.host_addresses.clone(),
+            Endpoint::Guest(guest, addr, _) => {
+                let persisted = guest.password_persisted()?;
+                let route = match addr.ip() {
+                    std::net::IpAddr::V4(ip) if net::udp::is_private_ipv4(ip) => "Локальный",
+                    _ => "Внешний",
+                };
+                let mut notice = format!("{route} IPv4 хоста: {addr}");
+                if !persisted {
+                    notice.push_str("\nЗащищённое хранилище недоступно. Вернуться в матч можно только до закрытия игры.");
+                }
+                Some(notice)
             }
-            Endpoint::Guest(guest, ..) if guest.password_persisted() == Some(false) => Some(
-                "Защищённое хранилище недоступно. Вернуться в матч можно только до закрытия игры.",
-            ),
-            _ => None,
         }
     }
 

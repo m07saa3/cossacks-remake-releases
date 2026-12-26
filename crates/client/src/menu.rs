@@ -25,6 +25,7 @@ pub enum Screen {
     LoadGame,
     Replay,
     Network,
+    ProtectedHost,
     Internet,
     Invitations,
     InternetStarting,
@@ -44,6 +45,7 @@ pub struct MenuState {
     /// Какой экран сейчас построен (None — построить заново).
     shown: Option<Screen>,
     internet_button: Option<MenuButton>,
+    adapters: internet::Adapters,
     pub error: Option<String>,
     /// Ждём Listening от свежего хост-потока (кнопка «Старт» нажата).
     pub starting: bool,
@@ -67,6 +69,7 @@ impl MenuState {
             },
             shown: None,
             internet_button: None,
+            adapters: default(),
             error: None,
             starting: false,
             pending_name: String::new(),
@@ -173,7 +176,9 @@ pub struct StatusText;
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuButton {
     OpenNetwork,
-    OpenInternet,
+    OpenProtectedHost,
+    OpenProtectedJoin,
+    NextAdapter,
     CreateInternet,
     JoinInternet,
     OpenInvitations,
@@ -251,12 +256,17 @@ pub fn sync_screen(
     match screen {
         Screen::Main => home::build(&mut commands, &ui_font, &fonts, game_dir.0.as_deref(), view),
         Screen::Replay | Screen::LoadGame => {}
-        Screen::Internet | Screen::Invitations => internet::build(
-            &mut commands,
-            &ui_font,
-            screen,
-            store.last_external.as_deref().unwrap_or_default(),
-        ),
+        Screen::ProtectedHost | Screen::Internet | Screen::Invitations => {
+            if screen == Screen::ProtectedHost && !cfg!(test) {
+                menu.adapters = internet::Adapters::detect();
+            }
+            internet::build(
+                &mut commands,
+                &ui_font,
+                &menu,
+                address::initial(&store, screen),
+            );
+        }
         Screen::Network => build_network(&mut commands, &ui_font),
         Screen::InternetStarting => {
             let root = screen_root(&mut commands);
@@ -353,12 +363,11 @@ fn build_network(commands: &mut Commands, ui_font: &UiFont) {
                 });
             }
         });
-        p.spawn((
-            Text::new("Локальная сеть или VPN · UDP 7777"),
-            ui::font(ui_font, 20.),
-            TextColor(ui::TEXT_MAIN),
-        ));
-        label(p, ui_font, "Без пароля. Только для доверенной сети.");
+        label(
+            p,
+            ui_font,
+            "Локальная сеть, VPN или интернет · UDP 7778 · Общий пароль",
+        );
         p.spawn(Node {
             column_gap: px(12.),
             margin: UiRect::bottom(px(16.)),
@@ -367,35 +376,50 @@ fn build_network(commands: &mut Commands, ui_font: &UiFont) {
         .with_children(|row| {
             ui::spawn_button(
                 row,
-                ui::font(ui_font, 19.),
+                ui::font(ui_font, 20.),
                 "Создать игру",
-                164.,
+                190.,
+                MenuButton::OpenProtectedHost,
+            );
+            ui::spawn_button(
+                row,
+                ui::font(ui_font, 20.),
+                "Войти по IP",
+                190.,
+                MenuButton::OpenProtectedJoin,
+            );
+        });
+        label(
+            p,
+            ui_font,
+            "LAN или VPN без пароля · UDP 7777 · Только для доверенной сети",
+        );
+        p.spawn(Node {
+            column_gap: px(12.),
+            ..default()
+        })
+        .with_children(|row| {
+            ui::spawn_button(
+                row,
+                ui::font(ui_font, 16.),
+                "Создать без пароля",
+                190.,
                 MenuButton::OpenHost,
             );
             ui::spawn_button(
                 row,
-                ui::font(ui_font, 19.),
-                "Войти по IP",
-                164.,
+                ui::font(ui_font, 16.),
+                "Войти без пароля",
+                190.,
                 MenuButton::OpenJoin,
             );
         });
-        p.spawn((
-            Text::new("Белый IP · UDP 7778"),
-            ui::font(ui_font, 20.),
-            TextColor(ui::TEXT_MAIN),
-        ));
-        label(
-            p,
-            ui_font,
-            "Прямое подключение через интернет с общим паролем.",
-        );
         ui::spawn_button(
             p,
-            ui::font(ui_font, 19.),
-            "Создать комнату или войти по IP",
+            ui::font(ui_font, 17.),
+            "Личные приглашения · UDP 7778",
             340.,
-            MenuButton::OpenInternet,
+            MenuButton::OpenInvitations,
         );
         ui::spawn_button(p, ui::font(ui_font, 17.), "Назад", 340., MenuButton::Back);
         status_line(p, ui_font);
@@ -632,7 +656,10 @@ pub fn buttons(
     let clicked = interactions
         .iter()
         .find_map(|(entity, &state, &button)| clicks.released_on(entity, state).then_some(button));
-    let internet = matches!(menu.screen, Screen::Internet | Screen::Invitations);
+    let internet = matches!(
+        menu.screen,
+        Screen::ProtectedHost | Screen::Internet | Screen::Invitations
+    );
     if internet && lobby.internet() && !lobby.online {
         if escape || clicked == Some(MenuButton::Back) {
             lobby.leave_room();
@@ -660,7 +687,12 @@ pub fn buttons(
             hotkeys::Action::MainMenu(item) => Some(hotkeys(item)),
             _ => None,
         }),
-        Screen::Internet | Screen::Invitations | Screen::Network | Screen::Host | Screen::Join
+        Screen::ProtectedHost
+        | Screen::Internet
+        | Screen::Invitations
+        | Screen::Network
+        | Screen::Host
+        | Screen::Join
             if escape =>
         {
             Some(MenuButton::Back)
@@ -671,7 +703,7 @@ pub fn buttons(
         return;
     };
     menu.internet_button = None;
-    if internet && matches!(button, MenuButton::OpenInvitations | MenuButton::Back) {
+    if internet && button == MenuButton::Back {
         internet::clear_password(&mut fields);
     }
     let fields = fields.as_readonly();
@@ -681,7 +713,9 @@ pub fn buttons(
         MenuButton::OpenReplay => open(&mut menu, Screen::Replay),
         MenuButton::OpenNetwork => open(&mut menu, Screen::Network),
         MenuButton::OpenSettings => settings.enter(&store, false),
-        MenuButton::OpenInternet => open(&mut menu, Screen::Internet),
+        MenuButton::OpenProtectedHost => open(&mut menu, Screen::ProtectedHost),
+        MenuButton::OpenProtectedJoin => open(&mut menu, Screen::Internet),
+        MenuButton::NextAdapter => menu.adapters.advance(),
         MenuButton::OpenInvitations => open(&mut menu, Screen::Invitations),
         MenuButton::CreateInternet
         | MenuButton::JoinInternet
@@ -703,8 +737,11 @@ pub fn buttons(
         MenuButton::Back => {
             lobby.leave_room();
             let parent = match menu.screen {
-                Screen::Internet | Screen::Host | Screen::Join => Screen::Network,
-                Screen::Invitations => Screen::Internet,
+                Screen::ProtectedHost
+                | Screen::Internet
+                | Screen::Invitations
+                | Screen::Host
+                | Screen::Join => Screen::Network,
                 _ => Screen::Main,
             };
             open(&mut menu, parent);
@@ -1089,6 +1126,9 @@ mod tests {
         let mut app = shell();
         fire(&mut app, &[MenuItem::Multiplayer]);
         for (button, screen) in [
+            (MenuButton::OpenProtectedHost, Screen::ProtectedHost),
+            (MenuButton::OpenProtectedJoin, Screen::Internet),
+            (MenuButton::OpenInvitations, Screen::Invitations),
             (MenuButton::OpenHost, Screen::Host),
             (MenuButton::OpenJoin, Screen::Join),
         ] {

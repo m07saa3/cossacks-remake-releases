@@ -207,7 +207,9 @@ fn network_lan_actions_and_inert_online_tab() {
         for (target, screen, action) in [
             (OpenHost, Screen::Host, CreateRoom),
             (OpenJoin, Screen::Join, Connect),
-            (OpenInternet, Screen::Internet, JoinInternet),
+            (OpenProtectedHost, Screen::ProtectedHost, CreateInternet),
+            (OpenProtectedJoin, Screen::Internet, JoinInternet),
+            (OpenInvitations, Screen::Invitations, JoinInvitation),
         ] {
             click(&mut app, target);
             assert_eq!(app.world().resource::<MenuState>().screen, screen);
@@ -217,7 +219,7 @@ fn network_lan_actions_and_inert_online_tab() {
                     .query::<&TextField>()
                     .iter(world)
                     .any(|f| f.id == FieldId::Password),
-                screen == Screen::Internet
+                matches!(screen, Screen::ProtectedHost | Screen::Internet)
             );
             hover(&mut app, window, action, 0.);
             if screen == Screen::Join {
@@ -275,7 +277,15 @@ fn network_keyboard_focus_and_actions() {
                 .unwrap();
             assert_eq!(online.0, Color::srgb(0.55, 0.55, 0.55));
         };
-        for expected in [OpenHost, OpenJoin, OpenInternet, Back, OpenHost] {
+        for expected in [
+            OpenProtectedHost,
+            OpenProtectedJoin,
+            OpenHost,
+            OpenJoin,
+            OpenInvitations,
+            Back,
+            OpenProtectedHost,
+        ] {
             press(&mut app, KeyCode::Tab, Key::Tab);
             check_focus(&mut app, expected);
         }
@@ -286,7 +296,14 @@ fn network_keyboard_focus_and_actions() {
             Key::Shift,
             ButtonState::Pressed,
         );
-        for expected in [Back, OpenInternet, OpenJoin, OpenHost] {
+        for expected in [
+            Back,
+            OpenInvitations,
+            OpenJoin,
+            OpenHost,
+            OpenProtectedJoin,
+            OpenProtectedHost,
+        ] {
             press(&mut app, KeyCode::Tab, Key::Tab);
             check_focus(&mut app, expected);
         }
@@ -298,10 +315,12 @@ fn network_keyboard_focus_and_actions() {
             ButtonState::Released,
         );
         for (steps, screen) in [
-            (1, Screen::Host),
-            (2, Screen::Join),
-            (3, Screen::Internet),
-            (4, Screen::Main),
+            (1, Screen::ProtectedHost),
+            (2, Screen::Internet),
+            (3, Screen::Host),
+            (4, Screen::Join),
+            (5, Screen::Invitations),
+            (6, Screen::Main),
         ] {
             if steps > 1 {
                 for _ in 0..steps {
@@ -317,6 +336,125 @@ fn network_keyboard_focus_and_actions() {
                 assert_eq!(menu.internet_button, None);
             }
         }
+    }
+}
+
+#[test]
+fn protected_host_adapter_choice_and_keyboard() {
+    for (width, height, dpi) in [(1280, 720, 1.), (1920, 1080, 1.5), (3840, 2160, 2.)] {
+        let (mut app, window) = app(width, height, dpi);
+        ui::insert_font(&mut app);
+        let mut menu = app.world_mut().resource_mut::<MenuState>();
+        menu.adapters = internet::Adapters::fixture();
+        menu.screen = Screen::ProtectedHost;
+        app.update();
+        let press = |app: &mut App, code, logical: Key| {
+            key(app, window, code, logical.clone(), ButtonState::Pressed);
+            key(app, window, code, logical, ButtonState::Released);
+        };
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Tab, Key::Tab);
+        }
+        assert_eq!(
+            app.world().resource::<MenuState>().internet_button,
+            Some(MenuButton::NextAdapter)
+        );
+        press(&mut app, KeyCode::Enter, Key::Enter);
+        let world = app.world_mut();
+        assert!(world
+            .query::<&Text>()
+            .iter(world)
+            .any(|t| t.0.contains("10.0.0.3")));
+        hover(&mut app, window, MenuButton::NextAdapter, 0.);
+        button(&mut app, window, ButtonState::Pressed);
+        button(&mut app, window, ButtonState::Released);
+        let world = app.world_mut();
+        assert!(world
+            .query::<&Text>()
+            .iter(world)
+            .any(|t| t.0.contains("192.168.1.20")));
+        for (text, node, transform) in world
+            .query::<(&Text, &ComputedNode, &UiGlobalTransform)>()
+            .iter(world)
+        {
+            let pos = transform.translation;
+            assert!(
+                (pos - node.size() / 2.).cmpge(Vec2::ZERO).all(),
+                "{}",
+                text.0
+            );
+            assert!(
+                (pos + node.size() / 2.)
+                    .cmple(Vec2::new(width as f32, height as f32))
+                    .all(),
+                "{}",
+                text.0
+            );
+        }
+        press(&mut app, KeyCode::Escape, Key::Escape);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Network);
+    }
+}
+
+#[test]
+#[ignore = "Внеэкранная съёмка форм с тестовыми адресами, требуется GPU"]
+fn render_protected_forms() {
+    use bevy::camera::RenderTarget;
+    use bevy::render::render_resource::{TextureFormat, TextureUsages};
+    use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+    use bevy::ui::IsDefaultUiCamera;
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                ..default()
+            })
+            .disable::<bevy::winit::WinitPlugin>()
+            .disable::<bevy::audio::AudioPlugin>(),
+    );
+    ui::insert_font(&mut app);
+    let mut image = Image::new_target_texture(1280, 720, TextureFormat::Rgba8UnormSrgb, None);
+    image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    let target = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+    app.world_mut().spawn((
+        Camera2d,
+        IsDefaultUiCamera,
+        RenderTarget::Image(target.clone().into()),
+    ));
+    let mut menu = MenuState::new(false);
+    menu.adapters = internet::Adapters::fixture();
+    app.insert_resource(menu)
+        .insert_resource(GameDirRes(None))
+        .init_resource::<BitFonts>()
+        .init_resource::<lobby::LobbyState>()
+        .init_resource::<settings::SettingsStore>()
+        .add_systems(Update, (sync_screen, ui::field_render).chain());
+    while app.plugins_state() == bevy::app::PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../asset-cache/reference");
+    for (screen, label) in [
+        (Screen::Network, "network"),
+        (Screen::ProtectedHost, "host"),
+        (Screen::Internet, "guest"),
+    ] {
+        app.world_mut().resource_mut::<MenuState>().screen = screen;
+        let file = dir.join(format!("M4-unified-room.{label}.png"));
+        let start = std::time::SystemTime::now();
+        for frame in 0..65 {
+            app.update();
+            if frame == 40 {
+                app.world_mut()
+                    .spawn(Screenshot::image(target.clone()))
+                    .observe(save_to_disk(file.clone()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(file.metadata().unwrap().modified().unwrap() >= start);
     }
 }
 
@@ -365,16 +503,9 @@ fn internet_form_focus_error_and_retry() {
         press(&mut app, KeyCode::Enter, Key::Enter);
         assert_eq!(
             app.world().resource::<MenuState>().internet_button,
-            Some(MenuButton::CreateInternet)
-        );
-        press(&mut app, KeyCode::Tab, Key::Tab);
-        assert_eq!(
-            app.world().resource::<MenuState>().internet_button,
             Some(MenuButton::JoinInternet)
         );
         press(&mut app, KeyCode::NumpadEnter, Key::Enter);
-        error(&app, "IPv4");
-        click(&mut app, MenuButton::CreateInternet);
         error(&app, "IPv4");
         let world = app.world_mut();
         let mut query = world.query::<(&TextField, &UiGlobalTransform, &ComputedNode)>();
@@ -421,7 +552,7 @@ fn internet_form_focus_error_and_retry() {
         click(&mut app, MenuButton::JoinInternet);
         error(&app, "пароль");
         set_field(&mut app, FieldId::Password, "Друг");
-        click(&mut app, MenuButton::CreateInternet);
+        click(&mut app, MenuButton::JoinInternet);
         error(&app, "Имя");
         set_field(&mut app, FieldId::Password, " ");
         app.world_mut().write_message(KeyboardInput {
@@ -441,9 +572,7 @@ fn internet_form_focus_error_and_retry() {
         // Публичный конструктор отклоняет loopback до открытия сокета.
         click(&mut app, MenuButton::JoinInternet);
         error(&app, "внешний IPv4");
-        click(&mut app, MenuButton::CreateInternet);
-        error(&app, "внешний IPv4");
-        click(&mut app, MenuButton::OpenInvitations);
+        click(&mut app, MenuButton::Back);
         let world = app.world_mut();
         assert!(world
             .query::<&TextField>()
@@ -452,6 +581,8 @@ fn internet_form_focus_error_and_retry() {
             .unwrap()
             .value
             .is_empty());
+        app.update();
+        click(&mut app, MenuButton::OpenInvitations);
         app.update();
         let world = app.world_mut();
         assert!(!world
@@ -481,8 +612,6 @@ fn internet_form_focus_error_and_retry() {
             .contains("внешний IPv4"));
         press(&mut app, KeyCode::Escape, Key::Escape);
         app.update();
-        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Internet);
-        click(&mut app, MenuButton::Back);
         assert_eq!(app.world().resource::<MenuState>().screen, Screen::Network);
     }
 }

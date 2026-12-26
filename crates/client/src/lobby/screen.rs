@@ -134,7 +134,7 @@ pub(super) fn labels(atlas: &HudAtlasRes, fonts: &BitFonts, lobby: &LobbyState) 
     }
     Labels {
         title: if lobby.internet() {
-            "Интернет · UDP 7778".into()
+            "Комната · UDP 7778".into()
         } else if lobby.online {
             atlas.misc_text("menu.multiplayerroom", "Комната")
         } else {

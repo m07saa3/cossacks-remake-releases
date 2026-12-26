@@ -1,25 +1,98 @@
-//! Private Internet rooms for a host with a reachable public IPv4.
+//! Защищённая комната и отдельный вход по личным приглашениям.
 use super::*;
-use std::io;
+use std::{io, net::Ipv4Addr};
 
 pub(crate) mod clipboard;
 
-pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen, address: &str) {
+#[derive(Default)]
+pub(super) struct Adapters {
+    ips: Vec<Ipv4Addr>,
+    selected: usize,
+    failed: bool,
+}
+
+impl Adapters {
+    pub(super) fn detect() -> Self {
+        match net::udp::local_ipv4_addresses() {
+            Ok(ips) => Self { ips, ..default() },
+            Err(_) => Self {
+                failed: true,
+                ..default()
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self {
+            ips: vec!["192.168.1.20".parse().unwrap(), "10.0.0.3".parse().unwrap()],
+            ..default()
+        }
+    }
+
+    fn local(&self) -> Option<Ipv4Addr> {
+        self.ips.get(self.selected).copied()
+    }
+
+    pub(super) fn advance(&mut self) {
+        if self.ips.len() > 1 {
+            self.selected = (self.selected + 1) % self.ips.len();
+        }
+    }
+
+    fn caption(&self) -> String {
+        match self.local() {
+            Some(ip) if self.ips.len() > 1 => format!("Локальный IPv4: {ip} · Сменить"),
+            Some(ip) => format!("Локальный IPv4: {ip}"),
+            None if self.failed => "Не удалось прочитать адреса адаптеров".into(),
+            None => "Локальный IPv4 не найден".into(),
+        }
+    }
+}
+
+pub(super) fn build(commands: &mut Commands, font: &UiFont, menu: &MenuState, address: &str) {
+    let screen = menu.screen;
+    let host = screen == Screen::ProtectedHost;
     let root = screen_root(commands);
     let personal = screen == Screen::Invitations;
     commands.entity(root).with_children(|p| {
         p.spawn((
-            Text::new(if personal {
-                "Личные приглашения"
-            } else {
-                "Прямая игра по белому IP"
+            Text::new(match screen {
+                Screen::Invitations => "Личные приглашения",
+                Screen::ProtectedHost => "Создать игру",
+                _ => "Войти по IP",
             }),
             ui::font(font, 30.),
             TextColor(ui::TEXT_ACCENT),
         ));
         label(p, font, "Имя");
         ui::spawn_field(p, ui::font(font, 18.), FieldId::Name, "", false, 340.);
-        label(p, font, "Внешний IPv4 хоста без порта · UDP 7778");
+        if host {
+            if menu.adapters.ips.len() > 1 {
+                ui::spawn_button(
+                    p,
+                    ui::font(font, 17.),
+                    &menu.adapters.caption(),
+                    340.,
+                    MenuButton::NextAdapter,
+                );
+            } else {
+                label(p, font, &menu.adapters.caption());
+            }
+            label(
+                p,
+                font,
+                if menu.adapters.local().is_some() {
+                    "Белый IPv4 для интернета · Необязательно"
+                } else {
+                    "Белый IPv4 для интернета · Обязательно"
+                },
+            );
+        } else if personal {
+            label(p, font, "Внешний IPv4 хоста без порта · UDP 7778");
+        } else {
+            label(p, font, "IPv4 хоста · Локальный или внешний · UDP 7778");
+        }
         ui::spawn_field(p, ui::font(font, 18.), FieldId::Addr, address, false, 340.);
         if personal {
             ui::spawn_button(
@@ -41,45 +114,28 @@ pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen, addr
         } else {
             label(p, font, "Общий пароль комнаты");
             ui::spawn_field(p, ui::font(font, 18.), FieldId::Password, "", false, 340.);
-            label(
-                p,
-                font,
-                "Хост задаёт пароль. Гости вводят тот же пароль и IPv4 хоста.",
-            );
-            p.spawn(Node {
-                column_gap: px(12.),
-                ..default()
-            })
-            .with_children(|row| {
-                ui::spawn_button(
-                    row,
-                    ui::font(font, 19.),
-                    "Создать комнату",
-                    198.,
-                    MenuButton::CreateInternet,
+            let (text, action) = if host {
+                label(
+                    p,
+                    font,
+                    "UDP 7778 · Передайте гостям подходящий адрес и один пароль.",
                 );
-                ui::spawn_button(
-                    row,
-                    ui::font(font, 19.),
-                    "Войти по IP",
-                    130.,
-                    MenuButton::JoinInternet,
-                );
-            });
-        }
-        p.spawn(Node {
-            column_gap: px(12.),
-            ..default()
-        })
-        .with_children(|row| {
-            let (text, button) = if personal {
-                ("Открыть .c3join…", MenuButton::OpenInvitation)
+                ("Создать комнату", MenuButton::CreateInternet)
             } else {
-                ("По приглашению", MenuButton::OpenInvitations)
+                ("Войти по IP", MenuButton::JoinInternet)
             };
-            ui::spawn_button(row, ui::font(font, 17.), text, 198., button);
-            ui::spawn_button(row, ui::font(font, 17.), "Назад", 130., MenuButton::Back);
-        });
+            ui::spawn_button(p, ui::font(font, 19.), text, 340., action);
+        }
+        if personal {
+            ui::spawn_button(
+                p,
+                ui::font(font, 17.),
+                "Открыть .c3join…",
+                340.,
+                MenuButton::OpenInvitation,
+            );
+        }
+        ui::spawn_button(p, ui::font(font, 17.), "Назад", 340., MenuButton::Back);
         status_line(p, font);
     });
 }
@@ -90,14 +146,16 @@ enum Focus {
     Button(MenuButton),
 }
 
-fn order(screen: Screen) -> &'static [Focus] {
+fn order(menu: &MenuState) -> &'static [Focus] {
     use Focus::*;
     use MenuButton::*;
-    match screen {
+    match menu.screen {
         Screen::Network => &[
+            Button(OpenProtectedHost),
+            Button(OpenProtectedJoin),
             Button(OpenHost),
             Button(OpenJoin),
-            Button(OpenInternet),
+            Button(OpenInvitations),
             Button(Back),
         ],
         Screen::Invitations => &[
@@ -109,13 +167,26 @@ fn order(screen: Screen) -> &'static [Focus] {
             Button(OpenInvitation),
             Button(Back),
         ],
-        _ => &[
+        Screen::ProtectedHost if menu.adapters.ips.len() > 1 => &[
+            Field(FieldId::Name),
+            Button(NextAdapter),
+            Field(FieldId::Addr),
+            Field(FieldId::Password),
+            Button(CreateInternet),
+            Button(Back),
+        ],
+        Screen::ProtectedHost => &[
             Field(FieldId::Name),
             Field(FieldId::Addr),
             Field(FieldId::Password),
             Button(CreateInternet),
+            Button(Back),
+        ],
+        _ => &[
+            Field(FieldId::Name),
+            Field(FieldId::Addr),
+            Field(FieldId::Password),
             Button(JoinInternet),
-            Button(OpenInvitations),
             Button(Back),
         ],
     }
@@ -155,7 +226,7 @@ pub(super) fn shortcut(
         }
         Focus::Field(id)
     } else if enter || keys.just_pressed(KeyCode::Tab) {
-        let items = order(menu.screen);
+        let items = order(menu);
         let backwards = !enter && keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         let index = items.iter().position(|&item| Some(item) == focus);
         let next = match (index, backwards) {
@@ -184,19 +255,25 @@ pub(super) fn shortcut(
 pub(crate) fn button_focus(
     menu: Res<MenuState>,
     buttons: Query<(&MenuButton, &Children)>,
-    mut text: Query<&mut TextColor>,
+    mut text: Query<(&mut TextColor, &mut Text)>,
 ) {
     if !menu.is_changed()
         || !matches!(
             menu.screen,
-            Screen::Network | Screen::Internet | Screen::Invitations
+            Screen::Network | Screen::ProtectedHost | Screen::Internet | Screen::Invitations
         )
     {
         return;
     }
     for (button, children) in &buttons {
         for child in children {
-            if let Ok(mut color) = text.get_mut(*child) {
+            if let Ok((mut color, mut label)) = text.get_mut(*child) {
+                if *button == MenuButton::NextAdapter {
+                    let caption = menu.adapters.caption();
+                    if label.0 != caption {
+                        label.0 = caption;
+                    }
+                }
                 color.0 = if menu.internet_button == Some(*button) {
                     ui::TEXT_ACCENT
                 } else {
@@ -367,6 +444,37 @@ fn internet_ctrl_v_never_inserts_secrets_into_name_or_address() {
     }
 }
 
+#[test]
+fn protected_host_address_combinations() {
+    let local = Some("192.168.1.20".parse().unwrap());
+    let public = Some("8.8.8.8".parse().unwrap());
+    assert_eq!(host_public(local, "").unwrap(), None);
+    assert_eq!(host_public(local, "8.8.8.8").unwrap(), public);
+    assert_eq!(host_public(None, "8.8.8.8").unwrap(), public);
+    assert!(host_public(None, "").is_err());
+    for address in ["192.168.1.1", "127.0.0.1", "8.8.8.8:7778", "oops"] {
+        assert!(host_public(local, address).is_err());
+    }
+}
+
+fn host_public(local: Option<Ipv4Addr>, address: &str) -> io::Result<Option<Ipv4Addr>> {
+    if address.is_empty() {
+        return if local.is_some() {
+            Ok(None)
+        } else {
+            Err(io::Error::other(
+                "Локальный IPv4 не найден. Укажите внешний IPv4",
+            ))
+        };
+    }
+    address
+        .parse()
+        .ok()
+        .filter(|&ip| net::udp::is_public_ipv4(ip))
+        .map(Some)
+        .ok_or_else(|| io::Error::other("Укажите внешний IPv4 без порта"))
+}
+
 pub(super) fn action(
     button: MenuButton,
     fields: &Query<&TextField>,
@@ -400,13 +508,19 @@ pub(super) fn action(
         button,
         MenuButton::CreateInternet | MenuButton::CreateInvitations
     ) {
-        let ip = ip()?;
-        let password = if button == MenuButton::CreateInternet {
-            Some(secret()?)
+        if button == MenuButton::CreateInternet {
+            let local = menu.adapters.local();
+            let public = host_public(
+                local,
+                ui::field_value(fields, FieldId::Addr)
+                    .unwrap_or_default()
+                    .as_str(),
+            )?;
+            let password = secret()?;
+            lobby.create_protected(local, public, name, random_seed(), password)?;
         } else {
-            None
-        };
-        lobby.create_internet(ip, name, random_seed(), password)?;
+            lobby.create_invitations(ip()?, name, random_seed())?;
+        }
         open(menu, Screen::Custom);
     } else {
         let spent = config::config_path().with_file_name("used-invitations");

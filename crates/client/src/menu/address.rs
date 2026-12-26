@@ -2,7 +2,7 @@
 use super::*;
 use crate::settings::SettingsStore;
 use bevy::window::{PrimaryWindow, RawHandleWrapper};
-use net::udp::{is_public_ipv4, INTERNET_PORT};
+use net::udp::{is_private_ipv4, is_public_ipv4, INTERNET_PORT};
 use std::io;
 use std::net::Ipv4Addr;
 
@@ -14,7 +14,7 @@ pub(super) const DEFAULT_LAN: &str = "127.0.0.1:7777";
 pub(crate) fn is_form(screen: Screen) -> bool {
     matches!(
         screen,
-        Screen::Join | Screen::Internet | Screen::Invitations
+        Screen::Join | Screen::ProtectedHost | Screen::Internet | Screen::Invitations
     )
 }
 
@@ -49,14 +49,47 @@ fn pasted_external(text: &str) -> Option<Ipv4Addr> {
     }
 }
 
+pub(super) fn initial(store: &SettingsStore, screen: Screen) -> &str {
+    match screen {
+        Screen::ProtectedHost => store.last_host_public.as_deref(),
+        Screen::Internet => store
+            .last_protected
+            .as_deref()
+            .or(store.last_external.as_deref()),
+        _ => store.last_external.as_deref(),
+    }
+    .unwrap_or_default()
+}
+
+fn public(text: &str) -> Option<&str> {
+    external(text)
+        .filter(|&ip| is_public_ipv4(ip))
+        .map(|_| text.trim())
+}
+
+fn protected(text: &str) -> Option<&str> {
+    external(text)
+        .filter(|&ip| is_public_ipv4(ip) || is_private_ipv4(ip))
+        .map(|_| text.trim())
+}
+
 pub(crate) fn validate_saved(store: &mut SettingsStore) {
     store.last_lan = store.last_lan.as_deref().and_then(lan).map(str::to_owned);
     store.last_external = store
         .last_external
         .as_deref()
-        .and_then(external)
-        .filter(|&ip| is_public_ipv4(ip))
-        .map(|ip| ip.to_string());
+        .and_then(public)
+        .map(str::to_owned);
+    store.last_protected = store
+        .last_protected
+        .as_deref()
+        .and_then(protected)
+        .map(str::to_owned);
+    store.last_host_public = store
+        .last_host_public
+        .as_deref()
+        .and_then(public)
+        .map(str::to_owned);
 }
 
 // И старые тесты menu::buttons с настоящими системами ввода изолированы от ОС.
@@ -154,24 +187,22 @@ impl History {
             return handled;
         }
         self.previous = Some((menu.screen, field.value.clone()));
-        let (slot, value) = if menu.screen == Screen::Join {
-            (&mut store.last_lan, lan(&field.value))
-        } else {
-            (
-                &mut store.last_external,
-                external(&field.value)
-                    .filter(|&ip| is_public_ipv4(ip))
-                    .map(|_| field.value.trim()),
-            )
+        let (slot, value, fallback) = match menu.screen {
+            Screen::Join => (&mut store.last_lan, lan(&field.value), DEFAULT_LAN),
+            Screen::ProtectedHost => (&mut store.last_host_public, public(&field.value), ""),
+            Screen::Internet => (
+                &mut store.last_protected,
+                protected(&field.value),
+                store.last_external.as_deref().unwrap_or_default(),
+            ),
+            _ => (&mut store.last_external, public(&field.value), ""),
         };
         if let Some(value) = value {
-            let fallback = if menu.screen == Screen::Join {
-                DEFAULT_LAN
-            } else {
-                ""
-            };
             if slot.as_deref().unwrap_or(fallback) != value {
                 *slot = Some(value.to_owned());
+                if menu.screen == Screen::Internet && public(value).is_some() {
+                    store.last_external = Some(value.to_owned());
+                }
                 if save(store).is_err() {
                     menu.error = Some("Не удалось сохранить адрес в настройках".into());
                 }

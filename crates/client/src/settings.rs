@@ -145,11 +145,13 @@ pub struct SettingsStore {
     /// Вкладка «Горячие клавиши» (N-C20d) — переназначения поверх умолчания
     /// поставки [`hotkeys::HOTKEYS_CFG`] (improvements
     /// `settings-global-single-store`: у оригинала это отдельный файл
+    /// `hotkeys.cfg` в профиле игрока, у нас — поле общего хранилища).
+    pub hotkeys: hotkeys::Overrides,
     /// Последние корректные адреса ручного подключения, общие для всех форм.
     pub last_lan: Option<String>,
     pub last_external: Option<String>,
-    /// `hotkeys.cfg` в профиле игрока, у нас — поле общего хранилища).
-    pub hotkeys: hotkeys::Overrides,
+    pub last_protected: Option<String>,
+    pub last_host_public: Option<String>,
 }
 
 /// Правая колонка вкладки «Управление» — «Игровые настройки»

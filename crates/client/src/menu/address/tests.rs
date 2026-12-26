@@ -147,7 +147,12 @@ fn change_screen(app: &mut App, screen: Screen) {
 
 #[test]
 fn address_chords_are_physical_and_once_per_press() {
-    for screen in [Screen::Join, Screen::Internet, Screen::Invitations] {
+    for screen in [
+        Screen::Join,
+        Screen::ProtectedHost,
+        Screen::Internet,
+        Screen::Invitations,
+    ] {
         let (input, expected) = if screen == Screen::Join {
             (" 192.168.1.23:4567\r\n", "192.168.1.23:4567")
         } else {
@@ -175,7 +180,12 @@ fn address_chords_are_physical_and_once_per_press() {
 
 #[test]
 fn address_rejects_invalid_paste_and_keeps_last_public_ip() {
-    for screen in [Screen::Join, Screen::Internet, Screen::Invitations] {
+    for screen in [
+        Screen::Join,
+        Screen::ProtectedHost,
+        Screen::Internet,
+        Screen::Invitations,
+    ] {
         let mut app = app(screen, default());
         let ctrl = KeyCode::ControlLeft;
         field(&mut app, FieldId::Addr).focused = true;
@@ -240,22 +250,22 @@ fn address_rejects_invalid_paste_and_keeps_last_public_ip() {
             for ip in [
                 "127.0.0.1",
                 "192.168.1.1",
-                "169.254.0.1",
                 "100.64.0.1",
+                "169.254.0.1",
                 "198.19.0.1",
                 "192.0.2.1",
                 "0.0.0.1",
                 "224.0.0.1",
             ] {
+                if screen == Screen::Internet && is_private_ipv4(ip.parse().unwrap()) {
+                    continue;
+                }
                 chord(&mut app, ctrl, KeyCode::KeyV, Some(ip), false);
                 assert_eq!(field(&mut app, FieldId::Addr).value, ip);
                 assert!(app.world().resource::<MenuState>().error.is_none());
                 assert_eq!(
-                    app.world()
-                        .resource::<SettingsStore>()
-                        .last_external
-                        .as_deref(),
-                    Some("8.8.8.8")
+                    initial(app.world().resource::<SettingsStore>(), screen),
+                    "8.8.8.8"
                 );
             }
         }
@@ -317,6 +327,7 @@ fn address_lan_ipv6_requires_port() {
 fn address_nonfocused_chords_keep_secrets_in_their_fields() {
     for (screen, secret) in [
         (Screen::Join, None),
+        (Screen::ProtectedHost, Some(FieldId::Password)),
         (Screen::Internet, Some(FieldId::Password)),
         (Screen::Invitations, Some(FieldId::Invitation)),
     ] {
@@ -529,4 +540,41 @@ fn address_input_guards_and_idle_frame() {
         app.update();
         assert_eq!(field(&mut app, id).value, text);
     }
+}
+
+#[test]
+fn address_protected_guest_keeps_private_and_public_addresses_separate_from_host() {
+    let mut app = app(
+        Screen::Internet,
+        settings::from_ron(r#"(last_external:Some("8.8.8.8"))"#),
+    );
+    assert_eq!(field(&mut app, FieldId::Addr).value, "8.8.8.8");
+    for ip in ["192.168.1.20", "100.64.0.1"] {
+        field(&mut app, FieldId::Addr).focused = true;
+        chord(
+            &mut app,
+            KeyCode::ControlLeft,
+            KeyCode::KeyV,
+            Some(&format!("{ip}:7778")),
+            false,
+        );
+        assert_eq!(field(&mut app, FieldId::Addr).value, ip);
+        let store = app.world().resource::<SettingsStore>();
+        assert_eq!(store.last_protected.as_deref(), Some(ip));
+        assert_eq!(store.last_external.as_deref(), Some("8.8.8.8"));
+    }
+    change_screen(&mut app, Screen::ProtectedHost);
+    assert!(field(&mut app, FieldId::Addr).value.is_empty());
+    field(&mut app, FieldId::Addr).value = "1.1.1.1".into();
+    app.update();
+    let store = app.world().resource::<SettingsStore>();
+    let mut fresh = self::app(
+        Screen::Internet,
+        settings::from_ron(&settings::to_ron(store).unwrap()),
+    );
+    assert_eq!(field(&mut fresh, FieldId::Addr).value, "100.64.0.1");
+    change_screen(&mut fresh, Screen::ProtectedHost);
+    assert_eq!(field(&mut fresh, FieldId::Addr).value, "1.1.1.1");
+    change_screen(&mut fresh, Screen::Invitations);
+    assert_eq!(field(&mut fresh, FieldId::Addr).value, "8.8.8.8");
 }
