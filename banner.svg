@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="title">
+  <title id="title">Cossacks Remake — крепость на берегу реки на закате</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#132740"/><stop offset=".46" stop-color="#426474"/><stop offset=".78" stop-color="#edaa6a"/><stop offset="1" stop-color="#ffda90"/>
+    </linearGradient>
+    <linearGradient id="shade">
+      <stop stop-color="#0b1829"/><stop offset=".36" stop-color="#102338" stop-opacity=".94"/><stop offset=".72" stop-color="#102338" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ffdb88" stop-opacity=".85"/><stop offset="1" stop-color="#ffc47d" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="frame"><rect width="1200" height="300" rx="18"/></clipPath>
+    <path id="fir" d="M0 0l-6 19 3-1-6 12 5-1-8 14h10v6h4v-6h10L4 29l5 1-6-12 3 1Z"/>
+    <g id="tower">
+      <path d="M-15 0v-47h-5l20-37 20 37h-5V0Z"/>
+      <path fill="#ffc97b" d="M-10-39h3v8h-3zm8 0h3v8h-3z"/>
+      <path d="M0-82v-20" stroke="#14273a" stroke-width="2"/>
+      <path d="M1-102q9-4 23 1l-9 3 6 4q-12-4-20 0Z" fill="#e69d54"/>
+    </g>
+    <g id="sail"><path d="M-1 0v-47h2v47zM1-46h10v32H1Z"/></g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="300" fill="url(#sky)"/>
+    <circle cx="828" cy="178" r="228" fill="url(#glow)"/>
+    <circle cx="828" cy="178" r="62" fill="#ffdf99"/>
+    <path fill="#ffe2aa" opacity=".42" d="M610 132l110-5 21 2 69 3zm215 27 109-7 93 6zm-127 23 139-4-44 5zM943 86l78-6 100 5z"/>
+    <path d="M662 101q7-3 13 4 4-8 12-8m18-16q6 0 9 5 2-6 9-6m-4 33q5-1 9 3 2-5 8-5" fill="none" stroke="#29394a" stroke-width="2"/>
+    <path fill="#846b60" d="M0 225L528 133l154 74 57-13 44 10 68-15 27 2 151-47 171 35v91H0Z"/>
+    <path fill="#41515a" d="M0 248l550-88 128 56 62 6 54-11 80 4 105-27 221-26v100H0Z"/>
+    <path fill="#bf9168" d="M582 229h618v71H582Z"/>
+    <path fill="#ffdb89" d="M776 233h92l-60 3zm30 7h71l-32 3zm-52 6h99l-72 3zm58 7h64l-42 3zm-57 10h102l-26 3z"/>
+    <g fill="#14273a">
+      <use xlink:href="#tower" transform="translate(926 204) scale(.85)"/>
+      <use xlink:href="#tower" transform="translate(1012 190) scale(1.38)"/>
+      <use xlink:href="#tower" transform="translate(1096 194) scale(1.03)"/>
+      <path d="M935 203v-35h12v6h9v-6h12v6h9v-6h15v-29h68v8h10v-8h12v57Z"/>
+      <path d="M824 226l87-27 63-15 121-6 105-23v104l-121-14-41-11-130-2Z"/>
+      <use xlink:href="#fir" x="887" y="166"/><use xlink:href="#fir" x="901" y="172"/>
+      <use xlink:href="#fir" transform="translate(1144 104) scale(1.9)"/>
+      <use xlink:href="#fir" transform="translate(1174 80) scale(2.4)"/>
+      <path d="M640 240l6-57h-5l14-16 15 16h-5l7 57Z"/>
+      <g transform="translate(655 182) rotate(36)">
+        <use xlink:href="#sail"/><use xlink:href="#sail" transform="rotate(90)"/>
+        <use xlink:href="#sail" transform="rotate(180)"/><use xlink:href="#sail" transform="rotate(270)"/>
+      </g>
+      <path d="M0 211l576-4 91 22 105 15-85 8 93 19 105 9 118-11 197-36v67H0Z"/>
+    </g>
+    <rect width="1200" height="300" fill="url(#shade)"/>
+    <g text-anchor="middle" font-family="Georgia, 'Times New Roman', serif">
+      <text x="319" y="148" font-size="86" letter-spacing="3" fill="#fff2d9">COSSACKS</text>
+      <text x="326" y="211" font-size="40" letter-spacing="16" fill="#ffcf86">REMAKE</text>
+    </g>
+    <path stroke="#daa961" fill="none" d="M83 198h88m295 0h88M207 64h98m28 0h98"/>
+    <path fill="#ffcf86" d="M319 56l8 8-8 8-8-8zM173 194l4 4-4 4-4-4zm291 0 4 4-4 4-4-4z"/>
+  </g>
+</svg>

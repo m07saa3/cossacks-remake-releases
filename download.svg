@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="340" height="48" viewBox="0 0 340 48">
+  <rect x=".5" y=".5" width="339" height="47" rx="8" fill="#ffcf86" stroke="#cd9346"/>
+  <path d="M29 13v16m-7-7 7 7 7-7M19 30v5h20v-5" fill="none" stroke="#102338" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="54" y="30" fill="#102338" font-family="Arial, sans-serif" font-size="17" font-weight="bold">Скачать для Windows x64</text>
+  <path d="M282 10v28" stroke="#cd9346"/>
+  <text x="296" y="29" fill="#102338" font-family="Arial, sans-serif" font-size="14" font-weight="bold">ZIP</text>
+</svg>
