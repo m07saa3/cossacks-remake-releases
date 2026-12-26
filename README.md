@@ -2,7 +2,9 @@
 
 **Неофициальный движок для «Казаков 3» на Rust и Bevy.** Для игры нужна собственная установленная Steam-копия Cossacks 3. Проект не связан с GSC Game World. Модели, текстуры, анимации, звуки и музыка оригинала в пакет не входят.
 
-[Скачать для Windows x64](https://github.com/m07saa3/cossacks-remake-releases/releases) · [Инструкция игрока](PLAY.md) · [Изменения](CHANGELOG.md) · [Сообщить об ошибке](https://github.com/m07saa3/cossacks-remake-releases/issues/new)
+[Выпуски для Windows x64](https://github.com/m07saa3/cossacks-remake-releases/releases) · [Инструкция игрока](PLAY.md) · [Изменения](CHANGELOG.md) · [Сообщить об ошибке](https://github.com/m07saa3/cossacks-remake-releases/issues/new)
+
+> Первая сборка проходит проверку. Публикация ZIP приостановлена после обнаружения Microsoft Defender в исполняемом файле хоста. Не запускайте предварительные копии v0.1.0-preview.1. Подтверждённых публичных сборок пока нет.
 
 ## Быстрый старт
 

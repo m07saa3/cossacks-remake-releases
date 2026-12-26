@@ -10,6 +10,18 @@ $zip = Join-Path $root "dist/Cossacks-Remake-Windows-x64-$Version.zip"
 if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $out)) {
     throw 'Use a new version or output directory. Existing files are never replaced.'
 }
+function Assert-ReleaseScan([string]$Path) {
+    $defender = Get-MpComputerStatus -ErrorAction Stop
+    if (!$defender.AntivirusEnabled -or !$defender.RealTimeProtectionEnabled) {
+        throw 'Microsoft Defender must be active for release verification.'
+    }
+    Start-MpScan -ScanType CustomScan -ScanPath $Path -ErrorAction Stop
+    $detections = Get-MpThreatDetection -ErrorAction Stop |
+        Where-Object { $_.Resources -match [regex]::Escape($Path) }
+    if ($detections -or !(Test-Path -LiteralPath $Path)) {
+        throw 'Release blocked by antivirus. Investigate before proceeding.'
+    }
+}
 $old = $env:REMAKE_BUILD
 $oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
 $oldTarget = $env:CARGO_TARGET_DIR
@@ -19,6 +31,7 @@ try {
     $env:CARGO_TARGET_DIR = Join-Path $root 'target/public-release'
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=/user","--remap-path-prefix=$root=/workspace") -join [char]31
     & ./dist.ps1 -OutputDirectory $out
+    Assert-ReleaseScan $out
     & ./tools/verify-dist.ps1 -OutputDirectory $out
     foreach ($file in 'LICENSE','NOTICE','THIRD-PARTY-NOTICES.txt','CHANGELOG.md') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $out
@@ -26,6 +39,7 @@ try {
     $names = @('cossacks-remake.exe','net-host.exe','OFL-FiraSans.txt','README-player.md','Test-Battle.cmd','LICENSE','NOTICE','THIRD-PARTY-NOTICES.txt','CHANGELOG.md')
     $paths = $names | ForEach-Object {Join-Path $out $_}
     Compress-Archive -LiteralPath $paths -DestinationPath $zip -CompressionLevel Optimal
+    Assert-ReleaseScan $zip
     $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     "$digest  $([IO.Path]::GetFileName($zip))" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
     Write-Output $zip

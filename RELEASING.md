@@ -8,3 +8,4 @@ Build from a complete development checkout using Windows x64, the MSVC Rust tool
 4. Download the release and compare the checksum using `Get-FileHash -Algorithm SHA256 <archive>`.
 
 The source archives generated automatically by GitHub are not the Windows package.
+The Windows package and archive must pass Microsoft Defender scans. Never distribute a flagged build. If a detection occurs, stop the release and investigate it.
