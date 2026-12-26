@@ -31,7 +31,14 @@ try {
     $env:CARGO_TARGET_DIR = Join-Path $root 'target/public-release'
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=/user","--remap-path-prefix=$root=/workspace") -join [char]31
     & ./dist.ps1 -OutputDirectory $out
+    $runner = Join-Path $env:CARGO_TARGET_DIR 'release/headless-runner.exe'
+    Assert-ReleaseScan $runner
     Assert-ReleaseScan $out
+    $blocked = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'blocked-sha256.txt')
+    foreach ($program in 'net-host.exe','cossacks-remake.exe') {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $out $program) -Algorithm SHA256).Hash
+        if ($hash -in $blocked) { throw "Blocked executable: $program" }
+    }
     & ./tools/verify-dist.ps1 -OutputDirectory $out
     foreach ($file in 'LICENSE','NOTICE','THIRD-PARTY-NOTICES.txt','CHANGELOG.md') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $out

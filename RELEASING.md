@@ -3,7 +3,7 @@
 Build from a complete development checkout using Windows x64, the MSVC Rust toolchain pinned in `rust-toolchain.toml`, Visual Studio C++ Build Tools, the Windows SDK and PowerShell 7. Use a fresh version for each upload.
 
 1. Review changes and update the change log. Keep each gameplay change in a separate commit. Run the full development checks.
-2. Run `./Package.ps1 -SourceRoot <checkout> -Version v0.1.0-preview.1` from this repository. The script builds the client and host together, checks the package against the release binaries and verifies a local match and replay. It outputs a ZIP and SHA-256 file under the checkout's dist directory.
+2. Run `./Package.ps1 -SourceRoot <checkout> -Version v0.1.0-preview.2` from this repository. The script builds the client and host together, checks the package against the release binaries and verifies a local match and replay. It outputs a ZIP and SHA-256 file under the checkout's dist directory.
 3. Review the ZIP. Keep local settings, invitation files, game data and recordings out of the release. Publish the reviewed commit and create a GitHub Release from that commit with the ZIP and its checksum. Mark previews as pre-releases.
 4. Download the release and compare the checksum using `Get-FileHash -Algorithm SHA256 <archive>`.
 
