@@ -1,6 +1,6 @@
 //! Хост-поток host & play: `server::run_host` в фоне этого же процесса.
 //! Запуск → события Listening/Finished через канал; остановка — стоп-флаг
-//! (цикл хоста замечает его за одну итерацию, ≤ 50 мс) + join.
+//! + join. При передаче матча сервер ждёт подтверждения до восьми секунд.
 
 use bevy::prelude::Resource;
 use server::{HostArgs, HostStatus};
@@ -280,7 +280,7 @@ impl HostHandle {
     }
 
     /// Взвести стоп-флаг и дождаться конца цикла (вежливый disconnect
-    /// клиентам и дозапись реплея делает сам цикл).
+    /// клиентам или передачу преемнику и дозапись реплея делает сам цикл).
     pub fn stop(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -324,7 +324,7 @@ impl HostHandle {
 
 impl Drop for HostHandle {
     /// Гарантия остановки: закрытие окна/выход из процесса не оставляет
-    /// осиротевший цикл (join быстрый — итерация хоста ≤ 50 мс).
+    /// осиротевший цикл. При закрытии окна действует тот же протокол выхода.
     fn drop(&mut self) {
         if self.thread.is_some() {
             let _ = self.stop();

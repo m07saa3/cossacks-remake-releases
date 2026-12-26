@@ -1042,7 +1042,15 @@ fn game_enter(
 /// Выход в меню: снос сущностей матча и сетевой сессии. NetRes дропает
 /// транспорт (Drop шлёт disconnect-пакеты — хост освобождает слот сразу);
 /// VatRes дропает GPU-ассеты, следующий матч печёт заново из asset-cache.
-fn game_exit(mut commands: Commands, ents: Query<Entity, With<GameEnt>>) {
+fn game_exit(
+    mut commands: Commands,
+    ents: Query<Entity, With<GameEnt>>,
+    net: Option<ResMut<game::NetRes>>,
+    mut menu: Option<ResMut<menu::MenuState>>,
+) {
+    if let (Some(mut net), Some(menu)) = (net, menu.as_mut()) {
+        menu.finish_return(net.finish_return());
+    }
     for e in &ents {
         commands.entity(e).despawn();
     }

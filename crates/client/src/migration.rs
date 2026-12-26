@@ -1,4 +1,4 @@
-//! Явный перенос LAN-хоста после обрыва.
+//! Статус передачи матча и подтверждение аварийного продолжения.
 use crate::game::NetRes;
 use crate::modal::{self, Dialog, Tag};
 use crate::simthread::MigrationStatus;
@@ -33,6 +33,10 @@ pub fn setup(mut commands: Commands, font: Res<ui::UiFont>) {
         .with_children(|panel| {
             panel.spawn((
                 MigrationMessage,
+                Node {
+                    max_width: Val::Percent(80.0),
+                    ..default()
+                },
                 Text::new(""),
                 ui::font(&font, 19.0),
                 TextColor(ui::TEXT_MAIN),
@@ -99,6 +103,7 @@ pub fn input(
     let label = match state {
         MigrationStatus::Unavailable | MigrationStatus::Available => String::new(),
         MigrationStatus::Starting => "Восстановление партии и запуск LAN-хоста…".into(),
+        MigrationStatus::Internet { label, .. } => label.clone(),
         MigrationStatus::Failed { reason, .. } => format!("Перенос хоста: {reason}"),
         MigrationStatus::Hosted { .. } => state.host_label().unwrap_or_default(),
     };
@@ -107,7 +112,11 @@ pub fn input(
             text.0 = label;
         }
     }
-    let visible = allowed
+    let visible = (allowed
+        || (net.closed()
+            && matches!(state, MigrationStatus::Internet { .. })
+            && !net.is_replay()
+            && editor.is_none()))
         && !covered
         && !matches!(state, MigrationStatus::Unavailable)
         && !(matches!(state, MigrationStatus::Hosted { .. })
@@ -128,7 +137,7 @@ pub fn input(
     }
 }
 
-/// На том же экране устанавливается обычный владелец LAN-хоста.
+/// На том же экране устанавливается владелец нового хоста.
 pub fn adopt(
     mut commands: Commands,
     net: Res<NetRes>,
@@ -240,6 +249,50 @@ mod tests {
                 .unwrap();
             assert_eq!(text.0, expected);
         }
+    }
+
+    #[test]
+    fn handoff_notice_displays_route_without_automatic_confirmation() {
+        let mut app = app();
+        let id = button(&mut app);
+        let label = "Преемник: Иван. Маршрут UDP проверен".to_owned();
+        status(
+            &mut app,
+            MigrationStatus::Internet {
+                label: label.clone(),
+                confirm: false,
+            },
+            false,
+        );
+        let world = app.world_mut();
+        let text = world
+            .query_filtered::<&Text, With<MigrationMessage>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(text.0, label);
+        assert_eq!(world.get::<Visibility>(id), Some(&Visibility::Hidden));
+
+        status(
+            &mut app,
+            MigrationStatus::Internet {
+                label: label.clone(),
+                confirm: true,
+            },
+            false,
+        );
+        click(&mut app, id);
+        assert!(dialog(&mut app));
+        status(
+            &mut app,
+            MigrationStatus::Internet {
+                label,
+                confirm: false,
+            },
+            false,
+        );
+        assert!(!dialog(&mut app));
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.world().resource::<NetRes>().test_migration_requested());
     }
 
     #[test]

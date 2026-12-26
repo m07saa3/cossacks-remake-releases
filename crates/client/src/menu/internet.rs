@@ -3,6 +3,7 @@ use super::*;
 use std::{io, net::Ipv4Addr};
 
 pub(crate) mod clipboard;
+pub(super) mod returns;
 
 #[derive(Default)]
 pub(super) struct Adapters {
@@ -156,8 +157,10 @@ fn order(menu: &MenuState) -> &'static [Focus] {
             Button(OpenHost),
             Button(OpenJoin),
             Button(OpenInvitations),
+            Button(OpenReturns),
             Button(Back),
         ],
+        Screen::Returns => menu.returns.order(),
         Screen::Invitations => &[
             Field(FieldId::Name),
             Field(FieldId::Addr),
@@ -203,14 +206,14 @@ pub(super) fn shortcut(
         .map(Focus::Field)
         .or_else(|| menu.internet_button.map(Focus::Button));
     let enter = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
-    let paste_key = menu.screen != Screen::Network
+    let paste_key = !matches!(menu.screen, Screen::Network | Screen::Returns)
         && ui::paste_modifier(keys)
         && keys.just_pressed(KeyCode::KeyV);
     if enter {
         if let Some(Focus::Button(button)) = focus {
             return Some(button);
         }
-        if menu.screen == Screen::Network {
+        if matches!(menu.screen, Screen::Network | Screen::Returns) {
             return None;
         }
     }
@@ -260,7 +263,11 @@ pub(crate) fn button_focus(
     if !menu.is_changed()
         || !matches!(
             menu.screen,
-            Screen::Network | Screen::ProtectedHost | Screen::Internet | Screen::Invitations
+            Screen::Network
+                | Screen::Returns
+                | Screen::ProtectedHost
+                | Screen::Internet
+                | Screen::Invitations
         )
     {
         return;

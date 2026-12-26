@@ -73,6 +73,18 @@ impl NetRes {
         self.sim.confirm_migration();
     }
 
+    pub(crate) fn stop(&mut self) {
+        self.sim.stop();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+
+    pub(crate) fn finish_return(&mut self) -> simthread::ReturnOutcome {
+        self.stop();
+        self.sim.take_return_outcome()
+    }
+
     pub fn take_migrated_host(&self) -> Option<crate::hostctl::HostHandle> {
         self.sim.take_migrated_host()
     }
@@ -107,10 +119,7 @@ impl Drop for NetRes {
     /// Выход в меню сносит ресурс — поток обязан остановиться вместе с ним, а
     /// его транспорт при этом дошлёт disconnect-пакеты (хост освободит слот).
     fn drop(&mut self) {
-        self.sim.stop();
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+        self.stop();
     }
 }
 

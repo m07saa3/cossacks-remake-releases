@@ -34,6 +34,7 @@
 //! приказы и раньше не исполнялись на месте — они уезжают хосту и
 //! возвращаются в батче тика.
 
+mod handoff;
 mod playback;
 pub use playback::{spawn_playback, Playback};
 #[cfg(test)]
@@ -100,6 +101,10 @@ pub enum MigrationStatus {
     #[default]
     Unavailable,
     Available,
+    Internet {
+        label: String,
+        confirm: bool,
+    },
     Failed {
         reason: String,
         retry: bool,
@@ -113,7 +118,12 @@ pub enum MigrationStatus {
 
 impl MigrationStatus {
     pub fn can_confirm(&self) -> bool {
-        matches!(self, Self::Available | Self::Failed { retry: true, .. })
+        matches!(
+            self,
+            Self::Available
+                | Self::Internet { confirm: true, .. }
+                | Self::Failed { retry: true, .. }
+        )
     }
 
     pub fn host_label(&self) -> Option<String> {
@@ -171,13 +181,18 @@ impl Default for Mirror {
 impl Mirror {
     fn from_session(session: &ClientSession, rtt_ms: f64) -> Self {
         Self {
-            migration: if session.migration_available() {
-                MigrationStatus::Available
-            } else if let Some(reason) = session.migration_error() {
+            migration: if let Some(reason) = session.migration_error() {
                 MigrationStatus::Failed {
                     reason: reason.into(),
                     retry: false,
                 }
+            } else if let Some(label) = session.migration_notice() {
+                MigrationStatus::Internet {
+                    label: label.to_owned(),
+                    confirm: session.migration_available(),
+                }
+            } else if session.migration_available() {
+                MigrationStatus::Available
             } else {
                 MigrationStatus::Unavailable
             },
@@ -218,6 +233,7 @@ pub struct Shared {
     outbox: Mutex<Vec<Command>>,
     replay: Mutex<ReplaySlot>,
     migration_request: AtomicBool,
+    return_outcome: Mutex<ReturnOutcome>,
     migrated_host: Mutex<Option<crate::hostctl::HostHandle>>,
     #[cfg(test)]
     migration_launcher: Mutex<Option<MigrationLauncher>>,
@@ -235,6 +251,16 @@ pub struct Shared {
     budget: AtomicU32,
     /// Кадр велел остановиться.
     stop: AtomicBool,
+}
+
+/// Итог для меню после остановки потока. Готовность итогового повтора
+/// и действительность права возврата меняются в разные моменты.
+#[derive(Default)]
+pub(crate) enum ReturnOutcome {
+    #[default]
+    Keep,
+    Retired,
+    Redirected(Box<net::udp::MatchReturn>),
 }
 
 #[cfg(test)]
@@ -300,6 +326,7 @@ impl Shared {
             outbox: Mutex::new(Vec::new()),
             replay: Mutex::default(),
             migration_request: AtomicBool::new(false),
+            return_outcome: Mutex::default(),
             migrated_host: Mutex::default(),
             #[cfg(test)]
             migration_launcher: Mutex::default(),
@@ -334,6 +361,10 @@ impl Shared {
             return launch(port, recovery);
         }
         crate::hostctl::HostHandle::spawn_migrated(port, recovery)
+    }
+
+    pub(crate) fn take_return_outcome(&self) -> ReturnOutcome {
+        std::mem::take(&mut *lock(&self.return_outcome))
     }
 
     pub fn take_migrated_host(&self) -> Option<crate::hostctl::HostHandle> {
@@ -482,23 +513,16 @@ pub fn spawn(
 /// Тело потока: транспорт → сессия → темп → снимки.
 fn run(
     shared: Arc<Shared>,
-    mut addr: SocketAddr,
-    mut addr_label: String,
+    addr: SocketAddr,
+    addr_label: String,
     name: String,
     side: Option<u8>,
-    mut local_host: Option<net::udp::LocalHostLink>,
+    local_host: Option<net::udp::LocalHostLink>,
     transport: Option<UdpClientTransport>,
 ) {
-    let mut pending: Option<(crate::hostctl::HostHandle, String, u8)> = None;
-    let mut migration_error = None;
-    let mut hosted = None;
-    let mut old_route = route_ipv4(addr);
-    let mut session = match &transport {
-        Some(t) => ClientSession::from_transport(name, side, t),
-        None => ClientSession::new(name, side),
-    };
-    let invitation = transport.as_ref().and_then(UdpClientTransport::invitation);
-    let mut transport = transport;
+    let mut handoff = handoff::Handoff::init(addr);
+    let mut connection =
+        handoff::Connection::new(addr, addr_label, name, side, local_host, transport);
     let log_hashes = std::env::var("CR_LOG_STATE_HASH").as_deref() == Ok("1");
     let started = Instant::now();
     let mut retry_at = Instant::now();
@@ -515,21 +539,30 @@ fn run(
 
         // Реконнект свежим транспортом не чаще RECONNECT_EVERY; сессия живёт —
         // Hello тем же именем вернёт слот (реджойн).
-        let dead = transport.as_ref().is_none_or(|t| t.is_disconnected());
-        if pending.is_none() && dead && Instant::now() >= retry_at {
+        let dead = connection
+            .transport
+            .as_ref()
+            .is_none_or(|t| t.is_disconnected());
+        if !handoff.pending() && dead && Instant::now() >= retry_at {
             retry_at = Instant::now() + RECONNECT_EVERY;
-            transport = None; // Drop старого дошлёт disconnect-пакеты
-            let attempt = match &invitation {
+            connection.transport = None; // Drop старого дошлёт disconnect-пакеты
+            let attempt = match &connection.invitation {
                 Some(inv) => UdpClientTransport::connect_invited(inv.clone()),
-                None => UdpClientTransport::connect_with_host(addr, local_host.as_ref()),
+                None => UdpClientTransport::connect_with_host(
+                    connection.addr,
+                    connection.local_host.as_ref(),
+                ),
             };
             match attempt {
                 Ok(t) => {
-                    transport = Some(t);
-                    out.push(SimOut::Log(format!("connecting to {addr_label}...")));
+                    connection.transport = Some(t);
+                    out.push(SimOut::Log(format!(
+                        "connecting to {}...",
+                        connection.addr_label
+                    )));
                 }
                 Err(e)
-                    if invitation.is_some()
+                    if connection.invitation.is_some()
                         && !matches!(
                             e.kind(),
                             std::io::ErrorKind::Interrupted
@@ -539,13 +572,16 @@ fn run(
                                 | std::io::ErrorKind::HostUnreachable
                         ) =>
                 {
-                    session.refuse_connection(format!("Подключение по приглашению: {e}"));
+                    connection
+                        .session
+                        .refuse_connection(format!("Подключение по приглашению: {e}"));
                 }
                 Err(e) => out.push(SimOut::Log(format!("connect failed: {e}"))),
             }
         }
 
-        if let Some(tr) = transport.as_mut() {
+        let session = &mut connection.session;
+        if let Some(tr) = connection.transport.as_mut() {
             for ev in tr.poll() {
                 match ev {
                     TransportEvent::Connected(_) => session.on_connected(),
@@ -560,7 +596,7 @@ fn run(
                             if matches!(msg, HostMsg::Closing { .. }) && !resync {
                                 last_view_tick = shared
                                     .finish_live_ticks(
-                                        &mut session,
+                                        session,
                                         started.elapsed().as_millis() as u64,
                                         &mut out,
                                     )
@@ -575,75 +611,24 @@ fn run(
         }
 
         // Решение принимается после чтения всех сетевых событий этого оборота.
-        // Устаревшее подтверждение на кадре после реджойна не запустит хост.
-        if shared.migration_request.swap(false, Ordering::Relaxed)
-            && pending.is_none()
-            && local_host.is_none()
-            && session.migration_available()
-        {
-            migration_error = None;
-            old_route = route_ipv4(addr).or(old_route);
-            lock(&shared.frame).mirror.migration = MigrationStatus::Starting;
-            match session.prepare_migration().and_then(|recovery| {
-                let name = recovery.name().to_owned();
-                let side = recovery.side();
-                shared
-                    .launch_migrated(addr.port(), recovery)
-                    .map(|host| (host, name, side))
-            }) {
-                Ok(start) => {
-                    transport = None;
-                    pending = Some(start);
-                    shared.budget.store(0, Ordering::Relaxed);
-                }
-                Err(reason) => migration_error = Some(reason),
-            }
+        if handoff.step(&mut connection, &shared, &mut out, &mut download) {
+            resync = true;
+            world_dirty = true;
+            last_view_tick = None;
+            retry_at = Instant::now() + RECONNECT_EVERY;
         }
-        if let Some(event) = pending.as_ref().and_then(|(host, _, _)| host.try_event()) {
-            let (host, name, side) = pending.take().unwrap();
-            match event {
-                crate::hostctl::HostEvent::Listening(bound) => {
-                    let target = SocketAddr::from(([127, 0, 0, 1], bound.port()));
-                    match UdpClientTransport::connect_with_host(target, host.local_host.as_ref()) {
-                        Ok(t) => {
-                            session = ClientSession::new(name, Some(side));
-                            transport = Some(t);
-                            addr = target;
-                            addr_label = target.to_string();
-                            local_host = host.local_host.clone();
-                            hosted = Some(hosted_status(bound, old_route));
-                            resync = true;
-                            world_dirty = true;
-                            shared.budget.store(0, Ordering::Relaxed);
-                            lock(&shared.outbox).clear();
-                            lock(&shared.inbox).clear();
-                            lock(&shared.frame).world = None;
-                            if let Some(tx) = download.take() {
-                                let _ = tx.send(Err("Сессия перенесена".into()));
-                            }
-                            *lock(&shared.migrated_host) = Some(host);
-                        }
-                        Err(e) => {
-                            migration_error = Some(format!("Подключение к новому хосту: {e}"))
-                        }
-                    }
-                }
-                crate::hostctl::HostEvent::Finished(result) => {
-                    migration_error = Some(
-                        result
-                            .err()
-                            .unwrap_or_else(|| "Хост завершился до открытия порта".into()),
-                    );
-                }
-            }
+        if handoff.pending() {
+            let mut mirror = Mirror::from_session(&connection.session, 0.0);
+            mirror.state = ClientState::Connecting;
+            handoff.update_status(&mut mirror);
+            lock(&shared.frame).mirror = mirror;
+            std::thread::sleep(IDLE_STEP);
+            continue;
         }
-        if !session.migration_available() && session.state() != ClientState::Connecting {
-            migration_error = None;
-        }
-
+        let session = &mut connection.session;
         // Приказы кадра — в сессию.
         let cmds: Vec<Command> = std::mem::take(&mut *lock(&shared.outbox));
-        if !cmds.is_empty() && pending.is_none() {
+        if !cmds.is_empty() {
             session.send_commands(cmds);
         }
 
@@ -664,7 +649,7 @@ fn run(
             let budget = shared.budget.swap(0, Ordering::Relaxed);
             let (evs, _) = session.poll_paced(now_ms, 0);
             out.extend(evs.into_iter().map(SimOut::Event));
-            if let Some(tick) = shared.publish_ticks(&mut session, budget, now_ms, &mut out) {
+            if let Some(tick) = shared.publish_ticks(session, budget, now_ms, &mut out) {
                 last_view_tick = Some(tick);
                 world_dirty = true;
             }
@@ -700,40 +685,15 @@ fn run(
             }
         }
 
-        // Исходящее — в сеть.
-        if let Some(tr) = transport.as_mut() {
-            for msg in session.drain_outbox() {
-                // Сверка двух клиентов по уже вычисленным границам сессии.
-                if log_hashes {
-                    if let net::ClientMsg::HashReport { tick, hash } = &msg {
-                        println!(
-                            "CR_STATE_HASH side={} tick={tick} hash={hash:016x} period={}",
-                            session.side().unwrap_or(net::SIDE_OBSERVER),
-                            net::HASH_PERIOD
-                        );
-                    }
-                }
-                match msg.encode() {
-                    Ok(bytes) => tr.send(SERVER_PEER, bytes),
-                    Err(e) => out.push(SimOut::Log(format!("encode: {e}"))),
-                }
-            }
-            tr.flush();
-        }
+        connection.flush(log_hashes, &mut out);
 
         // Зеркало состояния — кадру.
-        let mut mirror =
-            Mirror::from_session(&session, transport.as_ref().map_or(0.0, |t| t.rtt_ms()));
-        if let Some(status) = &hosted {
-            mirror.migration = status.clone();
-        } else if pending.is_some() {
-            mirror.migration = MigrationStatus::Starting;
-        } else if let Some(reason) = &migration_error {
-            mirror.migration = MigrationStatus::Failed {
-                reason: reason.clone(),
-                retry: session.migration_available(),
-            };
-        }
+        let mut mirror = Mirror::from_session(
+            &connection.session,
+            connection.transport.as_ref().map_or(0.0, |t| t.rtt_ms()),
+        );
+        handoff.update_status(&mut mirror);
+        let session = &mut connection.session;
         // При штатном закрытии очередь уже содержит последний снимок.
         // Resync нужен только если Closing сам довёл мир до новой границы.
         if closed {
@@ -774,6 +734,7 @@ fn run(
 
         std::thread::sleep(IDLE_STEP);
     }
+    *lock(&shared.return_outcome) = handoff.return_outcome(&connection.session);
 }
 
 fn frame_copy(shared: &Shared, w: &mut sim::World) -> Arc<sim::World> {

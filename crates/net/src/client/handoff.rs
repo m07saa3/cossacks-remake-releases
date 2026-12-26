@@ -105,9 +105,18 @@ impl ClientSession {
 
     pub fn take_redirect(&mut self) -> Option<MatchReturn> {
         if self.handoff.committed {
-            self.handoff.entry.take()
+            let entry = self.handoff.entry.take()?;
+            self.retire_return();
+            Some(entry)
         } else {
             None
+        }
+    }
+
+    /// A confirmed successor supersedes only this session's former return right.
+    pub fn retire_return(&mut self) {
+        if let Some(entry) = self.returned.take() {
+            entry.remove();
         }
     }
 

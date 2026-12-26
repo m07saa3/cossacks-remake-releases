@@ -25,6 +25,7 @@ pub enum Screen {
     LoadGame,
     Replay,
     Network,
+    Returns,
     ProtectedHost,
     Internet,
     Invitations,
@@ -46,6 +47,7 @@ pub struct MenuState {
     shown: Option<Screen>,
     internet_button: Option<MenuButton>,
     adapters: internet::Adapters,
+    returns: internet::returns::Returns,
     pub error: Option<String>,
     /// Ждём Listening от свежего хост-потока (кнопка «Старт» нажата).
     pub starting: bool,
@@ -70,6 +72,7 @@ impl MenuState {
             shown: None,
             internet_button: None,
             adapters: default(),
+            returns: default(),
             error: None,
             starting: false,
             pending_name: String::new(),
@@ -176,6 +179,9 @@ pub struct StatusText;
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuButton {
     OpenNetwork,
+    OpenReturns,
+    NextMatch,
+    ReturnToMatch,
     OpenProtectedHost,
     OpenProtectedJoin,
     NextAdapter,
@@ -252,7 +258,9 @@ pub fn sync_screen(
     }
     let screen = menu.screen;
     menu.shown = Some(screen);
-    menu.internet_button = None;
+    if screen != Screen::Returns {
+        menu.internet_button = None;
+    }
     match screen {
         Screen::Main => home::build(&mut commands, &ui_font, &fonts, game_dir.0.as_deref(), view),
         Screen::Replay | Screen::LoadGame => {}
@@ -268,6 +276,7 @@ pub fn sync_screen(
             );
         }
         Screen::Network => build_network(&mut commands, &ui_font),
+        Screen::Returns => internet::returns::build(&mut commands, &ui_font, &menu.returns),
         Screen::InternetStarting => {
             let root = screen_root(&mut commands);
             commands
@@ -420,6 +429,13 @@ fn build_network(commands: &mut Commands, ui_font: &UiFont) {
             "Личные приглашения · UDP 7778",
             340.,
             MenuButton::OpenInvitations,
+        );
+        ui::spawn_button(
+            p,
+            ui::font(ui_font, 17.),
+            "Вернуться в матч",
+            340.,
+            MenuButton::OpenReturns,
         );
         ui::spawn_button(p, ui::font(ui_font, 17.), "Назад", 340., MenuButton::Back);
         status_line(p, ui_font);
@@ -624,6 +640,14 @@ fn hotkeys(item: hotkeys::MenuItem) -> MenuButton {
 }
 
 impl MenuState {
+    pub(crate) fn finish_return(&mut self, outcome: crate::simthread::ReturnOutcome) {
+        self.returns.finish(outcome);
+    }
+
+    pub(crate) fn remember_return(&mut self, entry: net::udp::MatchReturn) {
+        self.returns.remember(entry);
+    }
+
     pub(super) fn showing(&self, screen: Screen) -> bool {
         self.screen == screen && self.shown == Some(screen)
     }
@@ -646,6 +670,7 @@ pub fn buttons(
     mut store: ResMut<crate::settings::SettingsStore>,
     windows: Query<&bevy::window::RawHandleWrapper, With<bevy::window::PrimaryWindow>>,
     mut history: Local<address::History>,
+    mut next: ResMut<NextState<AppState>>,
 ) {
     let mut clicks = inputs.p0();
     let [_, escape] = clicks.released_keys(&keyboard);
@@ -677,7 +702,10 @@ pub fn buttons(
             shortcuts.then_some(&*keyboard),
             &windows,
         );
-    let form_key = if (internet || menu.screen == Screen::Network) && shortcuts && !address_key {
+    let form_key = if (internet || matches!(menu.screen, Screen::Network | Screen::Returns))
+        && shortcuts
+        && !address_key
+    {
         internet::shortcut(&keyboard, &mut fields, &mut menu, address::read_clipboard)
     } else {
         None
@@ -691,6 +719,7 @@ pub fn buttons(
         | Screen::Internet
         | Screen::Invitations
         | Screen::Network
+        | Screen::Returns
         | Screen::Host
         | Screen::Join
             if escape =>
@@ -712,6 +741,21 @@ pub fn buttons(
         MenuButton::OpenGame => open(&mut menu, Screen::LoadGame),
         MenuButton::OpenReplay => open(&mut menu, Screen::Replay),
         MenuButton::OpenNetwork => open(&mut menu, Screen::Network),
+        MenuButton::OpenReturns => {
+            open(&mut menu, Screen::Returns);
+            menu.error = menu.returns.refresh();
+        }
+        MenuButton::NextMatch => {
+            menu.returns.advance();
+            menu.internet_button = Some(MenuButton::NextMatch);
+            menu.shown = None;
+            menu.error = None;
+        }
+        MenuButton::ReturnToMatch => {
+            if let Err(err) = menu.returns.connect(&mut commands, &mut next) {
+                menu.error = Some(format!("Не удалось вернуться в матч: {err}"));
+            }
+        }
         MenuButton::OpenSettings => settings.enter(&store, false),
         MenuButton::OpenProtectedHost => open(&mut menu, Screen::ProtectedHost),
         MenuButton::OpenProtectedJoin => open(&mut menu, Screen::Internet),
@@ -740,6 +784,7 @@ pub fn buttons(
                 Screen::ProtectedHost
                 | Screen::Internet
                 | Screen::Invitations
+                | Screen::Returns
                 | Screen::Host
                 | Screen::Join => Screen::Network,
                 _ => Screen::Main,

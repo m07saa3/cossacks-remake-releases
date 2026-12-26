@@ -240,6 +240,10 @@ fn network_lan_actions_and_inert_online_tab() {
             click(&mut app, Back);
             assert_eq!(app.world().resource::<MenuState>().screen, Screen::Network);
         }
+        click(&mut app, OpenReturns);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Returns);
+        click(&mut app, Back);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Network);
     }
 }
 
@@ -283,6 +287,7 @@ fn network_keyboard_focus_and_actions() {
             OpenHost,
             OpenJoin,
             OpenInvitations,
+            OpenReturns,
             Back,
             OpenProtectedHost,
         ] {
@@ -298,6 +303,7 @@ fn network_keyboard_focus_and_actions() {
         );
         for expected in [
             Back,
+            OpenReturns,
             OpenInvitations,
             OpenJoin,
             OpenHost,
@@ -320,7 +326,8 @@ fn network_keyboard_focus_and_actions() {
             (3, Screen::Host),
             (4, Screen::Join),
             (5, Screen::Invitations),
-            (6, Screen::Main),
+            (6, Screen::Returns),
+            (7, Screen::Main),
         ] {
             if steps > 1 {
                 for _ in 0..steps {

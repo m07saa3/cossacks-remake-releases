@@ -809,7 +809,21 @@ pub(crate) fn leave(
     host: Option<&mut HostGuard>,
     next: &mut NextState<AppState>,
 ) -> Result<(), String> {
-    let finished = host.map_or(Ok(()), |h| h.0.stop());
+    let finished = host.map_or(Ok(()), |h| {
+        let result = h.0.stop();
+        if let Some(entry) =
+            h.0.local_host
+                .as_ref()
+                .and_then(net::udp::LocalHostLink::take_match_return)
+        {
+            commands.queue(move |world: &mut World| {
+                if let Some(mut menu) = world.get_resource_mut::<crate::menu::MenuState>() {
+                    menu.remember_return(entry);
+                }
+            });
+        }
+        result
+    });
     commands.remove_resource::<HostGuard>();
     next.set(AppState::Menu);
     finished
@@ -966,6 +980,10 @@ pub fn buttons(
                     .filter(|g| g.victory == sim::Victory::None)
                     .and_then(|g| g.play_side());
                 if let (Some(owner), Some(net)) = (side, net.as_mut()) {
+                    // Выход в том же кадре может опередить обработку команды сервером.
+                    if let Some(link) = host.as_ref().and_then(|h| h.0.local_host.as_ref()) {
+                        link.suppress_migration();
+                    }
                     net.send_commands(vec![Command::Surrender { owner }]);
                 }
             }
@@ -1053,6 +1071,40 @@ pub fn buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_surrender_suppresses_transfer_before_live_command() {
+        let mut app = App::new();
+        let mut game = Game::new();
+        game.side = Some(0);
+        let world = sim::World::new(1, sim::Map::open(64, 64), Vec::new());
+        app.insert_resource(game)
+            .insert_resource(NetRes::for_test_world(world))
+            .insert_resource(PauseRes { open: true })
+            .init_resource::<trade::Dialog>()
+            .init_resource::<NextState<AppState>>()
+            .init_resource::<crate::settings::SettingsScreen>()
+            .init_resource::<crate::settings::SettingsStore>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_message::<AppExit>()
+            .add_systems(Update, buttons);
+        crate::hostctl::tests::install(&mut app, crate::hostctl::HostMode::Multiplayer);
+        let link = net::udp::LocalHostLink::default();
+        app.world_mut().resource_mut::<HostGuard>().0.local_host = Some(link.clone());
+        app.world_mut().spawn(Dialog::Surrender);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        app.update();
+        assert!(!link.migration_suppressed());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::Enter);
+        app.update();
+        assert!(link.migration_suppressed());
+        let cmds = app.world().resource::<NetRes>().take_test_commands();
+        assert!(matches!(cmds.as_slice(), [Command::Surrender { owner: 0 }]));
+    }
 
     /// Кирпич N-C13b: кнопка «Передать ресурсы» серая ровно там, где ядро
     /// отвергнет команду (`btradeallowed`, showmenu.inc:92-95): нужен

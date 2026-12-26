@@ -19,6 +19,13 @@ fn directory() -> PathBuf {
 }
 
 impl MatchReturn {
+    /// Compare a transfer and participant without exposing the invitation.
+    pub fn same_match(&self, other: &Self) -> bool {
+        self.grant.attempt == other.grant.attempt
+            && self.grant.target == other.grant.target
+            && self.grant.member == other.grant.member
+    }
+
     pub fn name(&self) -> &str {
         &self.grant.member.name
     }

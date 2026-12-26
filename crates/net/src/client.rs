@@ -291,9 +291,7 @@ impl ClientSession {
     }
 
     fn close(&mut self, tick: u64, hash: u64, replay: bool) {
-        if let Some(entry) = self.returned.take() {
-            entry.remove();
-        }
+        self.retire_return();
         let notice = self.handoff.notice.take();
         self.end_handoff();
         self.handoff.notice = notice;
