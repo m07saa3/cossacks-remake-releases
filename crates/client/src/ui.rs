@@ -257,7 +257,7 @@ impl TextField {
     }
 }
 
-/// Ctrl может успеть отпуститься в том же кадре, что и нажатие V.
+/// Ctrl может успеть отпуститься в том же кадре, что и нажатие C или V.
 pub fn paste_modifier(keys: &ButtonInput<KeyCode>) -> bool {
     let control = [KeyCode::ControlLeft, KeyCode::ControlRight];
     keys.any_pressed(control) || keys.any_just_released(control)
@@ -268,13 +268,32 @@ pub fn field_input(
     mut keys: MessageReader<KeyboardInput>,
     keyboard: Option<Res<ButtonInput<KeyCode>>>,
     mut fields: Query<&mut TextField>,
+    menu: Option<Res<crate::menu::MenuState>>,
+    settings: Option<Res<crate::settings::SettingsScreen>>,
+    lobby: Option<Res<crate::lobby::LobbyState>>,
 ) {
     for ev in keys.read() {
         if ev.state.is_pressed() {
+            if let Some(menu) = menu.as_deref() {
+                if crate::menu::address::is_form(menu.screen)
+                    && (!menu.showing(menu.screen)
+                        || menu.starting
+                        || settings.as_ref().is_some_and(|s| s.open)
+                        || lobby.as_ref().is_some_and(|l| l.internet() && !l.online))
+                {
+                    continue;
+                }
+            }
+            // На адресных формах сочетания обрабатываются по физической клавише
+            // в menu::buttons, включая автоповтор при другой раскладке.
+            if matches!(ev.key_code, KeyCode::KeyC | KeyCode::KeyV)
+                && keyboard.as_deref().is_some_and(paste_modifier)
+                && fields.iter().any(|f| f.id == FieldId::Addr)
+            {
+                continue;
+            }
             // На экране интернета Tab и Enter обрабатываются вместе с кнопками.
-            let paste =
-                ev.key_code == KeyCode::KeyV && keyboard.as_deref().is_some_and(paste_modifier);
-            if (matches!(ev.logical_key, Key::Tab | Key::Enter) || paste)
+            if matches!(ev.logical_key, Key::Tab | Key::Enter)
                 && fields
                     .iter()
                     .any(|f| matches!(f.id, FieldId::Invitation | FieldId::Password))

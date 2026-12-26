@@ -14,6 +14,7 @@ use client::logic::hotkeys;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod address;
 mod home;
 pub(crate) mod internet;
 
@@ -232,6 +233,7 @@ pub fn sync_screen(
     roots: Query<Entity, With<ScreenRoot>>,
     windows: Query<&Window>,
     fonts: Res<crate::bitfont::BitFonts>,
+    store: Res<crate::settings::SettingsStore>,
     mut last_view: Local<Vec2>,
 ) {
     let view = windows.iter().next().map_or(Vec2::ZERO, Window::size);
@@ -248,10 +250,19 @@ pub fn sync_screen(
     match screen {
         Screen::Main => home::build(&mut commands, &ui_font, &fonts, game_dir.0.as_deref(), view),
         Screen::Replay | Screen::LoadGame => {}
-        Screen::Internet | Screen::Invitations => internet::build(&mut commands, &ui_font, screen),
+        Screen::Internet | Screen::Invitations => internet::build(
+            &mut commands,
+            &ui_font,
+            screen,
+            store.last_external.as_deref().unwrap_or_default(),
+        ),
         Screen::Network => build_network(&mut commands, &ui_font),
         Screen::Host => build_host(&mut commands, &ui_font),
-        Screen::Join => build_join(&mut commands, &ui_font),
+        Screen::Join => build_join(
+            &mut commands,
+            &ui_font,
+            store.last_lan.as_deref().unwrap_or(address::DEFAULT_LAN),
+        ),
         // Экран «Своя игра» собирает [`crate::lobby::sync`]: он пересобирается
         // на каждую правку выбора, а не только на смене экрана.
         Screen::Custom if !lobby.online => lobby.open_solo(),
@@ -454,7 +465,7 @@ fn build_host(commands: &mut Commands, ui_font: &UiFont) {
     });
 }
 
-fn build_join(commands: &mut Commands, ui_font: &UiFont) {
+fn build_join(commands: &mut Commands, ui_font: &UiFont, address: &str) {
     let root = screen_root(commands);
     commands.entity(root).with_children(|p| {
         p.spawn((
@@ -477,7 +488,7 @@ fn build_join(commands: &mut Commands, ui_font: &UiFont) {
             p,
             ui::font(ui_font, 18.0),
             FieldId::Addr,
-            "127.0.0.1:7777",
+            address,
             false,
             300.0,
         );
@@ -600,7 +611,9 @@ pub fn buttons(
     mut lobby: ResMut<crate::lobby::LobbyState>,
     mut exit: MessageWriter<AppExit>,
     mut settings: ResMut<crate::settings::SettingsScreen>,
-    store: Res<crate::settings::SettingsStore>,
+    mut store: ResMut<crate::settings::SettingsStore>,
+    windows: Query<&bevy::window::RawHandleWrapper, With<bevy::window::PrimaryWindow>>,
+    mut history: Local<address::History>,
 ) {
     let mut clicks = inputs.p0();
     let [_, escape] = clicks.released_keys(&keyboard);
@@ -620,8 +633,17 @@ pub fn buttons(
         return;
     }
     let mut fields = inputs.p1();
-    let form_key = if (internet || menu.screen == Screen::Network) && !escape && clicked.is_none() {
-        internet::shortcut(&keyboard, &mut fields, &mut menu, internet::clipboard::read)
+    let shortcuts = !escape && clicked.is_none();
+    let address_key = (internet || menu.screen == Screen::Join)
+        && history.update(
+            &mut fields,
+            &mut menu,
+            &mut store,
+            shortcuts.then_some(&*keyboard),
+            &windows,
+        );
+    let form_key = if (internet || menu.screen == Screen::Network) && shortcuts && !address_key {
+        internet::shortcut(&keyboard, &mut fields, &mut menu, address::read_clipboard)
     } else {
         None
     };

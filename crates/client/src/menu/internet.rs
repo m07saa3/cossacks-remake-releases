@@ -4,7 +4,7 @@ use std::io;
 
 pub(crate) mod clipboard;
 
-pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen) {
+pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen, address: &str) {
     let root = screen_root(commands);
     let personal = screen == Screen::Invitations;
     commands.entity(root).with_children(|p| {
@@ -20,7 +20,7 @@ pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen) {
         label(p, font, "Имя");
         ui::spawn_field(p, ui::font(font, 18.), FieldId::Name, "", false, 340.);
         label(p, font, "Внешний IPv4 хоста без порта · UDP 7778");
-        ui::spawn_field(p, ui::font(font, 18.), FieldId::Addr, "", false, 340.);
+        ui::spawn_field(p, ui::font(font, 18.), FieldId::Addr, address, false, 340.);
         if personal {
             ui::spawn_button(
                 p,
@@ -145,9 +145,7 @@ pub(super) fn shortcut(
     }
     let next = if paste_key {
         // Даже при фокусе в имени секрет попадает только в скрытое поле.
-        let id = if field == Some(FieldId::Addr) {
-            FieldId::Addr
-        } else if menu.screen == Screen::Invitations {
+        let id = if menu.screen == Screen::Invitations {
             FieldId::Invitation
         } else {
             FieldId::Password
@@ -234,14 +232,6 @@ fn paste(field: &mut TextField, text: io::Result<String>) -> io::Result<()> {
         field.value = text;
         return Ok(());
     }
-    if field.id == FieldId::Addr {
-        let ip = text
-            .trim()
-            .parse::<std::net::Ipv4Addr>()
-            .map_err(|_| io::Error::other("Вставьте IPv4 хоста без порта"))?;
-        field.value = ip.to_string();
-        return Ok(());
-    }
     let code = text.trim();
     if code.is_empty() || code.len() > field.max_len || !code.is_ascii() {
         return Err(io::Error::other("Вставьте приглашение целиком"));
@@ -306,6 +296,7 @@ fn internet_ctrl_v_never_inserts_secrets_into_name_or_address() {
             app.insert_resource(keys)
                 .insert_resource(MenuState {
                     screen,
+                    shown: Some(screen),
                     ..MenuState::new(false)
                 })
                 .add_message::<KeyboardInput>()
@@ -316,13 +307,20 @@ fn internet_ctrl_v_never_inserts_secrets_into_name_or_address() {
                         move |keys: Res<ButtonInput<KeyCode>>,
                               mut fields: Query<&mut TextField>,
                               mut menu: ResMut<MenuState>| {
-                            let _ = shortcut(&keys, &mut fields, &mut menu, || {
-                                Ok(if focus == FieldId::Addr {
-                                    " 8.8.8.8\n".into()
-                                } else {
-                                    "C3I1-test".into()
-                                })
-                            });
+                            let handled = address::History::default().apply(
+                                &mut fields,
+                                &mut menu,
+                                &mut Default::default(),
+                                Some(&keys),
+                                || Ok(" 8.8.8.8\n".into()),
+                                |_| unreachable!(),
+                                |_| Ok(()),
+                            );
+                            if !handled {
+                                let _ = shortcut(&keys, &mut fields, &mut menu, || {
+                                    Ok("C3I1-test".into())
+                                });
+                            }
                         },
                     )
                         .chain(),

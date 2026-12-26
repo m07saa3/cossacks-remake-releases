@@ -27,7 +27,8 @@ fn invalid() -> io::Error {
         "Неверное или устаревшее приглашение",
     )
 }
-fn public(ip: Ipv4Addr) -> bool {
+/// Подходит ли адрес для интернет-комнат независимо от локального режима запуска.
+pub fn public(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     !ip.is_private()
         && !ip.is_loopback()

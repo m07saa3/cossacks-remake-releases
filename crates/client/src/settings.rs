@@ -145,6 +145,9 @@ pub struct SettingsStore {
     /// Вкладка «Горячие клавиши» (N-C20d) — переназначения поверх умолчания
     /// поставки [`hotkeys::HOTKEYS_CFG`] (improvements
     /// `settings-global-single-store`: у оригинала это отдельный файл
+    /// Последние корректные адреса ручного подключения, общие для всех форм.
+    pub last_lan: Option<String>,
+    pub last_external: Option<String>,
     /// `hotkeys.cfg` в профиле игрока, у нас — поле общего хранилища).
     pub hotkeys: hotkeys::Overrides,
 }
@@ -539,7 +542,9 @@ pub fn load() -> SettingsStore {
 
 /// Разбор содержимого файла (вынесен из [`load`] ради теста round-trip).
 pub fn from_ron(text: &str) -> SettingsStore {
-    ron::from_str(text).unwrap_or_default()
+    let mut store: SettingsStore = ron::from_str(text).unwrap_or_default();
+    crate::menu::address::validate_saved(&mut store);
+    store
 }
 
 /// Сериализация хранилища в текст файла.

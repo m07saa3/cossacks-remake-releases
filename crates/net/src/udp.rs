@@ -22,7 +22,7 @@
 mod internet;
 mod secure;
 use internet::Authority;
-pub use internet::{Invitation, INTERNET_PORT};
+pub use internet::{public as is_public_ipv4, Invitation, INTERNET_PORT};
 
 use crate::transport::{PeerId, Transport, TransportEvent};
 use renet::{ChannelConfig, ConnectionConfig, RenetClient, RenetServer, SendType, ServerEvent};
