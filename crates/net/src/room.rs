@@ -266,10 +266,29 @@ impl RoomHost {
         options: Vec<u8>,
         folder: &std::path::Path,
     ) -> io::Result<Self> {
-        let host = Self::new(UdpServerTransport::internet(ip)?, name, options)?;
-        host.transport.issue_invitations(folder)?;
+        let host = Self::internet_codes(ip, name, options)?;
+        host.export_invitations(folder)?;
         Ok(host)
     }
+    /// Создать комнату с персональными кодами без записи файлов.
+    pub fn internet_codes(
+        ip: std::net::Ipv4Addr,
+        name: String,
+        options: Vec<u8>,
+    ) -> io::Result<Self> {
+        Self::new(UdpServerTransport::internet(ip)?, name, options)
+    }
+
+    /// Секретный код для одного гостя. Нумерация приглашений начинается с 1.
+    pub fn invitation_code(&self, seat: u8) -> Option<String> {
+        self.transport.invitation_code(seat)
+    }
+
+    /// Выгрузить те же билеты в новую папку в формате .c3join.
+    pub fn export_invitations(&self, folder: &std::path::Path) -> io::Result<()> {
+        self.transport.issue_invitations(folder)
+    }
+
     pub fn is_internet(&self) -> bool {
         self.transport.internet_enabled()
     }

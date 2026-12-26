@@ -11,4 +11,7 @@ bincode.workspace = true
 zstd.workspace = true
 renet.workspace = true
 renet_netcode.workspace = true
+renetcode = "2.0.0"
+base64 = "0.22.1"
+chacha20poly1305 = "0.10.1"
 log.workspace = true

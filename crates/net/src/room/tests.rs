@@ -1,6 +1,7 @@
 use super::*;
 use crate::{ClientMsg, HostConfig, HostMsg};
 use sim::{scenario, Map, World};
+mod internet;
 
 fn host() -> RoomHost {
     RoomHost::new(

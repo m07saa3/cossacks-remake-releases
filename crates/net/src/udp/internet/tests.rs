@@ -25,7 +25,7 @@ fn personal_tickets_survive_reopening_without_reusing_a_socket_identity() {
         key: generate_random_bytes(),
         public: ([1, 2, 3, 4], INTERNET_PORT).into(),
     };
-    auth.write_files(&dir).unwrap();
+    Book::new(&auth).unwrap().write_files(&dir).unwrap();
     let spent = dir.join("spent");
     let read = |n| Invitation::open(&dir.join(format!("guest-{n}.c3join")), spent.clone()).unwrap();
     let first = read(1);

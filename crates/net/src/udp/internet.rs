@@ -4,8 +4,11 @@ use super::*;
 use renet_netcode::{generate_random_bytes, ConnectToken, NETCODE_KEY_BYTES};
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+mod codes;
+pub(super) use codes::{Book, Fetch};
 
 pub const INTERNET_PORT: u16 = 7778;
 #[cfg(test)]
@@ -46,22 +49,34 @@ impl Authority {
                 "Укажите внешний IPv4 для интернет-комнаты",
             ));
         }
-        Ok(Self {
-            key: generate_random_bytes(),
-            public: (ip, INTERNET_PORT).into(),
-        })
+        Ok(Self::at((ip, INTERNET_PORT).into()))
     }
+
+    fn at(public: SocketAddr) -> Self {
+        Self {
+            key: generate_random_bytes(),
+            public,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn loopback(port: u16) -> Self {
+        Self::at((Ipv4Addr::LOCALHOST, port).into())
+    }
+
     pub(super) fn addresses(&self) -> Vec<SocketAddr> {
-        vec![self.public, (Ipv4Addr::LOCALHOST, INTERNET_PORT).into()]
+        vec![
+            self.public,
+            (Ipv4Addr::LOCALHOST, self.public.port()).into(),
+        ]
     }
     pub(super) fn authentication(&self) -> ServerAuthentication {
         ServerAuthentication::Secure {
             private_key: self.key,
         }
     }
-    fn token(&self, addr: SocketAddr, id: u64) -> io::Result<ConnectToken> {
+    fn token(&self, now: Duration, addr: SocketAddr, id: u64) -> io::Result<ConnectToken> {
         ConnectToken::generate(
-            unix_now(),
+            now,
             PROTOCOL_ID,
             LIFETIME,
             id,
@@ -73,43 +88,56 @@ impl Authority {
         .map_err(io::Error::other)
     }
     pub(super) fn local_auth(&self, addr: SocketAddr) -> io::Result<(u64, ClientAuthentication)> {
-        if !addr.ip().is_loopback() || addr.port() != INTERNET_PORT {
+        if !addr.ip().is_loopback() || addr.port() != self.public.port() {
             return Err(invalid());
         }
         let id = u64::from_le_bytes(generate_random_bytes()) | (255u64 << 56);
         Ok((
             id,
             ClientAuthentication::Secure {
-                connect_token: self.token(addr, id)?,
+                connect_token: self.token(unix_now(), addr, id)?,
             },
         ))
     }
-    pub(super) fn write_files(&self, dir: &Path) -> io::Result<()> {
-        fs::create_dir(dir)?;
-        for seat in 1..=10u64 {
-            let mut file = File::create_new(dir.join(format!("guest-{seat}.c3join")))?;
-            file.write_all(MAGIC)?;
-            // Upper byte is the invite identity, authenticated inside the token.
-            let base = (seat << 56)
-                | (u64::from_le_bytes(generate_random_bytes()) & 0x00ff_ffff_ffff_ff00);
-            for n in 0..TICKETS {
-                self.token(self.public, base + n as u64)?.write(&mut file)?;
-            }
-            file.sync_all()?;
-        }
-        Ok(())
-    }
+}
+
+fn valid_ticket(token: &ConnectToken, address: SocketAddr, id: u64) -> bool {
+    token.server_addresses[0] == Some(address)
+        && token.server_addresses[1..].iter().all(Option::is_none)
+        && token.protocol_id == PROTOCOL_ID
+        && token.timeout_seconds == 15
+        && token.expire_timestamp > unix_now().as_secs()
+        && token.expire_timestamp.checked_sub(token.create_timestamp) == Some(LIFETIME)
+        && (1..=10).contains(&(id >> 56))
+        && token.client_id == id
 }
 
 /// The cache holds only spent-ticket markers. No private key or secret in logs.
 #[derive(Clone)]
 pub struct Invitation {
     address: SocketAddr,
-    tickets: Arc<Mutex<VecDeque<ConnectToken>>>,
+    source: Source,
     spent: PathBuf,
 }
+
+#[derive(Clone)]
+enum Source {
+    File(Arc<Mutex<VecDeque<ConnectToken>>>),
+    Code(codes::Code),
+}
+
 impl Invitation {
     pub fn open(path: &Path, spent: PathBuf) -> io::Result<Self> {
+        Self::read_file(path, spent, |addr| {
+            public(*addr.ip()) && addr.port() == INTERNET_PORT
+        })
+    }
+
+    pub(crate) fn read_file(
+        path: &Path,
+        spent: PathBuf,
+        allowed: impl Fn(std::net::SocketAddrV4) -> bool,
+    ) -> io::Result<Self> {
         let mut bytes = Vec::new();
         File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > LIMIT {
@@ -123,14 +151,8 @@ impl Invitation {
             let Some(SocketAddr::V4(addr)) = token.server_addresses[0] else {
                 return Err(invalid());
             };
-            if !public(*addr.ip())
-                || addr.port() != INTERNET_PORT
-                || token.server_addresses[1..].iter().any(Option::is_some)
-                || token.protocol_id != PROTOCOL_ID
-                || token.timeout_seconds != 15
-                || token.expire_timestamp <= unix_now().as_secs()
-                || token.expire_timestamp.checked_sub(token.create_timestamp) != Some(LIFETIME)
-                || !(1..=10).contains(&(token.client_id >> 56))
+            if !allowed(addr)
+                || !valid_ticket(&token, addr.into(), token.client_id)
                 || token.client_id & 255 != n as u64
             {
                 return Err(invalid());
@@ -146,34 +168,86 @@ impl Invitation {
         }
         Ok(Self {
             address: first.ok_or_else(invalid)?.0,
-            tickets: Arc::new(Mutex::new(tickets)),
+            source: Source::File(Arc::new(Mutex::new(tickets))),
             spent,
         })
     }
+
+    /// Разбор персонального кода. Запрос билета отправится при опросе транспорта.
+    pub fn from_code(code: &str, spent: PathBuf) -> io::Result<Self> {
+        let code = codes::Code::parse(code, INTERNET_PORT)?;
+        if !matches!(code.address().ip(), IpAddr::V4(ip) if public(ip)) {
+            return Err(invalid());
+        }
+        Ok(Self::with_code(code, spent))
+    }
+
+    fn with_code(code: codes::Code, spent: PathBuf) -> Self {
+        Self {
+            address: code.address(),
+            source: Source::Code(code),
+            spent,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loopback_code(code: &str, spent: PathBuf, port: u16) -> io::Result<Self> {
+        let code = codes::Code::parse(code, port)?;
+        if !code.address().ip().is_loopback() {
+            return Err(invalid());
+        }
+        Ok(Self::with_code(code, spent))
+    }
+
     pub fn address(&self) -> SocketAddr {
         self.address
     }
-    pub(super) fn next_auth(&self) -> io::Result<(u64, ClientAuthentication)> {
+
+    fn marker(&self, id: u64) -> PathBuf {
+        self.spent.join(format!("{id:016x}.used"))
+    }
+
+    fn claim(&self, id: u64) -> io::Result<bool> {
+        match File::create_new(self.marker(id)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn fetch(&self, socket: UdpSocket) -> io::Result<Fetch> {
         fs::create_dir_all(&self.spent)?;
-        let mut tickets = self.tickets.lock().expect("ticket queue");
+        Fetch::new(self.clone(), socket)
+    }
+
+    pub(super) fn needs_fetch(&self) -> bool {
+        matches!(self.source, Source::Code(_))
+    }
+
+    pub(super) fn next_auth(&self) -> io::Result<(u64, ClientAuthentication)> {
+        let Source::File(tickets) = &self.source else {
+            return Err(invalid());
+        };
+        fs::create_dir_all(&self.spent)?;
+        let mut tickets = tickets.lock().expect("ticket queue");
         while let Some(token) = tickets.pop_front() {
             if token.expire_timestamp <= unix_now().as_secs() {
                 return Err(invalid());
             }
             let id = token.client_id;
-            match File::create_new(self.spent.join(format!("{id:016x}.used"))) {
-                Ok(_) => {
-                    return Ok((
-                        id,
-                        ClientAuthentication::Secure {
-                            connect_token: token,
-                        },
-                    ))
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
+            if self.claim(id)? {
+                return Ok((
+                    id,
+                    ClientAuthentication::Secure {
+                        connect_token: token,
+                    },
+                ));
             }
         }
-        Err(io::Error::other("Приглашение исчерпано"))
+        Err(exhausted())
     }
+}
+
+fn exhausted() -> io::Error {
+    io::Error::other("Приглашение исчерпано")
 }

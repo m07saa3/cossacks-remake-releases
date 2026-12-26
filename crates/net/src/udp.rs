@@ -20,6 +20,7 @@
 //!   unsecure») — для LAN достаточно bind 0.0.0.0 без выяснения своего IP.
 
 mod internet;
+mod secure;
 use internet::Authority;
 pub use internet::{Invitation, INTERNET_PORT};
 
@@ -91,7 +92,7 @@ impl LocalHostLink {
         server: &UdpServerTransport,
         peer: PeerId,
     ) {
-        let local = server.transport.client_addr(peer).is_some_and(|addr| {
+        let local = server.client_addr(peer).is_some_and(|addr| {
             addr.ip().is_loopback()
                 && *self.endpoint.lock().expect("локальный сокет") == Some((peer, addr))
         });
@@ -165,9 +166,14 @@ pub struct UdpServerTransport {
     pub(crate) session: u64,
     authority: Option<Authority>,
     server: RenetServer,
-    transport: NetcodeServerTransport,
+    transport: ServerTransport,
     last: Instant,
     addr: SocketAddr,
+}
+
+enum ServerTransport {
+    Lan(Box<NetcodeServerTransport>),
+    Internet(Box<secure::SecureServer>),
 }
 
 impl UdpServerTransport {
@@ -180,14 +186,30 @@ impl UdpServerTransport {
         let authority = Authority::new(public)?;
         Self::bind_inner(INTERNET_PORT, true, Some(authority))
     }
+    #[cfg(test)]
+    pub(crate) fn internet_loopback(port: u16) -> io::Result<Self> {
+        Self::bind_inner(port, false, Some(Authority::loopback(port)))
+    }
+    fn client_addr(&self, peer: PeerId) -> Option<SocketAddr> {
+        match &self.transport {
+            ServerTransport::Lan(t) => t.client_addr(peer),
+            ServerTransport::Internet(t) => t.client_addr(peer),
+        }
+    }
     pub(crate) fn internet_enabled(&self) -> bool {
-        self.authority.is_some()
+        matches!(self.transport, ServerTransport::Internet(_))
+    }
+    pub(crate) fn invitation_code(&self, seat: u8) -> Option<String> {
+        match &self.transport {
+            ServerTransport::Internet(t) => t.book.code(seat),
+            ServerTransport::Lan(_) => None,
+        }
     }
     pub(crate) fn issue_invitations(&self, dir: &std::path::Path) -> io::Result<()> {
-        self.authority
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Нет интернет-комнаты"))?
-            .write_files(dir)
+        match &self.transport {
+            ServerTransport::Internet(t) => t.book.write_files(dir),
+            ServerTransport::Lan(_) => Err(io::Error::other("Нет интернет-комнаты")),
+        }
     }
     pub fn authorize_local(&self, link: &LocalHostLink) {
         *link.authority.lock().expect("local auth") = self.authority.clone();
@@ -199,9 +221,14 @@ impl UdpServerTransport {
             Ipv4Addr::LOCALHOST.into()
         };
         let addr = SocketAddr::new(ip, port);
-        // ВАЖНО: nonblocking ставит сам NetcodeServerTransport::new.
         let socket = UdpSocket::bind(addr)?;
         let addr = socket.local_addr()?;
+        #[cfg(test)]
+        let authority = if port == 0 && authority.is_some() {
+            Some(Authority::loopback(addr.port()))
+        } else {
+            authority
+        };
         if authority.is_none() && !addr.ip().is_loopback() && addr.port() == INTERNET_PORT {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -219,7 +246,12 @@ impl UdpServerTransport {
                 .as_ref()
                 .map_or(ServerAuthentication::Unsecure, Authority::authentication),
         };
-        let transport = NetcodeServerTransport::new(cfg, socket)?;
+        let transport = match &authority {
+            Some(auth) => {
+                ServerTransport::Internet(Box::new(secure::SecureServer::new(cfg, socket, auth)?))
+            }
+            None => ServerTransport::Lan(Box::new(NetcodeServerTransport::new(cfg, socket)?)),
+        };
         Ok(UdpServerTransport {
             session: fresh_client_id(),
             authority,
@@ -315,7 +347,10 @@ impl UdpServerTransport {
     /// Разослать disconnect-пакеты всем и закрыться вежливо: иначе клиенты
     /// узнают о смерти хоста только по таймауту netcode (15 с).
     pub fn disconnect_all(&mut self) {
-        self.transport.disconnect_all(&mut self.server);
+        match &mut self.transport {
+            ServerTransport::Lan(t) => t.disconnect_all(&mut self.server),
+            ServerTransport::Internet(t) => t.disconnect_all(&mut self.server),
+        }
     }
 }
 
@@ -340,7 +375,11 @@ impl Transport for UdpServerTransport {
         let dt = self.last.elapsed();
         self.last = Instant::now();
         self.server.update(dt); // строго ДО transport.update (порядок renet)
-        if let Err(e) = self.transport.update(dt, &mut self.server) {
+        let result = match &mut self.transport {
+            ServerTransport::Lan(t) => t.update(dt, &mut self.server),
+            ServerTransport::Internet(t) => t.update(dt, &mut self.server).map_err(Into::into),
+        };
+        if let Err(e) = result {
             // Например, ICMP port unreachable от исчезнувшего клиента —
             // не повод падать серверу.
             log::debug!("netcode server update: {e}");
@@ -366,7 +405,10 @@ impl Transport for UdpServerTransport {
     }
 
     fn flush(&mut self) {
-        self.transport.send_packets(&mut self.server);
+        match &mut self.transport {
+            ServerTransport::Lan(t) => t.send_packets(&mut self.server),
+            ServerTransport::Internet(t) => t.send_packets(&mut self.server),
+        }
     }
 }
 
@@ -378,12 +420,38 @@ pub struct UdpClientTransport {
     pub(crate) room_session: Option<u64>,
     invitation: Option<Invitation>,
     client: RenetClient,
-    transport: NetcodeClientTransport,
+    transport: ClientTransport,
     last: Instant,
     /// Connected/Disconnected выдаются в poll() ровно по разу.
     connected_seen: bool,
     disconnected_seen: bool,
     local: Option<(LocalHostLink, PeerId, SocketAddr)>,
+}
+
+enum ClientTransport {
+    Fetch(internet::Fetch),
+    Active(Box<NetcodeClientTransport>),
+    Closed,
+}
+
+impl ClientTransport {
+    fn active(socket: UdpSocket, auth: ClientAuthentication) -> io::Result<Self> {
+        let transport =
+            NetcodeClientTransport::new(unix_now(), auth, socket).map_err(io::Error::other)?;
+        Ok(Self::Active(Box::new(transport)))
+    }
+
+    fn poll_ticket(&mut self) -> io::Result<()> {
+        if let Self::Fetch(fetch) = self {
+            if let Some(auth) = fetch.poll()? {
+                let Self::Fetch(fetch) = std::mem::replace(self, Self::Closed) else {
+                    unreachable!();
+                };
+                *self = Self::active(fetch.socket, auth)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl UdpClientTransport {
@@ -438,25 +506,28 @@ impl UdpClientTransport {
         disable_udp_connreset(&socket)?;
         let addr = socket.local_addr()?;
         let authority = link.and_then(|l| l.authority.lock().expect("local auth").clone());
-        let (client_id, auth) = if let Some(inv) = invitation.as_ref() {
-            inv.next_auth()?
+        let transport = if let Some(inv) = invitation.as_ref().filter(|inv| inv.needs_fetch()) {
+            ClientTransport::Fetch(inv.fetch(socket)?)
         } else if let Some(authority) = authority {
-            authority.local_auth(server)?
+            ClientTransport::active(socket, authority.local_auth(server)?.1)?
+        } else if let Some(inv) = invitation.as_ref() {
+            ClientTransport::active(socket, inv.next_auth()?.1)?
         } else {
-            let client_id = fresh_client_id();
-            (
-                client_id,
+            ClientTransport::active(
+                socket,
                 ClientAuthentication::Unsecure {
                     protocol_id: PROTOCOL_ID,
-                    client_id,
+                    client_id: fresh_client_id(),
                     server_addr: server,
                     user_data: None,
                 },
-            )
+            )?
         };
-        let transport =
-            NetcodeClientTransport::new(unix_now(), auth, socket).map_err(io::Error::other)?;
         let local = link.map(|link| {
+            let ClientTransport::Active(active) = &transport else {
+                unreachable!("локальный игрок получает билет напрямую");
+            };
+            let client_id = active.client_id();
             *link.endpoint.lock().expect("локальный сокет") = Some((client_id, addr));
             (link.clone(), client_id, addr)
         });
@@ -494,9 +565,16 @@ impl Transport for UdpClientTransport {
         let dt = self.last.elapsed();
         self.last = Instant::now();
         self.client.update(dt);
-        if let Err(e) = self.transport.update(dt, &mut self.client) {
-            // Сетевую ошибку логируем; решение об обрыве принимает netcode.
-            log::debug!("netcode client update: {e}");
+        if let Err(e) = self.transport.poll_ticket() {
+            log::debug!("Ошибка получения билета: {e}");
+            self.transport = ClientTransport::Closed;
+            self.client.disconnect_due_to_transport();
+        }
+        if let ClientTransport::Active(active) = &mut self.transport {
+            if let Err(e) = active.update(dt, &mut self.client) {
+                // Сетевую ошибку логируем; решение об обрыве принимает netcode.
+                log::debug!("netcode client update: {e}");
+            }
         }
         let mut out = Vec::new();
         if self.client.is_disconnected() {
@@ -520,8 +598,10 @@ impl Transport for UdpClientTransport {
     }
 
     fn flush(&mut self) {
-        if let Err(e) = self.transport.send_packets(&mut self.client) {
-            log::debug!("netcode client send_packets: {e}");
+        if let ClientTransport::Active(active) = &mut self.transport {
+            if let Err(e) = active.send_packets(&mut self.client) {
+                log::debug!("netcode client send_packets: {e}");
+            }
         }
     }
 }
@@ -536,6 +616,8 @@ impl Drop for UdpClientTransport {
                 *endpoint = None;
             }
         }
-        self.transport.disconnect();
+        if let ClientTransport::Active(active) = &mut self.transport {
+            active.disconnect();
+        }
     }
 }
