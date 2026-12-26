@@ -611,6 +611,7 @@ fn client_app(args: Args, defaults: bevy::app::PluginGroupBuilder) -> anyhow::Re
             lobby::room_chat,
             ui::field_input,
             menu::buttons,
+            menu::internet::button_focus,
             lobby::buttons,
             // Флажок цвета — не кнопка: ПКМ у него своё значение, поэтому
             // клик ловится геометрией (`eventcustomgame.inc:193-241`).

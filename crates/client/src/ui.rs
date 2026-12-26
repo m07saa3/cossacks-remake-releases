@@ -139,6 +139,7 @@ pub enum FieldId {
     Chat,
     Seed,
     Addr,
+    Password,
     Invitation,
     GamePath,
 }
@@ -169,7 +170,15 @@ pub fn spawn_field(
     numeric: bool,
     width: f32,
 ) {
-    let max_len = if numeric { 10 } else { 96 };
+    // Оставляем место для первого лишнего символа, чтобы отклонить
+    // слишком длинный пароль целиком, а не принять усечённый.
+    let max_len = if id == FieldId::Password {
+        129
+    } else if numeric {
+        10
+    } else {
+        96
+    };
     parent
         .spawn((
             TextField {
@@ -248,6 +257,12 @@ impl TextField {
     }
 }
 
+/// Ctrl может успеть отпуститься в том же кадре, что и нажатие V.
+pub fn paste_modifier(keys: &ButtonInput<KeyCode>) -> bool {
+    let control = [KeyCode::ControlLeft, KeyCode::ControlRight];
+    keys.any_pressed(control) || keys.any_just_released(control)
+}
+
 /// Чат использует тот же редактор в room_chat, где Enter ещё и отправляет текст.
 pub fn field_input(
     mut keys: MessageReader<KeyboardInput>,
@@ -257,12 +272,12 @@ pub fn field_input(
     for ev in keys.read() {
         if ev.state.is_pressed() {
             // На экране интернета Tab и Enter обрабатываются вместе с кнопками.
-            let paste = ev.key_code == KeyCode::KeyV
-                && keyboard.as_ref().is_some_and(|keys| {
-                    keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
-                });
+            let paste =
+                ev.key_code == KeyCode::KeyV && keyboard.as_deref().is_some_and(paste_modifier);
             if (matches!(ev.logical_key, Key::Tab | Key::Enter) || paste)
-                && fields.iter().any(|f| f.id == FieldId::Invitation)
+                && fields
+                    .iter()
+                    .any(|f| matches!(f.id, FieldId::Invitation | FieldId::Password))
             {
                 continue;
             }
@@ -289,7 +304,13 @@ pub fn field_render(
 ) {
     for (f, children, mut bg) in fields {
         bg.0 = if f.focused { FIELD_BG_FOCUS } else { FIELD_BG };
-        let shown = if f.id == FieldId::Invitation && !f.value.is_empty() {
+        let shown = if f.id == FieldId::Password {
+            let mut mask = "•".repeat(f.value.chars().count().min(24));
+            if f.focused {
+                mask.push('_');
+            }
+            mask
+        } else if f.id == FieldId::Invitation && !f.value.is_empty() {
             format!("Вставлено · {} знаков", f.value.chars().count())
         } else if f.focused {
             format!("{}_", f.value)

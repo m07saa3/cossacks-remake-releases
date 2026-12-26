@@ -61,9 +61,11 @@ impl LobbyState {
         ip: std::net::Ipv4Addr,
         name: String,
         seed: u64,
+        password: Option<&str>,
     ) -> std::io::Result<()> {
-        self.open_room(name, seed, |name, options| {
-            RoomHost::internet_codes(ip, name, options)
+        self.open_room(name, seed, |name, options| match password {
+            Some(password) => RoomHost::internet_password(ip, name, options, password),
+            None => RoomHost::internet_codes(ip, name, options),
         })
     }
     fn open_room(
@@ -120,6 +122,23 @@ impl LobbyState {
         })
     }
 
+    pub(super) fn personal_invitations(&self) -> bool {
+        matches!(self.room.as_deref().map(|conn| &conn.endpoint),
+            Some(Endpoint::Host(host, ..)) if host.is_internet() && !host.password_enabled())
+    }
+
+    pub(super) fn password_notice(&self) -> Option<&'static str> {
+        match &self.room.as_deref()?.endpoint {
+            Endpoint::Host(host, ..) if host.password_enabled() => {
+                Some("Передайте друзьям IPv4 хоста и общий пароль комнаты.")
+            }
+            Endpoint::Guest(guest, ..) if guest.password_persisted() == Some(false) => Some(
+                "Защищённое хранилище недоступно. Вернуться в матч можно только до закрытия игры.",
+            ),
+            _ => None,
+        }
+    }
+
     pub(super) fn invitation_action(
         &mut self,
         action: LobbyClick,
@@ -131,7 +150,7 @@ impl LobbyState {
         let Endpoint::Host(host, _) = &conn.endpoint else {
             return;
         };
-        if !host.is_internet() {
+        if !host.is_internet() || host.password_enabled() {
             return;
         }
         conn.invite_status = match action {
@@ -434,13 +453,20 @@ pub(crate) fn room_poll(
             "Неожиданный старт комнаты".into()
         }
         GuestStatus::Refused(reason) => reason,
+        GuestStatus::Disconnected
+            if internet && !lobby.online && menu.screen == Screen::Internet =>
+        {
+            "Не удалось войти. Проверьте IPv4, пароль и UDP 7778.".into()
+        }
         GuestStatus::Disconnected if internet && !lobby.online => {
-            "Не удалось войти. Проверьте приглашение и доступность хоста на UDP 7778.".into()
+            "Не удалось войти. Проверьте приглашение и UDP 7778.".into()
         }
         GuestStatus::Disconnected => "Соединение с комнатой потеряно".into(),
     };
     lobby.leave_room();
-    menu.screen = if internet {
+    menu.screen = if internet && menu.screen == Screen::Invitations {
+        Screen::Invitations
+    } else if internet {
         Screen::Internet
     } else {
         Screen::Join

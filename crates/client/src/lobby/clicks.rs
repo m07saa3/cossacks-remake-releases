@@ -30,7 +30,7 @@ pub fn buttons(
         .iter()
         .find_map(|(it, click)| (*it == Interaction::Pressed).then_some(*click))
         .or_else(|| {
-            if lobby.internet() && !lobby.guest() && lobby.open.is_none() && !lobby.chat_draft.1 {
+            if lobby.personal_invitations() && lobby.open.is_none() && !lobby.chat_draft.1 {
                 if let Some(keys) = keys.as_deref() {
                     return invitation_shortcut(keys);
                 }

@@ -25,6 +25,7 @@ pub enum Screen {
     Replay,
     Network,
     Internet,
+    Invitations,
     Host,
     Join,
     /// «Своя игра» — старт настоящей партии с выбором нации и опций
@@ -40,6 +41,7 @@ pub struct MenuState {
     pub screen: Screen,
     /// Какой экран сейчас построен (None — построить заново).
     shown: Option<Screen>,
+    internet_button: Option<MenuButton>,
     pub error: Option<String>,
     /// Ждём Listening от свежего хост-потока (кнопка «Старт» нажата).
     pub starting: bool,
@@ -62,6 +64,7 @@ impl MenuState {
                 Screen::Main
             },
             shown: None,
+            internet_button: None,
             error: None,
             starting: false,
             pending_name: String::new(),
@@ -171,6 +174,9 @@ pub enum MenuButton {
     OpenInternet,
     CreateInternet,
     JoinInternet,
+    OpenInvitations,
+    CreateInvitations,
+    JoinInvitation,
     OpenInvitation,
     OpenGame,
     OpenReplay,
@@ -238,10 +244,11 @@ pub fn sync_screen(
     }
     let screen = menu.screen;
     menu.shown = Some(screen);
+    menu.internet_button = None;
     match screen {
         Screen::Main => home::build(&mut commands, &ui_font, &fonts, game_dir.0.as_deref(), view),
         Screen::Replay | Screen::LoadGame => {}
-        Screen::Internet => internet::build(&mut commands, &ui_font),
+        Screen::Internet | Screen::Invitations => internet::build(&mut commands, &ui_font, screen),
         Screen::Network => build_network(&mut commands, &ui_font),
         Screen::Host => build_host(&mut commands, &ui_font),
         Screen::Join => build_join(&mut commands, &ui_font),
@@ -303,7 +310,7 @@ fn build_network(commands: &mut Commands, ui_font: &UiFont) {
             TextColor(ui::TEXT_ACCENT),
         ));
         p.spawn((
-            Text::new("Локальная сеть или интернет по приглашению"),
+            Text::new("Локальная сеть или интернет"),
             ui::font(ui_font, 16.0),
             TextColor(ui::TEXT_DIM),
             Node {
@@ -563,7 +570,8 @@ pub fn buttons(
     let clicked = interactions
         .iter()
         .find_map(|(entity, &state, &button)| clicks.released_on(entity, state).then_some(button));
-    if menu.screen == Screen::Internet && lobby.internet() && !lobby.online {
+    let internet = matches!(menu.screen, Screen::Internet | Screen::Invitations);
+    if internet && lobby.internet() && !lobby.online {
         if escape || clicked == Some(MenuButton::Back) {
             lobby.leave_room();
             menu.error = None;
@@ -571,18 +579,19 @@ pub fn buttons(
         return;
     }
     let mut fields = inputs.p1();
-    let internet_key = if menu.screen == Screen::Internet {
+    let internet_key = if internet && !escape && clicked.is_none() {
         internet::shortcut(&keyboard, &mut fields, &mut menu, internet::clipboard::read)
     } else {
         None
     };
-    let fields = fields.as_readonly();
     let shortcut = || match menu.screen {
         Screen::Main => fired.iter().find_map(|action| match action {
             hotkeys::Action::MainMenu(item) => Some(hotkeys(item)),
             _ => None,
         }),
-        Screen::Internet | Screen::Network | Screen::Host | Screen::Join if escape => {
+        Screen::Internet | Screen::Invitations | Screen::Network | Screen::Host | Screen::Join
+            if escape =>
+        {
             Some(MenuButton::Back)
         }
         _ => None,
@@ -590,6 +599,13 @@ pub fn buttons(
     let Some(button) = clicked.or_else(shortcut).or(internet_key) else {
         return;
     };
+    if internet {
+        menu.internet_button = None;
+        if matches!(button, MenuButton::OpenInvitations | MenuButton::Back) {
+            internet::clear_password(&mut fields);
+        }
+    }
+    let fields = fields.as_readonly();
     match button {
         MenuButton::OpenCustom => open(&mut menu, Screen::Custom),
         MenuButton::OpenGame => open(&mut menu, Screen::LoadGame),
@@ -597,9 +613,19 @@ pub fn buttons(
         MenuButton::OpenNetwork => open(&mut menu, Screen::Network),
         MenuButton::OpenSettings => settings.enter(&store, false),
         MenuButton::OpenInternet => open(&mut menu, Screen::Internet),
-        MenuButton::CreateInternet | MenuButton::JoinInternet | MenuButton::OpenInvitation => {
+        MenuButton::OpenInvitations => open(&mut menu, Screen::Invitations),
+        MenuButton::CreateInternet
+        | MenuButton::JoinInternet
+        | MenuButton::CreateInvitations
+        | MenuButton::JoinInvitation
+        | MenuButton::OpenInvitation => {
             if let Err(err) = internet::action(button, &fields, &mut menu, &mut lobby) {
                 menu.error = Some(err.to_string());
+            } else if matches!(
+                button,
+                MenuButton::CreateInternet | MenuButton::JoinInternet
+            ) {
+                internet::clear_password(&mut inputs.p1());
             }
         }
         MenuButton::OpenHost => open(&mut menu, Screen::Host),
@@ -609,6 +635,7 @@ pub fn buttons(
             lobby.leave_room();
             let parent = match menu.screen {
                 Screen::Internet | Screen::Host | Screen::Join => Screen::Network,
+                Screen::Invitations => Screen::Internet,
                 _ => Screen::Main,
             };
             open(&mut menu, parent);
@@ -827,7 +854,7 @@ pub fn status_text(
     } else {
         match &menu.error {
             Some(e)
-                if menu.screen == Screen::Internet
+                if matches!(menu.screen, Screen::Internet | Screen::Invitations)
                     && lobby.is_some_and(|l| l.internet() && !l.online) =>
             {
                 (e.clone(), ui::TEXT_DIM)

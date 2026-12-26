@@ -126,8 +126,21 @@ pub(super) fn build(
                 w.spawn((widgets::caption(label), at(x, head_text_y)));
             }
             room_details(w, lobby, ui_font);
-            if lobby.internet() && !lobby.guest() && lobby.open.is_none() {
-                if let Some(conn) = lobby.room.as_deref() {
+            if lobby.open.is_none() {
+                if let Some(notice) = lobby.password_notice() {
+                    let (x, y, width, _) = EMPTY_PANEL;
+                    w.spawn((
+                        Text::new(notice),
+                        ui::font(ui_font, 16.),
+                        TextColor(ui::TEXT_MAIN),
+                        TextLayout::justify(Justify::Center),
+                        Node {
+                            width: px(width - 24.),
+                            ..at(x + 12., y + 12.)
+                        },
+                    ));
+                } else if lobby.personal_invitations() {
+                    let conn = lobby.room.as_deref().unwrap();
                     invitations(w, ui_font, conn);
                 }
             }

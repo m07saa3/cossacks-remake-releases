@@ -59,6 +59,7 @@ fn app(width: u32, height: u32, dpi: f32) -> (App, Entity) {
             ui::field_click,
             ui::field_input,
             buttons,
+            internet::button_focus,
             lobby::buttons,
             ui::field_render,
             status_text,
@@ -147,6 +148,7 @@ fn key(app: &mut App, window: Entity, key_code: KeyCode, logical_key: Key, state
 fn internet_form_focus_error_and_retry() {
     for (w, h, dpi) in [(1280, 720, 1.), (1920, 1080, 1.5), (3840, 2160, 2.)] {
         let (mut app, window) = app(w, h, dpi);
+        ui::insert_font(&mut app);
         app.world_mut().resource_mut::<MenuState>().screen = Screen::Internet;
         app.update();
         let press = |app: &mut App, code, logical| {
@@ -159,57 +161,131 @@ fn internet_form_focus_error_and_retry() {
                 ButtonState::Released,
             );
         };
+        let click = |app: &mut App, target| {
+            hover(app, window, target, 0.);
+            button(app, window, ButtonState::Pressed);
+            button(app, window, ButtonState::Released);
+        };
+        let error = |app: &App, part: &str| {
+            let menu = app.world().resource::<MenuState>();
+            assert_eq!(menu.screen, Screen::Internet);
+            assert!(menu.error.as_deref().unwrap().contains(part));
+        };
+        let set_field = |app: &mut App, id, value: &str| {
+            let world = app.world_mut();
+            let mut field = world
+                .query::<&mut TextField>()
+                .iter_mut(world)
+                .find(|f| f.id == id)
+                .unwrap();
+            assert!(field.focused);
+            field.value = value.into();
+        };
         press(&mut app, KeyCode::Tab, Key::Tab);
+        set_field(&mut app, FieldId::Name, "Друг");
+        press(&mut app, KeyCode::Enter, Key::Enter);
+        set_field(&mut app, FieldId::Addr, "127.0.0.1:7778");
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        press(&mut app, KeyCode::Enter, Key::Enter);
+        assert_eq!(
+            app.world().resource::<MenuState>().internet_button,
+            Some(MenuButton::CreateInternet)
+        );
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        assert_eq!(
+            app.world().resource::<MenuState>().internet_button,
+            Some(MenuButton::JoinInternet)
+        );
+        press(&mut app, KeyCode::NumpadEnter, Key::Enter);
+        error(&app, "IPv4");
+        click(&mut app, MenuButton::CreateInternet);
+        error(&app, "IPv4");
         let world = app.world_mut();
-        let mut query = world.query::<(&mut TextField, &UiGlobalTransform, &ComputedNode)>();
-        let mut invitation = Vec2::ZERO;
-        for (mut field, transform, node) in query.iter_mut(world) {
+        let mut query = world.query::<(&TextField, &UiGlobalTransform, &ComputedNode)>();
+        let mut password = Vec2::ZERO;
+        for (field, transform, node) in query.iter(world) {
             let pos = transform.translation;
             assert!((pos - node.size() / 2.).cmpge(Vec2::ZERO).all());
             assert!((pos + node.size() / 2.)
                 .cmple(Vec2::new(w as f32, h as f32))
                 .all());
-            if field.id == FieldId::Name {
-                assert!(field.focused);
-                field.value = "Друг".into();
-            } else if field.id == FieldId::Invitation {
-                invitation = pos;
+            if field.id == FieldId::Password {
+                password = pos;
             }
         }
-        press(&mut app, KeyCode::Tab, Key::Tab);
-        press(&mut app, KeyCode::Enter, Key::Enter);
-        assert!(app
-            .world()
-            .resource::<MenuState>()
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("IPv4"));
-        cursor(&mut app, window, invitation);
+        let world = app.world_mut();
+        let mut query = world.query::<(&MenuButton, &UiGlobalTransform, &ComputedNode)>();
+        for (_, transform, node) in query.iter(world) {
+            let pos = transform.translation;
+            assert!((pos - node.size() / 2.).cmpge(Vec2::ZERO).all());
+            assert!((pos + node.size() / 2.)
+                .cmple(Vec2::new(w as f32, h as f32))
+                .all());
+        }
+        cursor(&mut app, window, password);
         button(&mut app, window, ButtonState::Pressed);
         button(&mut app, window, ButtonState::Released);
+        key(
+            &mut app,
+            window,
+            KeyCode::ShiftLeft,
+            Key::Shift,
+            ButtonState::Pressed,
+        );
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        key(
+            &mut app,
+            window,
+            KeyCode::ShiftLeft,
+            Key::Shift,
+            ButtonState::Released,
+        );
+        set_field(&mut app, FieldId::Addr, "127.0.0.1");
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        click(&mut app, MenuButton::JoinInternet);
+        error(&app, "пароль");
+        set_field(&mut app, FieldId::Password, "Друг");
+        click(&mut app, MenuButton::CreateInternet);
+        error(&app, "Имя");
+        set_field(&mut app, FieldId::Password, " ");
+        app.world_mut().write_message(KeyboardInput {
+            window,
+            key_code: KeyCode::KeyS,
+            logical_key: Key::Character("с".into()),
+            state: ButtonState::Pressed,
+            text: Some("секретная фраза".into()),
+            repeat: false,
+        });
+        app.update();
+        press(&mut app, KeyCode::Backspace, Key::Backspace);
         let world = app.world_mut();
-        let mut field = world
-            .query::<&mut TextField>()
-            .iter_mut(world)
-            .find(|f| f.id == FieldId::Invitation)
-            .unwrap();
-        assert!(field.focused);
-        field.value = "C3I1-invalid".into();
+        let mut query = world.query::<&Text>();
+        assert!(query.iter(world).any(|t| t.0.starts_with('•')));
+        assert!(!query.iter(world).any(|t| t.0.contains("секретная")));
+        // Публичный конструктор отклоняет loopback до открытия сокета.
+        click(&mut app, MenuButton::JoinInternet);
+        error(&app, "внешний IPv4");
+        click(&mut app, MenuButton::CreateInternet);
+        error(&app, "внешний IPv4");
+        click(&mut app, MenuButton::OpenInvitations);
+        let world = app.world_mut();
+        assert!(world
+            .query::<&TextField>()
+            .iter(world)
+            .find(|f| f.id == FieldId::Password)
+            .unwrap()
+            .value
+            .is_empty());
         app.update();
         let world = app.world_mut();
         assert!(!world
-            .query::<&Text>()
+            .query::<&TextField>()
             .iter(world)
-            .any(|t| t.0.contains("C3I1-")));
-        hover(&mut app, window, MenuButton::JoinInternet, 0.);
-        button(&mut app, window, ButtonState::Pressed);
-        button(&mut app, window, ButtonState::Released);
-        let menu = app.world().resource::<MenuState>();
-        assert_eq!(menu.screen, Screen::Internet);
-        assert!(menu.error.as_deref().unwrap().contains("приглашение"));
-        press(&mut app, KeyCode::Backspace, Key::Backspace);
-        press(&mut app, KeyCode::Enter, Key::Enter);
+            .any(|f| f.id == FieldId::Password));
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        set_field(&mut app, FieldId::Name, "Друг");
+        hover(&mut app, window, MenuButton::OpenInvitation, 0.);
+        click(&mut app, MenuButton::JoinInvitation);
         assert!(app
             .world()
             .resource::<MenuState>()
@@ -217,10 +293,20 @@ fn internet_form_focus_error_and_retry() {
             .as_deref()
             .unwrap()
             .contains("Ctrl+V"));
-        hover(&mut app, window, MenuButton::OpenInvitation, 0.);
-        hover(&mut app, window, MenuButton::Back, 0.);
-        button(&mut app, window, ButtonState::Pressed);
-        button(&mut app, window, ButtonState::Released);
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        set_field(&mut app, FieldId::Addr, "127.0.0.1");
+        click(&mut app, MenuButton::CreateInvitations);
+        assert!(app
+            .world()
+            .resource::<MenuState>()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("внешний IPv4"));
+        press(&mut app, KeyCode::Escape, Key::Escape);
+        app.update();
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Internet);
+        click(&mut app, MenuButton::Back);
         assert_eq!(app.world().resource::<MenuState>().screen, Screen::Network);
     }
 }

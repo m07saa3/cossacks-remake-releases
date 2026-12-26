@@ -32,7 +32,7 @@ mod windows {
 
     pub fn read() -> io::Result<String> {
         let _clipboard = Clipboard::open(std::ptr::null_mut())?;
-        let invalid = || io::Error::other("В буфере обмена нет текста приглашения");
+        let invalid = || io::Error::other("В буфере обмена нет подходящего текста");
         // SAFETY: буфер открыт. Память принадлежит системе до CloseClipboard.
         unsafe {
             let handle = GetClipboardData(CF_UNICODETEXT.into());
@@ -91,7 +91,7 @@ pub use windows::{copy, read};
 
 #[cfg(not(windows))]
 pub fn read() -> io::Result<String> {
-    Err(io::Error::other("Откройте файл .c3join"))
+    Err(io::Error::other("Вставка из буфера обмена недоступна"))
 }
 
 #[cfg(not(windows))]
