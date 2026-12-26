@@ -34,12 +34,18 @@ try {
         } finally { $entry.Dispose() }
     }
 } finally { $zip.Dispose() }
-$state = Get-MpComputerStatus -ErrorAction Stop
-if (!$state.AntivirusEnabled -or !$state.RealTimeProtectionEnabled) { throw 'Defender is required.' }
-Start-MpScan -ScanType CustomScan -ScanPath $path -ErrorAction Stop
-if (Get-MpThreatDetection -ErrorAction Stop | Where-Object { $_.Resources -match [regex]::Escape($path) }) {
-    throw 'Release blocked by antivirus.'
+# PowerShell 7 autoloads Defender via a Windows PowerShell compatibility module.
+# Validate even in preview mode. Only the GitHub upload uses ShouldProcess.
+function Assert-DraftScan([string]$Path) {
+    $WhatIfPreference = $false
+    $state = Get-MpComputerStatus -ErrorAction Stop
+    if (!$state.AntivirusEnabled -or !$state.RealTimeProtectionEnabled) { throw 'Defender is required.' }
+    Start-MpScan -ScanType CustomScan -ScanPath $path -ErrorAction Stop
+    if (Get-MpThreatDetection -ErrorAction Stop | Where-Object { $_.Resources -match [regex]::Escape($path) }) {
+        throw 'Release blocked by antivirus.'
+    }
 }
+Assert-DraftScan $path
 if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) { throw 'Archive changed during validation.' }
 $dirty = git -C $PSScriptRoot status --porcelain
 if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'The release checkout must be clean.' }
