@@ -1,0 +1,13 @@
+[package]
+name = "battle-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sim.workspace = true
+net = { path = "../../crates/net" }
+# палитра мундиров `gKeyColor` и цвета сторон из записи (client::logic::playercolor)
+client = { path = "../../crates/client" }
+bevy.workspace = true

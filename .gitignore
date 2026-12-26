@@ -1,0 +1,15 @@
+/target/
+/dist/
+/asset-cache/
+/extracted/
+/matches/
+/replays/
+/Invitations/
+*.c3join
+*.log
+*.pdb
+*.rs.bk
+*.replay
+.env
+.vs/
+.idea/

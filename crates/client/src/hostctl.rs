@@ -1,0 +1,340 @@
+//! Хост-поток host & play: `server::run_host` в фоне этого же процесса.
+//! Запуск → события Listening/Finished через канал; остановка — стоп-флаг
+//! (цикл хоста замечает его за одну итерацию, ≤ 50 мс) + join.
+
+use bevy::prelude::Resource;
+use server::{HostArgs, HostStatus};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// События хост-потока для UI.
+pub enum HostEvent {
+    /// Порт открыт, можно self-connect'иться.
+    Listening(SocketAddr),
+    /// Цикл завершился: Ok — штатно (стоп-флаг/лимит), Err — ошибка
+    /// (обычно занятый UDP-порт).
+    Finished(Result<(), String>),
+}
+
+/// Возможность остановить часы определяется при старте партии. Вход и
+/// выход гостей её не меняет. Привязка UDP-сокета задаётся независимо.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostMode {
+    Solo,
+    Multiplayer,
+}
+
+impl HostMode {
+    pub fn from_menu(args: &HostArgs) -> Self {
+        match args.scenario {
+            server::Scenario::Sandbox => Self::Solo,
+            server::Scenario::Match
+                if !args
+                    .lobby
+                    .slots
+                    .iter()
+                    .any(|s| s.owner != 0 && s.bot.is_none()) =>
+            {
+                Self::Solo
+            }
+            _ => Self::Multiplayer,
+        }
+    }
+}
+
+pub struct HostHandle {
+    stop: Arc<AtomicBool>,
+    mode: HostMode,
+    restart: Option<HostArgs>,
+    // Живёт ровно один матч, как и сам HostHandle. Для LAN всегда false.
+    manual_pause: bool,
+    speed: Arc<AtomicU8>,
+    /// Пауза оффлайнового итога: расписание тиков стоит, пока взведена
+    /// (`SetProgressingPauseMode`, doprogress.inc:555-556).
+    pause: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Mutex ради Sync: ресурсы Bevy обязаны быть Send + Sync, а
+    /// `mpsc::Receiver` сам по себе только Send.
+    rx: Mutex<Receiver<HostEvent>>,
+    pub local_host: Option<net::udp::LocalHostLink>,
+}
+
+impl HostHandle {
+    pub fn mode(&self) -> HostMode {
+        self.mode
+    }
+
+    /// showendgamestatistics.inc:615-617. Только одиночная партия, без редактора.
+    pub fn restart_args(&self) -> Option<&HostArgs> {
+        self.restart.as_ref()
+    }
+
+    /// Поток с циклом хоста; события забирать [`Self::try_event`].
+    pub fn spawn(args: HostArgs, mode: HostMode) -> Self {
+        Self::spawn_with_room(args, mode, None)
+    }
+
+    pub fn spawn_with_room(
+        args: HostArgs,
+        mode: HostMode,
+        room: Option<(server::room::RoomStart, crate::GameDirRes)>,
+    ) -> Self {
+        Self::start(args, mode, room, None)
+    }
+
+    pub fn resume(resume: server::SoloResume) -> Self {
+        Self::start(resume.args().clone(), HostMode::Solo, None, Some(resume))
+    }
+
+    pub fn spawn_migrated(port: u16, recovery: net::MigrationRecovery) -> Result<Self, String> {
+        Self::spawn_migrated_thread(move |stop, pause, link, tx| {
+            server::run_migrated_host(
+                HostArgs {
+                    port,
+                    lan: true,
+                    ..HostArgs::default()
+                },
+                recovery,
+                stop,
+                pause,
+                link,
+                move |status| {
+                    if let HostStatus::Listening { addr } = status {
+                        let _ = tx.send(HostEvent::Listening(addr));
+                    }
+                },
+            )
+        })
+    }
+
+    pub(crate) fn spawn_migrated_thread(
+        run: impl FnOnce(
+                Arc<AtomicBool>,
+                Arc<AtomicBool>,
+                net::udp::LocalHostLink,
+                std::sync::mpsc::Sender<HostEvent>,
+            ) -> anyhow::Result<()>
+            + Send
+            + 'static,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let local_host = net::udp::LocalHostLink::default();
+        let server_link = local_host.clone();
+        let stop_thread = stop.clone();
+        let pause_thread = pause.clone();
+        let thread = std::thread::Builder::new()
+            .name("migrated-host".into())
+            .spawn(move || {
+                let result = run(stop_thread, pause_thread, server_link, tx.clone());
+                let _ = tx.send(HostEvent::Finished(result.map_err(|e| format!("{e:#}"))));
+            })
+            .map_err(|e| format!("Не удалось запустить поток хоста: {e}"))?;
+        Ok(Self {
+            stop,
+            mode: HostMode::Multiplayer,
+            restart: None,
+            manual_pause: false,
+            speed: Arc::new(AtomicU8::new(0)),
+            pause,
+            thread: Some(thread),
+            rx: Mutex::new(rx),
+            local_host: Some(local_host),
+        })
+    }
+
+    fn start(
+        args: HostArgs,
+        mode: HostMode,
+        room: Option<(server::room::RoomStart, crate::GameDirRes)>,
+        resume: Option<server::SoloResume>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let restart = (mode == HostMode::Solo && args.scenario == server::Scenario::Match)
+            .then(|| args.clone());
+        let speed = Arc::new(AtomicU8::new(args.game_speed.min(2)));
+        let speed_thread = speed.clone();
+        let adjustable = restart.is_some();
+        let local_host = args.lan.then(net::udp::LocalHostLink::default);
+        let server_link = local_host.clone();
+        let stop_thread = stop.clone();
+        let pause_thread = pause.clone();
+        let thread = std::thread::Builder::new()
+            .name("net-host".into())
+            .spawn(move || {
+                let tx_status = tx.clone();
+                let notify = move |st| {
+                    if let HostStatus::Listening { addr } = st {
+                        let _ = tx_status.send(HostEvent::Listening(addr));
+                    }
+                };
+                let res = if adjustable {
+                    server::run_solo_host(
+                        args,
+                        resume,
+                        stop_thread,
+                        pause_thread,
+                        speed_thread,
+                        server_link,
+                        notify,
+                    )
+                } else if let Some((room, game_dir)) = room {
+                    crate::lobby::prepare_match(&game_dir);
+                    server::run_room_host(
+                        args,
+                        stop_thread,
+                        pause_thread,
+                        server_link.expect("LAN room"),
+                        room,
+                        notify,
+                    )
+                } else {
+                    server::run_host_with_local(
+                        args,
+                        stop_thread,
+                        pause_thread,
+                        server_link,
+                        notify,
+                    )
+                };
+                let _ = tx.send(HostEvent::Finished(res.map_err(|e| format!("{e:#}"))));
+            })
+            .expect("поток хоста не запустился");
+        HostHandle {
+            stop,
+            mode,
+            restart,
+            manual_pause: false,
+            speed,
+            pause,
+            thread: Some(thread),
+            rx: Mutex::new(rx),
+            local_host,
+        }
+    }
+
+    pub fn solo_tick_rate(&self) -> Option<u32> {
+        self.restart.as_ref()?;
+        Some(
+            sim::TICK_RATE
+                * server::GAME_SPEED_FACTORS[usize::from(self.speed.load(Ordering::Relaxed))]
+                / 10,
+        )
+    }
+
+    pub fn change_speed(&mut self, increase: bool) {
+        if self.restart.is_none() {
+            return;
+        }
+        let speed = self.speed.load(Ordering::Relaxed);
+        if speed == 0 && (!increase || self.manual_pause) {
+            self.manual_pause = !increase;
+        } else {
+            let next = if increase {
+                (speed + 1).min(2)
+            } else {
+                speed.saturating_sub(1)
+            };
+            self.speed.store(next, Ordering::Relaxed);
+        }
+    }
+
+    pub fn manual_paused(&self) -> bool {
+        self.manual_pause
+    }
+
+    pub fn toggle_manual_pause(&mut self) {
+        if self.mode == HostMode::Solo {
+            self.manual_pause = !self.manual_pause;
+        }
+    }
+
+    /// Тот же флаг паузы, который читает расписание хоста.
+    pub fn is_paused(&self) -> bool {
+        self.pause.load(Ordering::Relaxed)
+    }
+
+    /// Часы расписания стоят, сеть и приём команд
+    /// живут. Снятие возвращает прежний темп без догона.
+    pub fn set_paused(&self, on: bool) {
+        self.pause
+            .store(self.mode == HostMode::Solo && on, Ordering::Relaxed);
+    }
+
+    /// Очередное событие потока, если есть.
+    pub fn try_event(&self) -> Option<HostEvent> {
+        use std::sync::mpsc::TryRecvError;
+        match self.rx.lock().ok()?.try_recv() {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(HostEvent::Finished(Err(
+                "Поток хоста прерван до открытия порта".into(),
+            ))),
+        }
+    }
+
+    /// Взвести стоп-флаг и дождаться конца цикла (вежливый disconnect
+    /// клиентам и дозапись реплея делает сам цикл).
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.join()
+                .map_err(|_| "Поток хоста аварийно завершился".to_string())?;
+        }
+        // join подтверждает только завершение потока. Ошибка write_replay
+        // приходит через Finished, даже если по старому пути уже есть файл.
+        self.rx
+            .get_mut()
+            .map_err(|_| "Недоступен ответ хоста".to_string())?
+            .try_iter()
+            .find_map(|event| match event {
+                HostEvent::Finished(result) => Some(result),
+                HostEvent::Listening(_) => None,
+            })
+            .unwrap_or_else(|| Err("Хост не подтвердил запись повтора".into()))
+    }
+
+    /// Дождаться Listening (CLI `--host` блокируется до готовности порта).
+    /// Первое же событие терминально: либо порт открыт, либо цикл умер.
+    pub fn wait_listening(&self, timeout: Duration) -> anyhow::Result<SocketAddr> {
+        let deadline = Instant::now() + timeout;
+        let rx = self.rx.lock().expect("rx хост-потока отравлен");
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(HostEvent::Listening(addr)) => Ok(addr),
+            Ok(HostEvent::Finished(Err(e))) => anyhow::bail!("хост не запустился: {e}"),
+            Ok(HostEvent::Finished(Ok(()))) => {
+                anyhow::bail!("хост завершился, не открыв порт")
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                anyhow::bail!("хост не открыл порт за {timeout:?}")
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("поток хоста умер, не открыв порт")
+            }
+        }
+    }
+}
+
+impl Drop for HostHandle {
+    /// Гарантия остановки: закрытие окна/выход из процесса не оставляет
+    /// осиротевший цикл (join быстрый — итерация хоста ≤ 50 мс).
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            let _ = self.stop();
+        }
+    }
+}
+
+/// Хост-поток текущего host & play матча (есть только у хостящего игрока).
+#[derive(Resource)]
+pub struct HostGuard(pub HostHandle);
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -1,0 +1,17 @@
+[package]
+name = "sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# data — только типы спеков (SpecDb) для classgen; I/O ядро не вызывает.
+data.workspace = true
+fixed.workspace = true
+serde.workspace = true
+bincode.workspace = true
+xxhash-rust.workspace = true
+
+[lints.clippy]
+# Float в детерминированном ядре запрещён. Дублируется grep-гейтом в ci.ps1.
+float_arithmetic = "deny"

@@ -1,0 +1,10 @@
+[package]
+name = "headless-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sim.workspace = true
+anyhow.workspace = true
+data.workspace = true

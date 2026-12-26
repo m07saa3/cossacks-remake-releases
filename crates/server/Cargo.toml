@@ -1,0 +1,25 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Библиотека — серверный цикл run_host (клиент host&play зовёт её напрямую);
+# бинарник net-host — тонкая CLI-обёртка над ней.
+[lib]
+name = "server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "net-host"
+path = "src/main.rs"
+
+[dependencies]
+sim.workspace = true
+data.workspace = true
+net = { path = "../net" }
+anyhow.workspace = true
+serde.workspace = true
+bincode.workspace = true
+xxhash-rust.workspace = true
+env_logger.workspace = true

@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sim",
+    "crates/data",
+    "crates/net",
+    "crates/server",
+    "crates/client",
+    "crates/importer",
+    "tools/spec-extractor",
+    "tools/headless-runner",
+    "tools/battle-viewer",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+sim = { path = "crates/sim" }
+data = { path = "crates/data" }
+importer = { path = "crates/importer" }
+fixed = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+bincode = { version = "2", features = ["serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zstd = "0.13"
+ron = "0.8"
+anyhow = "1"
+bevy = "0.19"
+half = "2"
+renet = "2.0.0"
+renet_netcode = "2.0.0"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.dev]
+opt-level = 1
+# Полная отладочная информация нам не нужна: по стеку хватает имён и строк, а
+# .pdb на воркспейс с bevy весит гигабайты и тормозит каждую линковку.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+# Заходить отладчиком внутрь bevy никто не собирается, а её отладочная
+# информация — самая толстая часть target (docs/design/throughput.md §3.B).
+debug = false

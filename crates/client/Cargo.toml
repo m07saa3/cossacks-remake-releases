@@ -1,0 +1,44 @@
+[package]
+name = "client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cossacks-remake"
+path = "src/main.rs"
+
+[features]
+# Полное приложение редактора в диагностическом тесте с рендером без окна.
+shadow-series = []
+# Внеэкранное измерение клиента M4 (только ignored-тест).
+frame-series = []
+
+[dependencies]
+anyhow.workspace = true
+sim.workspace = true
+# таблица офицеров и масок строя (`data::formation`): по ней панель разбирает
+# выделение на «офицер + барабанщик + рядовые» и считает показанную маску —
+# sim реэкспортирует только типы, а не поиск записи
+data.workspace = true
+net = { path = "../net" }
+# host & play: серверный цикл run_host хост-потоком в этом же процессе
+server = { path = "../server" }
+importer.workspace = true
+# редактор: извлечение units.ron из Steam-копии перед стартом песочницы
+spec-extractor = { path = "../../tools/spec-extractor" }
+serde.workspace = true
+bincode.workspace = true
+# конфиг клиента (путь к Cossacks 3) — config.ron
+ron.workspace = true
+half.workspace = true
+# dds — DXT-текстуры игры (диффузки юнитов, терраин)
+bevy = { workspace = true, features = ["dds"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs"] }

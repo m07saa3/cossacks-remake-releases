@@ -1,0 +1,11 @@
+[package]
+name = "spec-extractor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+data.workspace = true
+# importer — мини-интерпретатор country.script (дерево апгрейдов).
+importer.workspace = true
+anyhow.workspace = true

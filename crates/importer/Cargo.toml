@@ -1,0 +1,18 @@
+[package]
+name = "importer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+bincode.workspace = true
+# data — таблица ролей ИИ `gc_ai_unit_*` для резолва airole в экстракторе.
+data.workspace = true
+# Bevy нужен только bin-таргету viewer, но cargo не умеет bin-only зависимости.
+bevy = { workspace = true, features = ["dds"] }
+
+[[bin]]
+name = "viewer"
+path = "src/bin/viewer.rs"

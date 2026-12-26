@@ -1,0 +1,17 @@
+[package]
+name = "data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+ron.workspace = true
+anyhow.workspace = true
+# Кэш водных масок — двоичный и сжатый: 1856 файлов по 320×320 в RON не лезут.
+bincode.workspace = true
+zstd.workspace = true
+
+[lints.clippy]
+# Спеки юнитов — часть детерминированного ядра: float запрещён.
+float_arithmetic = "deny"
