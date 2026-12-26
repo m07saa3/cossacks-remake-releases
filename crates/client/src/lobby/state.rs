@@ -231,6 +231,8 @@ pub enum LobbyClick {
     Open(Combo),
     /// Выбрать значение в раскрытом комбобоксе (число — ТЕГ строки).
     Pick(Combo, i32),
+    CopyInvitation(u8),
+    ExportInvitations,
     Start,
     Leave,
     Back,

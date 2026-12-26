@@ -22,6 +22,20 @@ pub(super) struct Connection {
     endpoint: Endpoint,
     view: Option<RoomState>,
     dlcs: u8,
+    pub(super) copied: [bool; 10],
+    pub(super) invite_status: String,
+}
+
+impl Connection {
+    fn new(endpoint: Endpoint, dlcs: u8) -> Self {
+        Self {
+            endpoint,
+            view: None,
+            dlcs,
+            copied: default(),
+            invite_status: default(),
+        }
+    }
 }
 
 fn encode(gen: GenSettings, mut add: Additional, dlcs: u8) -> Vec<u8> {
@@ -47,10 +61,9 @@ impl LobbyState {
         ip: std::net::Ipv4Addr,
         name: String,
         seed: u64,
-        folder: &std::path::Path,
     ) -> std::io::Result<()> {
         self.open_room(name, seed, |name, options| {
-            RoomHost::internet(ip, name, options, folder)
+            RoomHost::internet_codes(ip, name, options)
         })
     }
     fn open_room(
@@ -63,11 +76,10 @@ impl LobbyState {
         self.add.gamespeed = server::DEFAULT_MATCH_SPEED.into();
         let mut host = bind(name, encode(self.gen, self.add, self.dlcs))?;
         host.set_exp1(self.dlcs & data::nation::dlc::EXP1 != 0);
-        self.room = Some(Box::new(Connection {
-            endpoint: Endpoint::Host(host, seed),
-            view: None,
-            dlcs: self.dlcs,
-        }));
+        self.room = Some(Box::new(Connection::new(
+            Endpoint::Host(host, seed),
+            self.dlcs,
+        )));
         self.refresh();
         Ok(())
     }
@@ -88,11 +100,10 @@ impl LobbyState {
         Ok(())
     }
     fn use_guest(&mut self, guest: RoomGuest, addr: SocketAddr, name: String) {
-        self.room = Some(Box::new(Connection {
-            endpoint: Endpoint::Guest(guest, addr, name),
-            view: None,
-            dlcs: self.dlcs,
-        }));
+        self.room = Some(Box::new(Connection::new(
+            Endpoint::Guest(guest, addr, name),
+            self.dlcs,
+        )));
     }
 
     pub(crate) fn leave_room(&mut self) {
@@ -102,11 +113,48 @@ impl LobbyState {
         self.chat_draft = default();
     }
 
-    pub(super) fn internet(&self) -> bool {
+    pub(crate) fn internet(&self) -> bool {
         self.room.as_ref().is_some_and(|c| match &c.endpoint {
             Endpoint::Guest(guest, ..) => guest.is_internet(),
             Endpoint::Host(host, ..) => host.is_internet(),
         })
+    }
+
+    pub(super) fn invitation_action(
+        &mut self,
+        action: LobbyClick,
+        window: Option<&bevy::window::RawHandleWrapper>,
+    ) {
+        let Some(conn) = self.room.as_deref_mut() else {
+            return;
+        };
+        let Endpoint::Host(host, _) = &conn.endpoint else {
+            return;
+        };
+        if !host.is_internet() {
+            return;
+        }
+        conn.invite_status = match action {
+            LobbyClick::CopyInvitation(seat) => {
+                match host
+                    .invitation_code(seat)
+                    .map(|code| menu::internet::clipboard::copy(window, &code))
+                {
+                    Some(Ok(())) => {
+                        conn.copied[usize::from(seat - 1)] = true;
+                        format!("Приглашение №{seat} скопировано")
+                    }
+                    Some(Err(error)) => error.to_string(),
+                    None => "Приглашение недоступно. Создайте новую комнату".into(),
+                }
+            }
+            LobbyClick::ExportInvitations => match export_invitations(host) {
+                Ok(folder) => format!("Сохранено в Invitations/{folder}"),
+                Err(_) => "Не удалось записать файлы в Invitations".into(),
+            },
+            _ => return,
+        };
+        self.touch();
     }
 
     pub(super) fn guest(&self) -> bool {
@@ -322,6 +370,18 @@ impl LobbyState {
     }
 }
 
+fn export_invitations(host: &RoomHost) -> std::io::Result<String> {
+    let root = std::env::current_exe()?.with_file_name("Invitations");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_millis();
+    let folder = format!("room-{stamp}");
+    std::fs::create_dir_all(&root)?;
+    host.export_invitations(&root.join(&folder))?;
+    Ok(folder)
+}
+
 /// Переход к матчу с тем же сокетом, в том числе при входе по адресу
 /// действующего хоста без комнаты. CLI остаётся прямым путём в матч.
 pub(crate) fn room_poll(
@@ -374,6 +434,9 @@ pub(crate) fn room_poll(
             "Неожиданный старт комнаты".into()
         }
         GuestStatus::Refused(reason) => reason,
+        GuestStatus::Disconnected if internet && !lobby.online => {
+            "Не удалось войти. Проверьте приглашение и доступность хоста на UDP 7778.".into()
+        }
         GuestStatus::Disconnected => "Соединение с комнатой потеряно".into(),
     };
     lobby.leave_room();

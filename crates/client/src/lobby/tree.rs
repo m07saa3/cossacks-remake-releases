@@ -126,6 +126,11 @@ pub(super) fn build(
                 w.spawn((widgets::caption(label), at(x, head_text_y)));
             }
             room_details(w, lobby, ui_font);
+            if lobby.internet() && !lobby.guest() && lobby.open.is_none() {
+                if let Some(conn) = lobby.room.as_deref() {
+                    invitations(w, ui_font, conn);
+                }
+            }
         }
         // ---- строки игроков (`:558-754`) ----
         let mut combo_index = 0usize;
@@ -582,6 +587,69 @@ pub(super) fn spawn_combo_at<M: Bundle>(
     parent
         .spawn(at(pos.0, pos.1))
         .with_children(|p| widgets::spawn_combobox(p, atlas, images, fonts, cb, field, row));
+}
+
+fn invitations(w: &mut ChildSpawnerCommands, font: &UiFont, conn: &room::Connection) {
+    let (x, y, width, _) = EMPTY_PANEL;
+    w.spawn(Node {
+        width: px(width),
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        row_gap: px(6.),
+        ..at(x, y + 9.)
+    })
+    .with_children(|panel| {
+        panel.spawn((
+            Text::new("Копировать приглашение"),
+            ui::font(font, 18.),
+            TextColor(ui::TEXT_ACCENT),
+        ));
+        panel.spawn((
+            Text::new("Каждому другу — свой номер"),
+            ui::font(font, 15.),
+            TextColor(ui::TEXT_MAIN),
+        ));
+        for start in [1u8, 6] {
+            panel
+                .spawn(Node {
+                    column_gap: px(6.),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for seat in start..start + 5 {
+                        let label = if conn.copied[usize::from(seat - 1)] {
+                            format!("{seat} ✓")
+                        } else {
+                            seat.to_string()
+                        };
+                        ui::spawn_button(
+                            row,
+                            ui::font(font, 18.),
+                            &label,
+                            48.,
+                            LobbyClick::CopyInvitation(seat),
+                        );
+                    }
+                });
+        }
+        ui::spawn_button(
+            panel,
+            ui::font(font, 16.),
+            "Экспорт .c3join",
+            264.,
+            LobbyClick::ExportInvitations,
+        );
+        panel.spawn((
+            Text::new(conn.invite_status.clone()),
+            ui::font(font, 14.),
+            TextColor(ui::TEXT_MAIN),
+            TextLayout::justify(Justify::Center),
+            Node {
+                max_width: px(280.),
+                ..default()
+            },
+        ));
+    });
 }
 
 fn room_details(w: &mut ChildSpawnerCommands, lobby: &LobbyState, font: &UiFont) {

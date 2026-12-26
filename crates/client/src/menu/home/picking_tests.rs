@@ -53,7 +53,17 @@ fn app(width: u32, height: u32, dpi: f32) -> (App, Entity) {
     )
     .add_systems(
         Update,
-        (sync_screen, lobby::sync, buttons, lobby::buttons).chain(),
+        (
+            sync_screen,
+            lobby::sync,
+            ui::field_click,
+            ui::field_input,
+            buttons,
+            lobby::buttons,
+            ui::field_render,
+            status_text,
+        )
+            .chain(),
     );
     let world = app.world_mut();
     let window = world
@@ -131,6 +141,88 @@ fn key(app: &mut App, window: Entity, key_code: KeyCode, logical_key: Key, state
         repeat: false,
     });
     app.update();
+}
+
+#[test]
+fn internet_form_focus_error_and_retry() {
+    for (w, h, dpi) in [(1280, 720, 1.), (1920, 1080, 1.5), (3840, 2160, 2.)] {
+        let (mut app, window) = app(w, h, dpi);
+        app.world_mut().resource_mut::<MenuState>().screen = Screen::Internet;
+        app.update();
+        let press = |app: &mut App, code, logical| {
+            key(app, window, code, logical, ButtonState::Pressed);
+            key(
+                app,
+                window,
+                code,
+                Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
+                ButtonState::Released,
+            );
+        };
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        let world = app.world_mut();
+        let mut query = world.query::<(&mut TextField, &UiGlobalTransform, &ComputedNode)>();
+        let mut invitation = Vec2::ZERO;
+        for (mut field, transform, node) in query.iter_mut(world) {
+            let pos = transform.translation;
+            assert!((pos - node.size() / 2.).cmpge(Vec2::ZERO).all());
+            assert!((pos + node.size() / 2.)
+                .cmple(Vec2::new(w as f32, h as f32))
+                .all());
+            if field.id == FieldId::Name {
+                assert!(field.focused);
+                field.value = "Друг".into();
+            } else if field.id == FieldId::Invitation {
+                invitation = pos;
+            }
+        }
+        press(&mut app, KeyCode::Tab, Key::Tab);
+        press(&mut app, KeyCode::Enter, Key::Enter);
+        assert!(app
+            .world()
+            .resource::<MenuState>()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("IPv4"));
+        cursor(&mut app, window, invitation);
+        button(&mut app, window, ButtonState::Pressed);
+        button(&mut app, window, ButtonState::Released);
+        let world = app.world_mut();
+        let mut field = world
+            .query::<&mut TextField>()
+            .iter_mut(world)
+            .find(|f| f.id == FieldId::Invitation)
+            .unwrap();
+        assert!(field.focused);
+        field.value = "C3I1-invalid".into();
+        app.update();
+        let world = app.world_mut();
+        assert!(!world
+            .query::<&Text>()
+            .iter(world)
+            .any(|t| t.0.contains("C3I1-")));
+        hover(&mut app, window, MenuButton::JoinInternet, 0.);
+        button(&mut app, window, ButtonState::Pressed);
+        button(&mut app, window, ButtonState::Released);
+        let menu = app.world().resource::<MenuState>();
+        assert_eq!(menu.screen, Screen::Internet);
+        assert!(menu.error.as_deref().unwrap().contains("приглашение"));
+        press(&mut app, KeyCode::Backspace, Key::Backspace);
+        press(&mut app, KeyCode::Enter, Key::Enter);
+        assert!(app
+            .world()
+            .resource::<MenuState>()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Ctrl+V"));
+        hover(&mut app, window, MenuButton::OpenInvitation, 0.);
+        hover(&mut app, window, MenuButton::Back, 0.);
+        button(&mut app, window, ButtonState::Pressed);
+        button(&mut app, window, ButtonState::Released);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Network);
+    }
 }
 
 #[test]

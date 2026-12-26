@@ -14,6 +14,7 @@ pub fn buttons(
     mut menu: ResMut<MenuState>,
     game_dir: Res<GameDirRes>,
     settings: Res<crate::settings::SettingsStore>,
+    windows: Query<&bevy::window::RawHandleWrapper, With<bevy::window::PrimaryWindow>>,
 ) {
     // registershortcuts.inc:31-32, onshortcut.inc:144-145,157-184.
     // Сличение идёт и вне лобби. R и Enter в один кадр не должны начать
@@ -29,6 +30,11 @@ pub fn buttons(
         .iter()
         .find_map(|(it, click)| (*it == Interaction::Pressed).then_some(*click))
         .or_else(|| {
+            if lobby.internet() && !lobby.guest() && lobby.open.is_none() && !lobby.chat_draft.1 {
+                if let Some(keys) = keys.as_deref() {
+                    return invitation_shortcut(keys);
+                }
+            }
             if lobby.online || !menu.showing(Screen::Custom) {
                 None
             } else if enter {
@@ -41,6 +47,9 @@ pub fn buttons(
         });
     if let Some(click) = action {
         match click {
+            LobbyClick::CopyInvitation(_) | LobbyClick::ExportInvitations => {
+                lobby.invitation_action(click, windows.single().ok());
+            }
             LobbyClick::Open(c) => {
                 if !lobby.can_change(c) {
                     return;
@@ -101,6 +110,30 @@ pub fn buttons(
             }
         }
     }
+}
+
+fn invitation_shortcut(keys: &ButtonInput<KeyCode>) -> Option<LobbyClick> {
+    if !keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) {
+        return None;
+    }
+    if keys.just_pressed(KeyCode::KeyE) {
+        return Some(LobbyClick::ExportInvitations);
+    }
+    [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+        KeyCode::Digit0,
+    ]
+    .into_iter()
+    .position(|key| keys.just_pressed(key))
+    .map(|index| LobbyClick::CopyInvitation(index as u8 + 1))
 }
 
 /// Применить выбор строки комбобокса (`eventcustomgame.inc:59-175`).

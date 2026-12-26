@@ -44,11 +44,10 @@ fn peers() -> (App, App) {
             .unwrap();
     server.set_exp1(false);
     let addr = server.local_addr();
-    owner.room = Some(Box::new(Connection {
-        endpoint: Endpoint::Host(server, 42),
-        view: None,
-        dlcs: owner.dlcs,
-    }));
+    owner.room = Some(Box::new(Connection::new(
+        Endpoint::Host(server, 42),
+        owner.dlcs,
+    )));
     assert!(owner.refresh());
     owner.pick(Combo::Ai(1), CLOSED);
     owner.pick(Combo::Ai(3), 2);

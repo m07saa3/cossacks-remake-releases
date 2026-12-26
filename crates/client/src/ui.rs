@@ -139,6 +139,7 @@ pub enum FieldId {
     Chat,
     Seed,
     Addr,
+    Invitation,
     GamePath,
 }
 
@@ -248,14 +249,34 @@ impl TextField {
 }
 
 /// Чат использует тот же редактор в room_chat, где Enter ещё и отправляет текст.
-pub fn field_input(mut keys: MessageReader<KeyboardInput>, mut fields: Query<&mut TextField>) {
+pub fn field_input(
+    mut keys: MessageReader<KeyboardInput>,
+    keyboard: Option<Res<ButtonInput<KeyCode>>>,
+    mut fields: Query<&mut TextField>,
+) {
     for ev in keys.read() {
         if ev.state.is_pressed() {
+            // На экране интернета Tab и Enter обрабатываются вместе с кнопками.
+            let paste = ev.key_code == KeyCode::KeyV
+                && keyboard.as_ref().is_some_and(|keys| {
+                    keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+                });
+            if (matches!(ev.logical_key, Key::Tab | Key::Enter) || paste)
+                && fields.iter().any(|f| f.id == FieldId::Invitation)
+            {
+                continue;
+            }
             if let Some(mut f) = fields
                 .iter_mut()
                 .find(|f| f.focused && f.id != FieldId::Chat)
             {
-                f.edit(ev);
+                if f.id == FieldId::Invitation {
+                    if ev.logical_key == Key::Backspace {
+                        f.value.clear();
+                    }
+                } else {
+                    f.edit(ev);
+                }
             }
         }
     }
@@ -268,7 +289,9 @@ pub fn field_render(
 ) {
     for (f, children, mut bg) in fields {
         bg.0 = if f.focused { FIELD_BG_FOCUS } else { FIELD_BG };
-        let shown = if f.focused {
+        let shown = if f.id == FieldId::Invitation && !f.value.is_empty() {
+            format!("Вставлено · {} знаков", f.value.chars().count())
+        } else if f.focused {
             format!("{}_", f.value)
         } else {
             f.value.clone()

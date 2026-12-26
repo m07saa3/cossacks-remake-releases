@@ -15,7 +15,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
 mod home;
-mod internet;
+pub(crate) mod internet;
 
 /// Экран меню.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -171,6 +171,7 @@ pub enum MenuButton {
     OpenInternet,
     CreateInternet,
     JoinInternet,
+    OpenInvitation,
     OpenGame,
     OpenReplay,
     OpenCustom,
@@ -543,10 +544,9 @@ impl MenuState {
 pub fn buttons(
     mut commands: Commands,
     interactions: Query<(Entity, &Interaction, &MenuButton), Changed<Interaction>>,
-    mut clicks: crate::modal::Clicks,
+    mut inputs: ParamSet<(crate::modal::Clicks, Query<&mut TextField>)>,
     fired: Res<crate::input::FiredShortcuts>,
     keyboard: Res<ButtonInput<KeyCode>>,
-    fields: Query<&TextField>,
     mut menu: ResMut<MenuState>,
     mut game_dir: ResMut<GameDirRes>,
     mut lobby: ResMut<crate::lobby::LobbyState>,
@@ -554,6 +554,7 @@ pub fn buttons(
     mut settings: ResMut<crate::settings::SettingsScreen>,
     store: Res<crate::settings::SettingsStore>,
 ) {
+    let mut clicks = inputs.p0();
     let [_, escape] = clicks.released_keys(&keyboard);
     clicks.begin();
     if settings.open || menu.starting || !menu.showing(menu.screen) {
@@ -562,6 +563,20 @@ pub fn buttons(
     let clicked = interactions
         .iter()
         .find_map(|(entity, &state, &button)| clicks.released_on(entity, state).then_some(button));
+    if menu.screen == Screen::Internet && lobby.internet() && !lobby.online {
+        if escape || clicked == Some(MenuButton::Back) {
+            lobby.leave_room();
+            menu.error = None;
+        }
+        return;
+    }
+    let mut fields = inputs.p1();
+    let internet_key = if menu.screen == Screen::Internet {
+        internet::shortcut(&keyboard, &mut fields, &mut menu, internet::clipboard::read)
+    } else {
+        None
+    };
+    let fields = fields.as_readonly();
     let shortcut = || match menu.screen {
         Screen::Main => fired.iter().find_map(|action| match action {
             hotkeys::Action::MainMenu(item) => Some(hotkeys(item)),
@@ -572,7 +587,7 @@ pub fn buttons(
         }
         _ => None,
     };
-    let Some(button) = clicked.or_else(shortcut) else {
+    let Some(button) = clicked.or_else(shortcut).or(internet_key) else {
         return;
     };
     match button {
@@ -582,7 +597,7 @@ pub fn buttons(
         MenuButton::OpenNetwork => open(&mut menu, Screen::Network),
         MenuButton::OpenSettings => settings.enter(&store, false),
         MenuButton::OpenInternet => open(&mut menu, Screen::Internet),
-        MenuButton::CreateInternet | MenuButton::JoinInternet => {
+        MenuButton::CreateInternet | MenuButton::JoinInternet | MenuButton::OpenInvitation => {
             if let Err(err) = internet::action(button, &fields, &mut menu, &mut lobby) {
                 menu.error = Some(err.to_string());
             }
@@ -804,12 +819,19 @@ pub fn host_poll(
 /// Строка статуса: ошибка (красным) или «запускаю хост…».
 pub fn status_text(
     menu: Res<MenuState>,
+    lobby: Option<Res<crate::lobby::LobbyState>>,
     mut q: Query<(&mut Text, &mut TextColor), With<StatusText>>,
 ) {
     let (s, color) = if menu.starting {
         ("Запускаю хост...".to_string(), ui::TEXT_DIM)
     } else {
         match &menu.error {
+            Some(e)
+                if menu.screen == Screen::Internet
+                    && lobby.is_some_and(|l| l.internet() && !l.online) =>
+            {
+                (e.clone(), ui::TEXT_DIM)
+            }
             Some(e) => (e.clone(), ui::TEXT_ERROR),
             None => (String::new(), ui::TEXT_DIM),
         }
