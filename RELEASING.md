@@ -9,3 +9,13 @@ Build from a complete development checkout using Windows x64, the MSVC Rust tool
 
 The source archives generated automatically by GitHub are not the Windows package.
 The Windows package and archive must pass Microsoft Defender scans. Never distribute a flagged build. If a detection occurs, stop the release and investigate it.
+
+## Draft review
+
+After pushing a clean release commit, run the following command in PowerShell 7 with GitHub CLI installed and authenticated. Replace the sample path and version with the reviewed release.
+
+```powershell
+./New-ReleaseDraft.ps1 -Archive C:\Builds\Cossacks-Remake-Windows-x64-v0.1.0-preview.2.zip -Version v0.1.0-preview.2 -WhatIf
+```
+
+The check validates the checksum, exact member names, blocked hashes, release documents, antivirus result and clean checkout. Omit `-WhatIf` to upload the files to a **draft**. Review the target commit, assets, changes and preview flag in GitHub before publishing. The script never publishes a draft automatically.
