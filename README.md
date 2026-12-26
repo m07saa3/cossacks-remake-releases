@@ -32,3 +32,7 @@
 ## English
 
 An unofficial Rust and Bevy engine for Cossacks 3, focused on random maps, deterministic multiplayer, replays and reconnects. A Steam installation of Cossacks 3 is required. Download the Windows ZIP from Releases, extract it to a writable folder and run `cossacks-remake.exe`. Select the installed game directory if prompted. All players must run the same build. This is a work in progress, independent of GSC Game World.
+
+## Лицензия и сборки
+
+Код движка в этой сборке лицензирован на условиях [MIT](LICENSE). Условия сторонних компонентов перечислены в [уведомлениях](THIRD-PARTY-NOTICES.txt). Права на ресурсы оригинальной игры остаются у их владельцев. [Порядок выпуска](RELEASING.md).
