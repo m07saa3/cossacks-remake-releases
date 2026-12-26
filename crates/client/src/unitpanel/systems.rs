@@ -24,7 +24,7 @@ pub fn update(
     hp_text: Query<Entity, With<HpText>>,
     kills_text: Query<Entity, With<KillsText>>,
     count_text: Query<&Children, With<CountText>>,
-    info_text: Query<(Entity, &InfoTextBox)>,
+    mut info_text: Query<(Entity, &InfoTextBox, Option<&mut BitText>), Without<SlotCount>>,
     mut parts: ParamSet<(
         Query<(Entity, &mut Node, &mut Visibility), With<UnitPanelRoot>>,
         Query<(&mut GridSlot, &mut ImageNode)>,
@@ -248,9 +248,16 @@ pub fn update(
         // а не раскладка. Число СТРОК в блоке при этом постоянно: оно задано
         // классом здания, а класс входит в [`PanelKey`], — так что правка
         // идёт целым текстом.
-        for (e, tag) in &info_text {
+        for (e, tag, bit) in &mut info_text {
             if let Some(t) = left.texts.get(tag.0) {
-                want_texts.push((e, t.lines.join("\n")));
+                let text = t.lines.join("\n");
+                if let Some(mut bit) = bit {
+                    if bit.text != text {
+                        bit.text = text;
+                    }
+                } else {
+                    want_texts.push((e, text));
+                }
             }
         }
     }

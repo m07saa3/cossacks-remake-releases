@@ -197,6 +197,7 @@ fn inside_counter_changes_without_rebuilding_the_tree() {
             kills: 0,
             params: Vec::new(),
             texts: vec![InfoText {
+                transport: false,
                 x: MINE_TEXT_X,
                 y: MINE_TEXT_Y,
                 lines: inside_lines(&a, Some(4), 0, 5, 0),
@@ -231,7 +232,7 @@ fn inside_counter_changes_without_rebuilding_the_tree() {
         "узел текста обязан получить метку"
     );
     assert!(
-        sys.contains("info_text: Query<(Entity, &InfoTextBox)>"),
+        sys.contains("info_text: Query<(Entity, &InfoTextBox,"),
         "изменчивая система обязана запрашивать метку"
     );
     let body = sys
@@ -239,8 +240,10 @@ fn inside_counter_changes_without_rebuilding_the_tree() {
         .nth(1)
         .expect("накопитель текстов на месте");
     assert!(
-        body.contains("for (e, tag) in &info_text"),
-        "строки блока обязаны попадать в `want_texts`"
+        body.contains("for (e, tag, bit) in &mut info_text")
+            && body.contains("bit.text = text;")
+            && body.contains("want_texts.push((e, text));"),
+        "строки блока обязаны обновляться для обоих видов текста"
     );
 }
 

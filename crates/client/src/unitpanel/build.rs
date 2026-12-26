@@ -1700,7 +1700,9 @@ pub(super) fn params_of(
     }
     // Щит. Отдельного `shield` у ядра нет — строка всегда нулевая (иконка
     // гаснет до 0.125, число скрыто), ровно как у оригинала при shield = 0.
-    if !is_building || can_damage {
+    // showunitcontrol.inc:786–787, misc.script:948. У транспорта
+    // (единственного юнита с bshowinside) без оружия щит остаётся вверху.
+    if (!is_building && !hide_protection) || can_damage {
         y += PARAM_ICON + PARAM_ICON_MARGIN;
     }
     out.push(Param {
@@ -1876,6 +1878,9 @@ pub(super) fn unit_left(
         .as_ref()
         .filter(|wp| wp.damage != 0)
         .map(|wp| (wp.kind, wp.damage));
+    // showunitcontrol.inc:485,651,828. У транспорта bshowinside скрывает
+    // шесть защит, оставляя щит и счётчик убийств.
+    let show_inside = cl.is_transport();
     Some(LeftBlock {
         icon: atlas.icon_material(&cl.sid, false),
         name: titled(atlas, &cl.sid, cid),
@@ -1884,12 +1889,13 @@ pub(super) fn unit_left(
         count,
         info: true,
         kills,
-        params: params_of(weapon, &cl.protection, false, kills, false),
+        params: params_of(weapon, &cl.protection, false, kills, show_inside),
         texts: w
             .unit(rep)
-            .filter(|_| cl.is_transport())
+            .filter(|_| show_inside)
             .map(|u| {
                 vec![InfoText {
+                    transport: true,
                     x: MINE_TEXT_X,
                     y: MINE_TEXT_Y,
                     lines: inside_lines(
@@ -1971,6 +1977,7 @@ pub(super) fn building_left(
     // Транспортный вариант обрабатывает unit_left.
     if show_inside {
         texts.push(InfoText {
+            transport: false,
             x: MINE_TEXT_X,
             y: MINE_TEXT_Y,
             lines: inside_lines(
@@ -1989,6 +1996,7 @@ pub(super) fn building_left(
     // ядру не нужно.
     if b.built && bc.artdepo.iter().any(|v| *v > 0) {
         texts.push(InfoText {
+            transport: false,
             x: ART_TEXT_X,
             y: ART_TEXT_Y,
             lines: artlimit_lines(

@@ -143,10 +143,10 @@ impl MarketAction {
     }
 }
 
-// hud.mat:3109–3216, hud.tex:263–272. Кнопки 40×40 растягиваются
+// hud.mat:3109–3216, hud.tex:263–272. Кнопки рынка 40×40 растягиваются
 // до 46×46 с линейным фильтром в sRGB. У Bevy фильтрация идёт после
 // декодирования в линейный RGB, поэтому здесь масштабируем сами.
-fn button_art(images: &mut Assets<Image>, handle: Handle<Image>) -> Handle<Image> {
+pub(super) fn button_art(images: &mut Assets<Image>, handle: Handle<Image>) -> Handle<Image> {
     let Some(source) = images.get(&handle) else {
         return handle;
     };

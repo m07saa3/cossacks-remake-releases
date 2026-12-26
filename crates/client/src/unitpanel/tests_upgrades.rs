@@ -1023,13 +1023,6 @@ fn live_barracks_shows_nine_first_steps() {
 #[test]
 #[ignore = "Naval-academy: нужны GPU, таблицы и каталог игры"]
 fn render_naval_academy_fishboat_hint() {
-    use bevy::camera::RenderTarget;
-    use bevy::render::render_resource::{TextureFormat, TextureUsages};
-    use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
-    use bevy::ui::IsDefaultUiCamera;
-    use bevy::window::PrimaryWindow;
-    use std::time::{Duration, Instant};
-
     let mut world = live_world().unwrap();
     let cid = sim::nation::COUNTRY_SIDS
         .iter()
@@ -1047,6 +1040,57 @@ fn render_naval_academy_fishboat_hint() {
     game.buildings = client::logic::view_buildings(&world);
     let mut sel = SelRes::default();
     sel.buildings.push(port);
+    render_naval_panel(world, game, sel, Vec2::new(244., 1290.), "Naval-academy");
+}
+
+/// N-C152. Одна и та же панель до заказа и после 313 шагов.
+#[test]
+#[ignore = "Naval-ferry: нужны GPU, таблицы и каталог игры"]
+fn render_naval_ferry_upgrade() {
+    let mut world = live_world().unwrap();
+    let cid = sim::nation::COUNTRY_SIDS
+        .iter()
+        .position(|&sid| sid == "pru")
+        .unwrap() as u8;
+    world.set_nation(0, cid);
+    let age = sim::upgrade::def_index(&world.upgrade_defs, cid, "prucen.1").unwrap();
+    sim::upgrade::apply(&mut world, None, 0, age);
+    let class = world
+        .classes
+        .iter()
+        .position(|cl| cl.sid == "ferry")
+        .unwrap() as u16;
+    let ferry = world.spawn(0, class, Map::tile_center(40, 40));
+    let upgrade = sim::upgrade::def_index(&world.upgrade_defs, cid, "ferry.1").unwrap();
+    for scene in ["Naval-ferry", "Naval-ferry-done"] {
+        let mut game = Game::new();
+        game.side = Some(0);
+        game.stage = sim::MatchStage::Running;
+        game.units = client::logic::view_units(&world);
+        let mut sel = SelRes::default();
+        sel.current.push(ferry);
+        render_naval_panel(world.clone(), game, sel, Vec2::new(1800., 600.), scene);
+        if scene == "Naval-ferry" {
+            world.step(&[Command::UpgradeUnit {
+                units: vec![ferry],
+                upgrade,
+            }]);
+            for _ in 1..313 {
+                world.step(&[]);
+            }
+            assert_eq!(world.unit(ferry).unwrap().add_transport, 200);
+        }
+    }
+}
+
+fn render_naval_panel(world: sim::World, game: Game, sel: SelRes, cursor: Vec2, scene: &str) {
+    use bevy::camera::RenderTarget;
+    use bevy::render::render_resource::{TextureFormat, TextureUsages};
+    use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
+    use bevy::ui::IsDefaultUiCamera;
+    use bevy::window::PrimaryWindow;
+    use std::time::{Duration, Instant};
+
     let size = UVec2::new(5120, 1417);
     let mut app = App::new();
     app.add_plugins(
@@ -1057,6 +1101,7 @@ fn render_naval_academy_fishboat_hint() {
                 ..default()
             })
             .disable::<bevy::winit::WinitPlugin>()
+            .disable::<bevy::log::LogPlugin>()
             .disable::<bevy::audio::AudioPlugin>(),
     );
     app.add_plugins(crate::render::tone::TonePlugin);
@@ -1064,7 +1109,7 @@ fn render_naval_academy_fishboat_hint() {
         resolution: (size.x, size.y).into(),
         ..default()
     };
-    window.set_cursor_position(Some(Vec2::new(244., 1290.)));
+    window.set_cursor_position(Some(cursor));
     app.world_mut().spawn((window, PrimaryWindow));
     let dir = importer::find_game_dir(None).unwrap();
     ui::insert_font(&mut app);
@@ -1111,7 +1156,7 @@ fn render_naval_academy_fishboat_hint() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../asset-cache/reference/Naval-academy.ours.png");
+        .join(format!("../../asset-cache/reference/{scene}.ours.png"));
     let (tx, rx) = std::sync::mpsc::channel();
     app.world_mut()
         .spawn(Screenshot::image(target))

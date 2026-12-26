@@ -335,6 +335,7 @@ pub(super) struct Param {
 /// поэтому это один вид элемента, а не два.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct InfoText {
+    pub(super) transport: bool,
     /// Смещение внутри `elmParams`, как у [`Param`].
     pub(super) x: f32,
     pub(super) y: f32,

@@ -103,6 +103,12 @@ pub(super) fn slot_image(
         atlas.image_dimmed_blended_on(n, s.dim, s.blend, "unitpanel.rightbackground", at, images)
     } else if s.dim < 1.0 {
         atlas.image_dimmed(n, s.dim, images)
+    } else if matches!(s.action, SlotAction::UpgradeUnit(_)) {
+        // showunitcontrol.inc:1913–1914. Значок парома 39×39
+        // растягивается до 46×46 тем же способом, что кнопки рынка.
+        atlas
+            .image(n, images)
+            .map(|handle| market::button_art(images, handle))
     } else {
         atlas.image(n, images)
     }
@@ -568,7 +574,7 @@ pub(super) fn rebuild(
                 // артдепо (`:1806`). Оба — `gc_font_serif_12` и `colorBrown`,
                 // выравнивание `halLeft`/`valTop`, многострочность даёт
                 // `gc_gui_breakline`; у нас строки складываются переводом
-                // строки в одном `Text`, а не отдельными элементами.
+                // строки в одном текстовом узле, а не отдельными элементами.
                 //
                 // Гейт «достроено» стоит в МОДЕЛИ ([`build::building_left`]),
                 // а не здесь: у оригинала оба блока лежат внутри
@@ -582,15 +588,21 @@ pub(super) fn rebuild(
                 // орудий меняются без смены раскладки, и правит их на месте
                 // [`systems::mutable`] — как hp (`:893`, `:1806` с `bupdate`).
                 for (i, t) in l.texts.iter().enumerate() {
-                    p.spawn((
-                        HudUi,
-                        InfoTextBox(i),
-                        Text::new(t.lines.join("\n")),
-                        serif12.clone(),
-                        TextColor(BROWN),
-                        shadow(),
-                        text_node(t.x, PARAMS_TOP + t.y),
-                    ));
+                    let mut block =
+                        p.spawn((HudUi, InfoTextBox(i), text_node(t.x, PARAMS_TOP + t.y)));
+                    let text = t.lines.join("\n");
+                    if t.transport && bit_fonts.is_some() {
+                        // showunitcontrol.inc:861–862,889–893. Пустая первая
+                        // строка занимает полный шаг растрового serif12.
+                        block.insert(BitText::new("serif12", text, BROWN));
+                    } else {
+                        block.insert((
+                            Text::new(text),
+                            serif12.clone(),
+                            TextColor(BROWN),
+                            shadow(),
+                        ));
+                    }
                 }
                 // Полосы прогресса стройки в панели оригинала НЕТ: недострой
                 // показывает её тем же измерителем hp (см. LeftBlock::info).

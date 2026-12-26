@@ -760,7 +760,12 @@ fn naval_ferry_upgrade() {
             false,
             &crate::resbar::IdleRes::default(),
         );
-        let text = &model.left.unwrap().texts[0].lines[2];
+        let left = model.left.unwrap();
+        assert_eq!(left.params.len(), 1);
+        assert_eq!(left.params[0].icon, "icons.defence.0");
+        assert_eq!((left.params[0].x, left.params[0].y), (81., 12.));
+        assert_eq!((left.texts[0].x, left.texts[0].y), (8., 78.));
+        let text = &left.texts[0].lines[2];
         assert!(text.ends_with(capacity), "{text}");
         let (index, slot) = model
             .slots
