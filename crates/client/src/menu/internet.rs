@@ -12,14 +12,14 @@ pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen) {
             Text::new(if personal {
                 "Личные приглашения"
             } else {
-                "Игра через интернет"
+                "Прямая игра по белому IP"
             }),
             ui::font(font, 30.),
             TextColor(ui::TEXT_ACCENT),
         ));
         label(p, font, "Имя");
         ui::spawn_field(p, ui::font(font, 18.), FieldId::Name, "", false, 340.);
-        label(p, font, "IPv4 · Внешний адрес хоста · UDP 7778");
+        label(p, font, "Внешний IPv4 хоста без порта · UDP 7778");
         ui::spawn_field(p, ui::font(font, 18.), FieldId::Addr, "", false, 340.);
         if personal {
             ui::spawn_button(
@@ -39,12 +39,12 @@ pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen) {
                 MenuButton::JoinInvitation,
             );
         } else {
-            label(p, font, "Пароль комнаты");
+            label(p, font, "Общий пароль комнаты");
             ui::spawn_field(p, ui::font(font, 18.), FieldId::Password, "", false, 340.);
             label(
                 p,
                 font,
-                "Хост задаёт пароль. Все гости вводят его и IPv4 хоста.",
+                "Хост задаёт пароль. Гости вводят тот же пароль и IPv4 хоста.",
             );
             p.spawn(Node {
                 column_gap: px(12.),
@@ -61,7 +61,7 @@ pub(super) fn build(commands: &mut Commands, font: &UiFont, screen: Screen) {
                 ui::spawn_button(
                     row,
                     ui::font(font, 19.),
-                    "Войти",
+                    "Войти по IP",
                     130.,
                     MenuButton::JoinInternet,
                 );
@@ -93,8 +93,14 @@ enum Focus {
 fn order(screen: Screen) -> &'static [Focus] {
     use Focus::*;
     use MenuButton::*;
-    if screen == Screen::Invitations {
-        &[
+    match screen {
+        Screen::Network => &[
+            Button(OpenHost),
+            Button(OpenJoin),
+            Button(OpenInternet),
+            Button(Back),
+        ],
+        Screen::Invitations => &[
             Field(FieldId::Name),
             Field(FieldId::Addr),
             Button(CreateInvitations),
@@ -102,9 +108,8 @@ fn order(screen: Screen) -> &'static [Focus] {
             Button(JoinInvitation),
             Button(OpenInvitation),
             Button(Back),
-        ]
-    } else {
-        &[
+        ],
+        _ => &[
             Field(FieldId::Name),
             Field(FieldId::Addr),
             Field(FieldId::Password),
@@ -112,7 +117,7 @@ fn order(screen: Screen) -> &'static [Focus] {
             Button(JoinInternet),
             Button(OpenInvitations),
             Button(Back),
-        ]
+        ],
     }
 }
 
@@ -127,10 +132,15 @@ pub(super) fn shortcut(
         .map(Focus::Field)
         .or_else(|| menu.internet_button.map(Focus::Button));
     let enter = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
-    let paste_key = ui::paste_modifier(keys) && keys.just_pressed(KeyCode::KeyV);
+    let paste_key = menu.screen != Screen::Network
+        && ui::paste_modifier(keys)
+        && keys.just_pressed(KeyCode::KeyV);
     if enter {
         if let Some(Focus::Button(button)) = focus {
             return Some(button);
+        }
+        if menu.screen == Screen::Network {
+            return None;
         }
     }
     let next = if paste_key {
@@ -178,7 +188,12 @@ pub(crate) fn button_focus(
     buttons: Query<(&MenuButton, &Children)>,
     mut text: Query<&mut TextColor>,
 ) {
-    if !menu.is_changed() || !matches!(menu.screen, Screen::Internet | Screen::Invitations) {
+    if !menu.is_changed()
+        || !matches!(
+            menu.screen,
+            Screen::Network | Screen::Internet | Screen::Invitations
+        )
+    {
         return;
     }
     for (button, children) in &buttons {

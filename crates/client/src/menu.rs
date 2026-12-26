@@ -309,37 +309,77 @@ fn build_network(commands: &mut Commands, ui_font: &UiFont) {
             ui::font(ui_font, 46.0),
             TextColor(ui::TEXT_ACCENT),
         ));
+        // Только LAN доступна. Подписи вкладок не участвуют в обработке ввода.
+        p.spawn(Node {
+            column_gap: px(4.),
+            margin: UiRect::bottom(px(12.)),
+            ..default()
+        })
+        .with_children(|tabs| {
+            for (title, color, background) in [
+                ("LAN", ui::TEXT_ACCENT, ui::BTN_BG),
+                ("Online", Color::srgb(0.55, 0.55, 0.55), ui::BTN_BG_DISABLED),
+            ] {
+                tabs.spawn((
+                    Node {
+                        width: px(168.),
+                        height: px(40.),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    BackgroundColor(background),
+                ))
+                .with_children(|tab| {
+                    tab.spawn((Text::new(title), ui::font(ui_font, 20.), TextColor(color)));
+                });
+            }
+        });
         p.spawn((
-            Text::new("Локальная сеть или интернет"),
-            ui::font(ui_font, 16.0),
-            TextColor(ui::TEXT_DIM),
-            Node {
-                margin: UiRect::bottom(Val::Px(14.0)),
-                ..default()
-            },
+            Text::new("Локальная сеть или VPN · UDP 7777"),
+            ui::font(ui_font, 20.),
+            TextColor(ui::TEXT_MAIN),
         ));
-        ui::spawn_button(
+        label(p, ui_font, "Без пароля. Только для доверенной сети.");
+        p.spawn(Node {
+            column_gap: px(12.),
+            margin: UiRect::bottom(px(16.)),
+            ..default()
+        })
+        .with_children(|row| {
+            ui::spawn_button(
+                row,
+                ui::font(ui_font, 19.),
+                "Создать игру",
+                164.,
+                MenuButton::OpenHost,
+            );
+            ui::spawn_button(
+                row,
+                ui::font(ui_font, 19.),
+                "Войти по IP",
+                164.,
+                MenuButton::OpenJoin,
+            );
+        });
+        p.spawn((
+            Text::new("Белый IP · UDP 7778"),
+            ui::font(ui_font, 20.),
+            TextColor(ui::TEXT_MAIN),
+        ));
+        label(
             p,
-            ui::font(ui_font, 21.0),
-            "Создать игру",
-            260.0,
-            MenuButton::OpenHost,
+            ui_font,
+            "Прямое подключение через интернет с общим паролем.",
         );
         ui::spawn_button(
             p,
-            ui::font(ui_font, 21.0),
-            "Присоединиться",
-            260.0,
-            MenuButton::OpenJoin,
-        );
-        ui::spawn_button(
-            p,
-            ui::font(ui_font, 21.0),
-            "Интернет",
-            260.0,
+            ui::font(ui_font, 19.),
+            "Создать комнату или войти по IP",
+            340.,
             MenuButton::OpenInternet,
         );
-        ui::spawn_button(p, ui::font(ui_font, 21.0), "Назад", 260.0, MenuButton::Back);
+        ui::spawn_button(p, ui::font(ui_font, 17.), "Назад", 340., MenuButton::Back);
     });
 }
 
@@ -375,7 +415,7 @@ fn build_host(commands: &mut Commands, ui_font: &UiFont) {
             300.0,
         );
         p.spawn((
-            Text::new("Хост слушает UDP 0.0.0.0:7777 — другу нужен ваш IP (LAN или VPN)"),
+            Text::new("LAN или VPN · UDP 7777 · Без пароля. Передайте гостям свой IP."),
             ui::font(ui_font, 14.0),
             TextColor(ui::TEXT_DIM),
             Node {
@@ -418,7 +458,7 @@ fn build_join(commands: &mut Commands, ui_font: &UiFont) {
     let root = screen_root(commands);
     commands.entity(root).with_children(|p| {
         p.spawn((
-            Text::new("Присоединиться"),
+            Text::new("Войти по IP"),
             ui::font(ui_font, 30.0),
             TextColor(ui::TEXT_MAIN),
         ));
@@ -431,6 +471,7 @@ fn build_join(commands: &mut Commands, ui_font: &UiFont) {
             false,
             300.0,
         );
+        label(p, ui_font, "LAN или VPN · Без пароля");
         label(p, ui_font, "Адрес хоста (IP:порт; без порта — 7777)");
         ui::spawn_field(
             p,
@@ -579,7 +620,7 @@ pub fn buttons(
         return;
     }
     let mut fields = inputs.p1();
-    let internet_key = if internet && !escape && clicked.is_none() {
+    let form_key = if (internet || menu.screen == Screen::Network) && !escape && clicked.is_none() {
         internet::shortcut(&keyboard, &mut fields, &mut menu, internet::clipboard::read)
     } else {
         None
@@ -596,14 +637,12 @@ pub fn buttons(
         }
         _ => None,
     };
-    let Some(button) = clicked.or_else(shortcut).or(internet_key) else {
+    let Some(button) = clicked.or_else(shortcut).or(form_key) else {
         return;
     };
-    if internet {
-        menu.internet_button = None;
-        if matches!(button, MenuButton::OpenInvitations | MenuButton::Back) {
-            internet::clear_password(&mut fields);
-        }
+    menu.internet_button = None;
+    if internet && matches!(button, MenuButton::OpenInvitations | MenuButton::Back) {
+        internet::clear_password(&mut fields);
     }
     let fields = fields.as_readonly();
     match button {

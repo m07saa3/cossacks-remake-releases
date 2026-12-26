@@ -145,6 +145,182 @@ fn key(app: &mut App, window: Entity, key_code: KeyCode, logical_key: Key, state
 }
 
 #[test]
+fn network_lan_actions_and_inert_online_tab() {
+    use MenuButton::*;
+    for (w, h, dpi) in [(1280, 720, 1.), (1920, 1080, 1.5), (3840, 2160, 2.)] {
+        let (mut app, window) = app(w, h, dpi);
+        ui::insert_font(&mut app);
+        let click = |app: &mut App, target| {
+            hover(app, window, target, 0.);
+            button(app, window, ButtonState::Pressed);
+            button(app, window, ButtonState::Released);
+            app.update();
+        };
+        click(&mut app, OpenNetwork);
+        let world = app.world_mut();
+        let mut online = None;
+        let mut lan = false;
+        for (entity, text, color, node, transform) in world
+            .query::<(Entity, &Text, &TextColor, &ComputedNode, &UiGlobalTransform)>()
+            .iter(world)
+        {
+            let pos = transform.translation;
+            let half = node.size() / 2.;
+            assert!((pos - half).cmpge(Vec2::ZERO).all(), "{}", text.0);
+            assert!(
+                (pos + half).cmple(Vec2::new(w as f32, h as f32)).all(),
+                "{}",
+                text.0
+            );
+            match text.0.as_str() {
+                "LAN" => lan = color.0 == ui::TEXT_ACCENT,
+                "Online" => {
+                    let gray = color.0.to_srgba();
+                    assert_eq!(gray.red, gray.green);
+                    assert_eq!(gray.red, gray.blue);
+                    assert!(world.get::<Interaction>(entity).is_none());
+                    online = Some(pos);
+                }
+                _ => {}
+            }
+        }
+        assert!(lan);
+        cursor(&mut app, window, online.unwrap());
+        button(&mut app, window, ButtonState::Pressed);
+        button(&mut app, window, ButtonState::Released);
+        for (code, logical) in [
+            (KeyCode::KeyO, Key::Character("o".into())),
+            (KeyCode::Enter, Key::Enter),
+        ] {
+            key(
+                &mut app,
+                window,
+                code,
+                logical.clone(),
+                ButtonState::Pressed,
+            );
+            key(&mut app, window, code, logical, ButtonState::Released);
+        }
+        let menu = app.world().resource::<MenuState>();
+        assert_eq!(menu.screen, Screen::Network);
+        assert_eq!(menu.internet_button, None);
+        for (target, screen, action) in [
+            (OpenHost, Screen::Host, CreateRoom),
+            (OpenJoin, Screen::Join, Connect),
+            (OpenInternet, Screen::Internet, JoinInternet),
+        ] {
+            click(&mut app, target);
+            assert_eq!(app.world().resource::<MenuState>().screen, screen);
+            let world = app.world_mut();
+            assert_eq!(
+                world
+                    .query::<&TextField>()
+                    .iter(world)
+                    .any(|f| f.id == FieldId::Password),
+                screen == Screen::Internet
+            );
+            hover(&mut app, window, action, 0.);
+            if screen == Screen::Join {
+                let world = app.world_mut();
+                let mut address = world
+                    .query::<&mut TextField>()
+                    .iter_mut(world)
+                    .find(|f| f.id == FieldId::Addr)
+                    .unwrap();
+                assert_eq!(address.value, "127.0.0.1:7777");
+                address.value.clear();
+                click(&mut app, Connect);
+                assert_eq!(
+                    app.world().resource::<MenuState>().error.as_deref(),
+                    Some("Адрес пуст")
+                );
+            }
+            click(&mut app, Back);
+            assert_eq!(app.world().resource::<MenuState>().screen, Screen::Network);
+        }
+    }
+}
+
+#[test]
+fn network_keyboard_focus_and_actions() {
+    use MenuButton::*;
+    for (w, h, dpi) in [(1280, 720, 1.), (1920, 1080, 1.5), (3840, 2160, 2.)] {
+        let (mut app, window) = app(w, h, dpi);
+        ui::insert_font(&mut app);
+        app.world_mut().resource_mut::<MenuState>().screen = Screen::Network;
+        app.update();
+        let press = |app: &mut App, code, logical: Key| {
+            key(app, window, code, logical.clone(), ButtonState::Pressed);
+            key(app, window, code, logical, ButtonState::Released);
+        };
+        let check_focus = |app: &mut App, expected| {
+            let world = app.world_mut();
+            let menu = world.resource::<MenuState>();
+            assert_eq!(menu.screen, Screen::Network);
+            assert_eq!(menu.internet_button, Some(expected));
+            let mut focused = Vec::new();
+            for (&button, children) in world.query::<(&MenuButton, &Children)>().iter(world) {
+                let color = world.get::<TextColor>(children[0]).unwrap().0;
+                if color == ui::TEXT_ACCENT {
+                    focused.push(button);
+                } else {
+                    assert_eq!(color, ui::TEXT_MAIN);
+                }
+            }
+            assert_eq!(focused, [expected]);
+            let (_, online) = world
+                .query::<(&Text, &TextColor)>()
+                .iter(world)
+                .find(|(text, _)| text.0 == "Online")
+                .unwrap();
+            assert_eq!(online.0, Color::srgb(0.55, 0.55, 0.55));
+        };
+        for expected in [OpenHost, OpenJoin, OpenInternet, Back, OpenHost] {
+            press(&mut app, KeyCode::Tab, Key::Tab);
+            check_focus(&mut app, expected);
+        }
+        key(
+            &mut app,
+            window,
+            KeyCode::ShiftRight,
+            Key::Shift,
+            ButtonState::Pressed,
+        );
+        for expected in [Back, OpenInternet, OpenJoin, OpenHost] {
+            press(&mut app, KeyCode::Tab, Key::Tab);
+            check_focus(&mut app, expected);
+        }
+        key(
+            &mut app,
+            window,
+            KeyCode::ShiftRight,
+            Key::Shift,
+            ButtonState::Released,
+        );
+        for (steps, screen) in [
+            (1, Screen::Host),
+            (2, Screen::Join),
+            (3, Screen::Internet),
+            (4, Screen::Main),
+        ] {
+            if steps > 1 {
+                for _ in 0..steps {
+                    press(&mut app, KeyCode::Tab, Key::Tab);
+                }
+            }
+            press(&mut app, KeyCode::Enter, Key::Enter);
+            assert_eq!(app.world().resource::<MenuState>().screen, screen);
+            if screen != Screen::Main {
+                press(&mut app, KeyCode::Escape, Key::Escape);
+                let menu = app.world().resource::<MenuState>();
+                assert_eq!(menu.screen, Screen::Network);
+                assert_eq!(menu.internet_button, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn internet_form_focus_error_and_retry() {
     for (w, h, dpi) in [(1280, 720, 1.), (1920, 1080, 1.5), (3840, 2160, 2.)] {
         let (mut app, window) = app(w, h, dpi);
