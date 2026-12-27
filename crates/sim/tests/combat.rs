@@ -900,6 +900,43 @@ fn ammo_shortage_grows_cooldown_without_a_strike() {
     );
 }
 
+/// unit.script:8185–8224,8306–8324. Отказ в золоте у bturnoff и
+/// отсутствие одного угля задают разные паузы и допускают доворот.
+#[test]
+fn dry_shooter_turns_without_a_strike_and_keeps_the_correct_penalty() {
+    for (missing, delay) in [(sim::economy::RES_GOLD, 63), (sim::economy::RES_COAL, 40)] {
+        let mut classes = scenario::m1_classes();
+        classes[CLASS_MUSKETEER as usize].bturnoff = true;
+        let mut w = World::new(1, Map::open(32, 32), classes);
+        let m = w.spawn(0, CLASS_MUSKETEER, V2::from_int(10, 10));
+        let p = w.spawn(1, CLASS_PIKEMAN, V2::from_int(20, 10));
+        let mut stock = [100; NUM_RESOURCES];
+        stock[missing as usize] = 0;
+        w.set_resources(0, stock);
+        w.units[m.index as usize].facing = V2::from_int(-1, 0);
+        w.units[p.index as usize].search_enemy = false;
+        let hp = w.unit(p).unwrap().hp;
+        w.step(&[Command::Attack {
+            units: vec![m],
+            target: p.into(),
+        }]);
+        let u = w.unit(m).unwrap();
+        assert_ne!(u.facing, V2::from_int(-1, 0));
+        assert_eq!(
+            (u.cooldown, u.attack_state, u.clip_ticks, u.strike_seq),
+            (delay, None, 0, 0)
+        );
+        run(&mut w, usize::from(delay));
+        let u = w.unit(m).unwrap();
+        assert_eq!(
+            (u.cooldown, u.attack_state, u.clip_ticks, u.strike_seq),
+            (delay, None, 0, 0)
+        );
+        assert_eq!(w.unit(p).unwrap().hp, hp);
+        assert_eq!(w.resources(0), stock);
+    }
+}
+
 /// Два стрелка с одним зарядом взводят замах в одном тике. Первый расходует
 /// заряд на спуске, второй должен выйти из action_attack без события удара.
 #[test]
