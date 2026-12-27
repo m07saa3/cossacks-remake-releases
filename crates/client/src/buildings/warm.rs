@@ -68,7 +68,7 @@ const WARM_STAGES: [importer::BuildStage; 4] = [
 pub(super) struct RawPart {
     mesh: Mesh,
     scale: f32,
-    texture: Option<PathBuf>,
+    texture: Option<TextureKey>,
     surface: BuildingSurface,
 }
 
@@ -81,27 +81,34 @@ pub(super) struct RawStage {
 /// Анимированная деталь до заливки: меш на кадр цикла `idle`.
 pub(super) struct RawAnim {
     frames: Vec<Mesh>,
-    texture: Option<PathBuf>,
+    texture: Option<TextureKey>,
     surface: BuildingSurface,
 }
 
 /// Наземная декаль до заливки.
 pub(super) struct RawDecal {
     mesh: Mesh,
-    texture: PathBuf,
+    texture: TextureKey,
     offset: Vec2,
     angle: f32,
 }
 
-/// Декодированные диффузки класса: один `.dds` на путь, сколько бы кусков его
-/// ни просило.
+/// Один файл может использоваться и на модели, и на земле. У этих
+/// изображений разные сэмплеры, поэтому хэндлы разделены.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TextureKey {
+    Model(PathBuf),
+    Decal(PathBuf),
+}
+
+/// Декодированные диффузки класса: один `.dds` на путь и режим адресации.
 #[derive(Default)]
 pub(super) struct ImagePool {
-    decoded: Vec<(PathBuf, Image)>,
+    decoded: Vec<(TextureKey, Image)>,
     /// Папка игры, если карта ЗИМНЯЯ, иначе `None`. Зимой сезонная диффузка
-    /// подменяется парой из `UseableWinterMaterials` — у зданий это
-    /// детализация `detail` -> `detailw` (`miscext.script:1589-1596`,
-    /// таблица `client::logic::season::winter_texture`). Подмена стоит именно
+    /// подменяется парой из `UseableWinterMaterials`: корпус `spacen` -> `spacenw`
+    /// (`spacen.prop:16–18`), детализация `detail` -> `detailw`
+    /// (`miscext.script:1589-1596`). Подмена стоит именно
     /// здесь для корпуса, стадий, довесков и деталей. Декаль берёт сезон из
     /// того же пула, но выбирает свой материал по ключу в `decals.lib`.
     winter_dir: Option<PathBuf>,
@@ -118,7 +125,7 @@ impl ImagePool {
 
     /// Декодировать диффузку куска и вернуть ключ, по которому её найдёт
     /// заливка. `None` — текстуры у куска нет либо она не читается.
-    fn decode(&mut self, path: Option<&PathBuf>, label: &str) -> Option<PathBuf> {
+    fn decode(&mut self, path: Option<&PathBuf>, label: &str) -> Option<TextureKey> {
         let path = path?;
         let path = match self
             .winter_dir
@@ -128,19 +135,33 @@ impl ImagePool {
             Some(w) => w,
             None => path.clone(),
         };
-        self.decode_resolved(path, label)
+        self.decode_resolved(TextureKey::Model(path), label)
     }
 
-    fn decode_resolved(&mut self, path: PathBuf, label: &str) -> Option<PathBuf> {
-        if self.decoded.iter().any(|(p, _)| *p == path) {
-            return Some(path);
+    fn decode_resolved(&mut self, key: TextureKey, label: &str) -> Option<TextureKey> {
+        if self.decoded.iter().any(|(k, _)| *k == key) {
+            return Some(key);
         }
-        let image = decode_texture(&path, label)?;
-        self.decoded.push((path.clone(), image));
-        Some(path)
+        let image = match &key {
+            TextureKey::Model(path) => {
+                use bevy::image::{ImageAddressMode, ImageSamplerDescriptor};
+                let mut image = decode_texture(path, label)?;
+                // refbuilding.mat:32–38, twBoth. Повтор после интерполяции
+                // сохраняет производные UV и фильтрацию на границе периода.
+                image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: ImageAddressMode::Repeat,
+                    address_mode_v: ImageAddressMode::Repeat,
+                    ..ImageSamplerDescriptor::linear()
+                });
+                image
+            }
+            TextureKey::Decal(path) => decode_texture(path, label)?,
+        };
+        self.decoded.push((key.clone(), image));
+        Some(key)
     }
 
-    /// Отдать картинки в хранилище; дальше куски берут хэндлы по пути.
+    /// Отдать картинки в хранилище; дальше куски берут хэндлы по ключу.
     fn install(self, images: &mut Assets<Image>) -> Handles {
         Handles(
             self.decoded
@@ -151,11 +172,11 @@ impl ImagePool {
     }
 }
 
-/// Залитые диффузки класса: путь → хэндл.
-pub(super) struct Handles(HashMap<PathBuf, Handle<Image>>);
+/// Залитые диффузки класса: ключ → хэндл.
+pub(super) struct Handles(HashMap<TextureKey, Handle<Image>>);
 
 impl Handles {
-    fn get(&self, key: Option<&PathBuf>) -> Option<Handle<Image>> {
+    fn get(&self, key: Option<&TextureKey>) -> Option<Handle<Image>> {
         self.0.get(key?).cloned()
     }
 }
@@ -331,7 +352,7 @@ pub(super) fn build_door(
 pub(super) fn parse_decal(dir: &Path, sid: &str, pool: &mut ImagePool) -> Option<RawDecal> {
     let def = importer::decal::load_seasonal_decal(dir, sid, pool.winter_dir.is_some())?;
     let size = def.quad_size(importer::default_scale(dir, importer::RACE_BUILDINGS, sid).uniform());
-    let key = pool.decode_resolved(def.texture?, &def.name)?;
+    let key = pool.decode_resolved(TextureKey::Decal(def.texture?), &def.name)?;
     Some(RawDecal {
         mesh: decal_mesh(size),
         texture: key,
@@ -752,6 +773,9 @@ fn install_warmed(
 mod seasonal_decals;
 
 #[cfg(test)]
+mod texture_sampling;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -865,14 +889,15 @@ mod tests {
         assert!(pool.decoded.is_empty());
         // Подставляем декодированную картинку руками — дальше проверяем, что
         // второй запрос того же пути не заводит второй записи.
-        pool.decoded.push((miss.clone(), Image::default()));
-        assert_eq!(pool.decode(Some(&miss), "тест"), Some(miss.clone()));
+        let key = TextureKey::Model(miss.clone());
+        pool.decoded.push((key.clone(), Image::default()));
+        assert_eq!(pool.decode(Some(&miss), "тест"), Some(key));
         assert_eq!(pool.decoded.len(), 1);
     }
 
     /// Зимний пул подменяет ДИФФУЗКУ сезонного материала и только его:
     /// детализация достроенного здания зимой берёт `detailw` вместо `detail`
-    /// (`miscext.script:1589-1596`), а корпус здания сезонным не объявлен и
+    /// (`miscext.script:1589-1596`), а материал без сезонной пары
     /// остаётся собой. Это единственное место, где подмена случается у
     /// зданий, поэтому проверяется она прямо на пуле.
     #[test]
@@ -886,14 +911,20 @@ mod tests {
         let got = winter
             .decode(Some(&detail), "detail")
             .expect("зимняя деталь");
-        assert!(got.ends_with("detailw.dds"), "{got:?}");
+        assert!(matches!(got, TextureKey::Model(path) if path.ends_with("detailw.dds")));
         // Летний пул той же картинки не трогает.
         let mut summer = ImagePool::new(&dir, false);
-        assert_eq!(summer.decode(Some(&detail), "detail"), Some(detail.clone()));
-        // Корпус здания сезонным не объявлен — зимой он тот же.
+        assert_eq!(
+            summer.decode(Some(&detail), "detail"),
+            Some(TextureKey::Model(detail))
+        );
+        // Для eurbar сезонной пары нет.
         if let Some(body) = importer::text::find_material_texture(&dir, "eurbar") {
             let mut w2 = ImagePool::new(&dir, true);
-            assert_eq!(w2.decode(Some(&body), "eurbar"), Some(body.clone()));
+            assert_eq!(
+                w2.decode(Some(&body), "eurbar"),
+                Some(TextureKey::Model(body))
+            );
         }
     }
 

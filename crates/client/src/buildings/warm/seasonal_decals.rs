@@ -51,7 +51,10 @@ fn warm_and_immediate_paths_install_the_selected_dds_on_every_map() {
                 stages: false,
             };
             let warm = warm_class(job, sid.into(), dir.clone(), false, snow);
-            assert_eq!(warm.decal.as_ref().unwrap().texture, path);
+            assert_eq!(
+                warm.decal.as_ref().unwrap().texture,
+                TextureKey::Decal(path)
+            );
             // Как game_enter: новая карта получает новый кэш даже при том же классе.
             let mut res = BuildingRes::default();
             install_warmed(*warm, &mut res, &mut meshes, &mut images, &mut materials);
@@ -64,6 +67,7 @@ fn warm_and_immediate_paths_install_the_selected_dds_on_every_map() {
                     .get(mat.base_color_texture.as_ref().unwrap())
                     .unwrap();
                 assert!(texture.data.as_ref().unwrap() == &expected, "{name}");
+                assert!(matches!(texture.sampler, ImageSampler::Default));
                 let mesh = meshes.get(&decal.mesh).unwrap();
                 let pos = mesh
                     .attribute(Mesh::ATTRIBUTE_POSITION)

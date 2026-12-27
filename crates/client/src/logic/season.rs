@@ -30,12 +30,9 @@
 //!    `UseableWinterMaterials` (`objects/env/pine.prop:33-43`). Зима — не
 //!    «дописать `w`», а взять из зимнего списка запись с ТЕМ ЖЕ номером:
 //!    из 1285 просмотренных `.prop` игры 911 несут `UseSeasonMaterial = True`
-//!    вместе с сезонными списками, и дают они 65 РАЗНЫХ летних имён, ни одно
-//!    из которых не встречается с двумя зимними; две пары себе же и равны
-//!    (`red`, `yellow`). Сам флаг `UseSeasonMaterial` мы не читаем, и это не
-//!    упрощение: у всех 24 файлов с `UseSeasonMaterial = False` сезонных
-//!    списков нет ВОВСЕ, поэтому набор пар от учёта флага не меняется —
-//!    65 и с флагом, и без. Отсюда [`winter_texture`]: таблица строится из
+//!    вместе с сезонными списками. Для вложенных списков это 65 летних имён,
+//!    для плоских записей корпусов зданий ещё 236. Две пары себе же и равны
+//!    (`red`, `yellow`). Отсюда [`winter_texture`]: таблица строится из
 //!    самих `.prop`, а сопоставляется по ДИФФУЗКЕ — имя разыгранного
 //!    материала наружу импортёр не отдаёт, отдаёт картинку.
 //!
@@ -91,9 +88,7 @@ pub fn shadow_tint(winter: bool) -> [f32; 3] {
 
 /// Зимняя диффузка вместо летней; `None` — у этой картинки зимнего двойника
 /// нет (материал не сезонный, зимняя запись равна летней либо зимнего
-/// материала в игре нет вовсе — так у шести имён: `decortree1w`,
-/// `decortree3w`, `decortree21w`, `decortree22w`, `decortree23w`,
-/// `frigatew`).
+/// материала в игре нет вовсе — например, `decortree1w`, `frigatew`).
 ///
 /// Ключ — путь картинки, а не имя материала: наружу импортёр отдаёт из
 /// разыгранного материала только `texture_path` (`importer::load_env`,
@@ -132,15 +127,8 @@ fn texture_map(game_dir: &Path) -> Arc<BTreeMap<PathBuf, PathBuf>> {
                 importer::text::find_material_texture(dir, &summer),
                 importer::text::find_material_texture(dir, &winter),
             ) else {
-                // Шесть имён (`decortree1w`, `decortree3w`,
-                // `decortree21w`, `decortree22w`, `decortree23w`,
-                // `frigatew`) объявлены в `.prop`, но записи материала с
-                // таким именем в игре нет — объект остаётся летним. У
-                // пяти из шести сама картинка на диске ЕСТЬ
-                // (`data/materials/env/decortree1w.dds` и соседние; нет
-                // только `frigatew.dds`), нет лишь записи в `.mat`; что
-                // оригинал ведёт себя так же —
-                // предположение, кадром не проверено (долг 4 в N-C43).
+                // Без пары записей .mat остаётся летний материал.
+                // Например, `decortree1w` и `frigatew` (долг 4 в N-C43).
                 continue;
             };
             if s != w {
@@ -169,29 +157,51 @@ fn tiles_mat(game_dir: &Path) -> Arc<BTreeMap<String, PathBuf>> {
 /// Пары `UseableSummerMaterials[i]` -> `UseableWinterMaterials[i]` из всех
 /// `.prop` игры, в нижнем регистре.
 ///
-/// Списки лежат в `materialproperty.Mesh[k]`, у одного объекта их до десяти,
-/// и разные объекты повторяют одни и те же пары. Таблица общая, потому что
-/// противоречий в ней нет: из 1285 `.prop` игры сезонные списки несут 911
-/// (те же, у которых `UseSeasonMaterial = True`), и дают они 65 РАЗНЫХ
-/// летних имён, ни одного летнего имени с двумя зимними (тест
-/// `season_pairs_of_the_game_are_unambiguous`).
-///
-/// Флаг `UseSeasonMaterial` при сборе не проверяется намеренно: у всех 24
-/// файлов с `UseSeasonMaterial = False` сезонных списков нет вовсе, так что
-/// набор пар от учёта флага не меняется — 65 и так, и так.
+/// У вложенных списков (например, `env/pine.prop:33–43`) все 24 файла
+/// с выключенным флагом обходятся без сезонных записей. Для плоских
+/// ключей корпусов проверяем флаг конкретного меша.
 fn season_material_pairs(game_dir: &Path) -> Vec<(String, String)> {
     let mut props = Vec::new();
-    importer::text::collect_files(&game_dir.join("data").join("objects"), "prop", &mut props);
+    let objects = game_dir.join("data").join("objects");
+    let buildings = objects.join("buildings");
+    importer::text::collect_files(&objects, "prop", &mut props);
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for path in props {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        for (s, w) in parse_season_pairs(&text) {
+        let pairs = if path.parent() == Some(buildings.as_path()) {
+            building_season_pairs(&text)
+        } else {
+            parse_season_pairs(&text)
+        };
+        for (s, w) in pairs {
             out.entry(s).or_insert(w);
         }
     }
     out.into_iter().collect()
+}
+
+/// `objects/buildings/spacen.prop:16–18`. Развёрнутый ключ сохраняет
+/// и номер меша, и индекс материала. У довесков из `attach` материал
+/// назначается по стадии (`importer::BuildStage::child_material`).
+fn building_season_pairs(text: &str) -> Vec<(String, String)> {
+    let flat = importer::actor::flatten(text);
+    let values: BTreeMap<_, _> = flat.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    flat.iter()
+        .filter_map(|(key, summer)| {
+            let (mesh, index) = key.split_once(".useablesummermaterials[")?;
+            if !mesh.starts_with("materialproperty.mesh[") {
+                return None;
+            }
+            let enabled = values.get(format!("{mesh}.useseasonmaterial").as_str())?;
+            if !enabled.eq_ignore_ascii_case("true") {
+                return None;
+            }
+            let winter = values.get(format!("{mesh}.useablewintermaterials[{index}").as_str())?;
+            Some((summer.to_ascii_lowercase(), winter.to_ascii_lowercase()))
+        })
+        .collect()
 }
 
 /// Пары сезонных материалов ОДНОГО `.prop`. Разбор текстом, чтобы тест не
@@ -312,6 +322,24 @@ mod tests {
          struct.end
       struct.end";
 
+    #[test]
+    fn building_season_pairs_match_mesh_and_material_slot_only_when_enabled() {
+        let text = "
+            materialproperty : section.begin
+                Mesh[0].UseSeasonMaterial = True
+                Mesh[0].UseableSummerMaterials[0] = first
+                Mesh[0].UseableSummerMaterials[1] = second
+                Mesh[0].UseableWinterMaterials[1] = snow
+                Mesh[1].UseSeasonMaterial = False
+                Mesh[1].UseableSummerMaterials[0] = disabled
+                Mesh[1].UseableWinterMaterials[0] = unused
+            section.end";
+        assert_eq!(
+            building_season_pairs(text),
+            vec![("second".to_string(), "snow".to_string())]
+        );
+    }
+
     /// Пары берутся из СЕЗОННЫХ списков и по номеру записи; `UseableMaterials`
     /// (тот же набор имён, но без зимы) в таблицу не попадает.
     #[test]
@@ -395,6 +423,9 @@ mod tests {
             ("field1", "field1w"),
             ("field4", "field4w"),
             ("detail", "detailw"),
+            ("spacen", "spacenw"),
+            ("engcen", "engcenw"),
+            ("spahou", "spahouw"),
             ("rocks", "rocksw"),
             ("grassforest", "grassforestw"),
         ] {
@@ -425,12 +456,12 @@ mod tests {
             .ends_with("detailw.dds"));
         let red = importer::text::find_material_texture(&dir, "red").expect("red");
         assert_eq!(winter_texture(&dir, &red), None, "у `red` зима равна лету");
-        // Корпус здания сезонным не объявлен — его диффузка не подменяется.
+        // У материала без сезонной пары диффузка не подменяется.
         if let Some(body) = importer::text::find_material_texture(&dir, "eurbar") {
             assert_eq!(
                 winter_texture(&dir, &body),
                 None,
-                "корпус здания не сезонный"
+                "у eurbar нет сезонной пары"
             );
         }
     }
