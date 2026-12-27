@@ -300,6 +300,9 @@ pub struct ProjectileView {
     pub tangent: bool,
     /// Точка вылета в мире сима (x, y).
     pub start: [f32; 2],
+    /// Tower children share the root's sound. Their initial interpolation
+    /// begins at the absolute height of the actual selected opening.
+    pub tower_start_y: Option<f32>,
     /// Конец полёта по взрывателю. При раннем столкновении вспышка ближе.
     pub burst: [f32; 2],
     /// Доля пути 0..1 ([`sim::Projectile::progress`]).
@@ -362,6 +365,7 @@ impl ProjectileView {
             shape: ProjShape::Ball,
             tangent: false,
             start: [0.0, 0.0],
+            tower_start_y: None,
             burst: [0.0, 0.0],
             progress: 0.0,
             height: 0.0,
@@ -460,23 +464,31 @@ pub fn view(w: &World) -> Vec<ProjectileView> {
     w.projectiles.iter().map(|p| build(w, p)).collect()
 }
 
-/// Центр вспышки по событию симуляции, привязанный к исчезнувшему поколению.
-pub struct ImpactView {
-    slot: u32,
-    generation: u32,
-    at: [f32; 2],
+#[derive(Clone, Copy)]
+pub enum ImpactView {
+    Contact {
+        slot: u32,
+        generation: u32,
+        at: [f32; 2],
+    },
+    TowerShot([f32; 2]),
 }
 
-/// Мгновенные события без слота не участвуют в смене поколений.
+/// weapon.script:399–409,1146–1148. PPOINTTTOW requests one shot
+/// sound at the root, independently of the three child launch points.
 pub fn impacts(w: &World) -> Vec<ImpactView> {
     w.projectile_impacts
         .iter()
         .filter_map(|hit| {
+            let at = [hit.at.x.to_num(), hit.at.y.to_num()];
+            if hit.weapon == sim::weapon::W_PPOINTTTOW {
+                return Some(ImpactView::TowerShot(at));
+            }
             let (slot, generation) = hit.source?;
-            Some(ImpactView {
+            Some(ImpactView::Contact {
                 slot,
                 generation,
-                at: [hit.at.x.to_num(), hit.at.y.to_num()],
+                at,
             })
         })
         .collect()
@@ -573,6 +585,9 @@ fn build(w: &World, p: &Projectile) -> ProjectileView {
         shape: obj.fallback(),
         tangent,
         start: [p.start.x.to_num::<f32>(), p.start.y.to_num::<f32>()],
+        tower_start_y: (matches!(p.owner, Some(sim::Target::Building(_)))
+            && matches!(wt.sid.as_str(), "PUSSTRELA" | "PUSSTRELA1" | "NUCL2PTOW"))
+        .then(|| p.start_y.to_num()),
         burst: [burst.x.to_num::<f32>(), burst.y.to_num::<f32>()],
         progress: progress.to_num::<f32>(),
         height,
@@ -638,13 +653,24 @@ impl ProjInterp {
         self.curr = snap;
         // При раннем столкновении симуляция уточняет конец полёта (N-C147).
         // Без события остаётся точка по взрывателю. Новое поколение не трогаем.
-        for hit in impacts {
+        for &hit in impacts {
+            let (slot, generation, at) = match hit {
+                ImpactView::TowerShot([x, y]) => {
+                    self.births.push(ProjBirth { x, y, arrow: false });
+                    continue;
+                }
+                ImpactView::Contact {
+                    slot,
+                    generation,
+                    at,
+                } => (slot, generation, at),
+            };
             if let Some(old) = self
                 .prev
-                .get_mut(hit.slot as usize)
-                .filter(|p| p.generation == hit.generation)
+                .get_mut(slot as usize)
+                .filter(|p| p.generation == generation)
             {
-                old.burst = hit.at;
+                old.burst = at;
             }
         }
         // Разрывы: слот был жив, стал мёртв/иным поколением.
@@ -689,7 +715,7 @@ impl ProjInterp {
                     }
                 }
             }
-            if born && !c.release.is_some_and(|r| r.cannon.is_some()) {
+            if born && c.tower_start_y.is_none() && !c.release.is_some_and(|r| r.cannon.is_some()) {
                 self.births.push(ProjBirth {
                     x: c.start[0],
                     y: c.start[1],
@@ -794,11 +820,15 @@ impl ProjInterp {
             .get(i)
             .filter(|p| p.alive && p.generation == c.generation)
             .unwrap_or(c);
-        if let Some(release) = c.release.filter(|_| std::ptr::eq(prev, c)) {
+        let launch = c
+            .release
+            .map(|r| (r.start_y, r.slope))
+            .or_else(|| c.tower_start_y.map(|y| (y, 0.)));
+        if let Some((height, slope)) = launch.filter(|_| std::ptr::eq(prev, c)) {
             let start = ProjectileView {
                 progress: 0.0,
-                height: release.start_y,
-                slope: release.slope,
+                height,
+                slope,
                 ..*c
             };
             let mut sample = c.sample(&start, alpha);
@@ -1198,6 +1228,7 @@ mod tests {
             shape: ProjShape::Arrow,
             tangent: true,
             start: [0.0, 0.0],
+            tower_start_y: None,
             burst: [10.0, 0.0],
             progress,
             height: 0.0,

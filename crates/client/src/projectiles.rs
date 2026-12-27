@@ -643,6 +643,7 @@ mod tests {
                 shape: ProjShape::Ball,
                 tangent: false,
                 start: [2.0, 3.0],
+                tower_start_y: None,
                 burst: [8.0, 3.0],
                 progress: 0.1,
                 height: 0.4,

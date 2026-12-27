@@ -194,6 +194,7 @@ fn setup_trails(app: &mut App, occluded: bool) {
             shape: ProjShape::Arrow,
             tangent: true,
             start: [-1.2, 0.],
+            tower_start_y: None,
             burst: [1.2, 0.],
             progress: 1.,
             height: 1.74 - i as f32 * 0.75,

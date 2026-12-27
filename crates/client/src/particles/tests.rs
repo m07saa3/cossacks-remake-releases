@@ -382,6 +382,8 @@ fn immediate_children_only_once_at_actual_impact() {
     let mut w = sim::World::new(1, Map::open(8, 8), vec![]);
     for weapon in [
         W_PPOINTT,
+        W_SHOTTOWER,
+        W_PPOINTTKOR,
         W_SHOTCANNON,
         W_NUCL2P,
         W_PUEXP,
@@ -402,6 +404,7 @@ fn immediate_children_only_once_at_actual_impact() {
     assert_eq!(
         events.iter().map(|e| e.kind).collect::<Vec<_>>(),
         [
+            Kind::Tower,
             Kind::Cannon,
             Kind::Blast,
             Kind::Chip,
@@ -739,16 +742,55 @@ fn tower_uses_one_immediate_child_and_two_separate_point_slots() {
         .with_building_classes(vec![sim::scenario::m1_tower_class()]);
     w.set_resources(0, [10000; 6]);
     w.place_building(0, 0, V2::from_int(20, 20)).unwrap();
-    w.spawn(1, 0, V2::from_int(35, 20));
+    w.spawn(1, 0, V2::from_int(31, 31));
     let mut projs = ProjInterp::new();
     w.step(&[]);
     let hash = sim::snapshot::state_hash(&w);
     let events = snapshot(&w);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, Kind::Tower);
-    assert!(events[0].heading.x > 0.9);
+    let [port] = w.tower_shots.as_slice() else {
+        panic!("one SHOTTOWER per volley")
+    };
+    let start = Vec3::new(
+        port.start.x.to_num(),
+        port.height.to_num(),
+        port.start.y.to_num(),
+    );
+    let delta = port.dest - port.start;
+    let d = Vec3::new(delta.x.to_num(), 0., delta.y.to_num()).normalize();
+    assert_eq!(events[0].muzzle, Some(start));
+    assert!(events[0].heading.distance(d.xz()) < 1e-6);
+    let mut timeline = Timeline::default();
+    timeline.emit_all(events);
+    let e = &timeline.live[0];
+    let layers = e
+        .shot
+        .unwrap()
+        .positions(e.event, Vec3::Y * 50., d, Vec3::Y);
+    assert_eq!(layers[..3], [start + d, start + d * 0.4, start + d * 0.5]);
+    let root = w
+        .projectile_impacts
+        .iter()
+        .find(|h| h.weapon == W_PPOINTTTOW)
+        .unwrap();
     projs.push(view(&w), &impacts(&w));
-    assert_eq!(projs.take_births().len(), 3);
+    let sounds = projs.take_births();
+    assert_eq!(sounds.len(), 1);
+    assert_eq!(
+        (sounds[0].x, sounds[0].y),
+        (root.at.x.to_num(), root.at.y.to_num())
+    );
+    for (i, p) in w.projectiles.iter().enumerate().filter(|(_, p)| p.alive) {
+        assert_eq!(
+            projs.sample(i, 0.).unwrap().pos,
+            [p.start.x.to_num::<f32>(), p.start_y.to_num(), p.start.y.to_num()]
+        );
+    }
+    projs.resync(view(&w));
+    assert!(projs.take_births().is_empty());
+    timeline.resync();
+    assert!(timeline.live.is_empty());
     assert_eq!(sim::snapshot::state_hash(&w), hash);
     for _ in 0..8 {
         for (i, p) in w.projectiles.iter().enumerate() {

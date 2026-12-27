@@ -52,7 +52,7 @@ impl Kind {
     // play-once потомков. Родитель, летящий снаряд и его звук не дублируют FX.
     fn from_sid(sid: &str) -> Option<Self> {
         Some(match sid {
-            "SHOTTOWER" | "PPOINTTKOR" => Self::Tower,
+            "PPOINTTKOR" => Self::Tower,
             "SHOTCANNON" | "SHOTCANNISTER" | "SHOTSHIP" => Self::Cannon,
             "SHOTMORTAR" | "DIMMORT2KOR" => Self::Mortar,
             "SHOTHOWITZER" => Self::Howitzer,
@@ -160,13 +160,28 @@ pub struct Emission {
     kind: Kind,
     origin: Vec2,
     heading: Vec2,
-    // Fixed world-space muzzle for confirmed instant shots.
+    // Fixed world-space muzzle for confirmed shots, including building ports.
     muzzle: Option<Vec3>,
     cannon_slot: Option<u8>,
 }
 
+// weapon.script:1089–1133. Each port carries its own absolute XYZ and
+// corrected target. The tower's flying children may use different ports.
+fn port_emission(kind: Kind, start: sim::V2, height: sim::Fx, dest: sim::V2) -> Emission {
+    let origin = Vec2::new(start.x.to_num(), start.y.to_num());
+    let delta = dest - start;
+    Emission {
+        kind,
+        origin,
+        heading: Vec2::new(delta.x.to_num(), delta.y.to_num()).normalize_or_zero(),
+        muzzle: Some(Vec3::new(origin.x, height.to_num(), origin.y)),
+        cannon_slot: None,
+    }
+}
+
 pub fn snapshot(w: &sim::World) -> Vec<Emission> {
-    if w.projectile_impacts.is_empty() && w.blockhouse_shots.is_empty() {
+    if w.projectile_impacts.is_empty() && w.blockhouse_shots.is_empty() && w.tower_shots.is_empty()
+    {
         return Vec::new();
     }
     // Направление графического облака по живому носителю в той же точке.
@@ -174,17 +189,14 @@ pub fn snapshot(w: &sim::World) -> Vec<Emission> {
     // Независимый поиск для каждого эмиттера был бы квадратичным на залпе.
     let mut headings = None;
     let mut arrow_sources = std::collections::HashSet::new();
-    let ports = w.blockhouse_shots.iter().map(|shot| {
-        let origin = Vec2::new(shot.start.x.to_num(), shot.start.y.to_num());
-        let delta = shot.dest - shot.start;
-        Emission {
-            kind: Kind::Blockhouse,
-            origin,
-            heading: Vec2::new(delta.x.to_num(), delta.y.to_num()).normalize_or_zero(),
-            muzzle: Some(Vec3::new(origin.x, shot.height.to_num(), origin.y)),
-            cannon_slot: None,
-        }
-    });
+    let ports = w
+        .blockhouse_shots
+        .iter()
+        .map(|shot| port_emission(Kind::Blockhouse, shot.start, shot.height, shot.dest));
+    let towers = w
+        .tower_shots
+        .iter()
+        .map(|shot| port_emission(Kind::Tower, shot.start, shot.height, shot.dest));
     let impacts = w.projectile_impacts.iter().filter_map(|event| {
         let sid = w.weapons.get(event.weapon as usize)?.sid.as_str();
         let kind = if matches!(sid, "STRELA" | "OSTRELA") {
@@ -241,7 +253,7 @@ pub fn snapshot(w: &sim::World) -> Vec<Emission> {
             },
         })
     });
-    ports.chain(impacts).take(LIMIT).collect()
+    ports.chain(towers).chain(impacts).take(LIMIT).collect()
 }
 
 pub fn suppress_cannon_emissions(
@@ -400,13 +412,16 @@ impl Shot {
             Kind::Cannon => (0.575, 1.3, 0.7, 0.8),
             Kind::Howitzer => (0.45, 1.25, 0.9, 1.),
             Kind::Mortar => (0.2, 0.9, 0.6, 0.65),
-            // Центральное событие башни не содержит выбранной бойницы.
+            // PPOINTTKOR uses the legacy ship position (weapon.script:510,527).
             Kind::Tower => (0.575, 1., 0.4, 0.5),
             _ => unreachable!(),
         };
-        let root = event
-            .muzzle
-            .map_or(base + up * height, |muzzle| muzzle + up * 0.0125 - d * 0.4);
+        let root = match event.muzzle {
+            // SHOTTOWER, source.pfx:2365–2369,2409–2413,2491–2495.
+            Some(port) if event.kind == Kind::Tower => port,
+            Some(muzzle) => muzzle + up * 0.0125 - d * 0.4,
+            None => base + up * height,
+        };
         [
             root + d * smoke,
             root + d * flash,
