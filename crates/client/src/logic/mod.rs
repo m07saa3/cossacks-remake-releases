@@ -497,9 +497,7 @@ pub fn view_buildings(world: &World) -> Vec<BuildingView> {
                     .filter_map(|u| world.unit(*u).map(|u| u.class))
                     .collect(),
                 absorb_free: b.built
-                    && bc.is_some_and(|c| {
-                        c.usage == sim::building::USAGE_MINE && c.peasant_absorber > 0
-                    })
+                    && bc.is_some_and(|c| c.peasant_absorber > 0)
                     && (b.inside.len() as i64) < sim::mine::capacity(world, i),
                 is_wall: bc.is_some_and(|c| c.is_wall()),
                 pick_box: bc.and_then(|c| pick::store_pick_box(&c.sid)),
@@ -600,6 +598,8 @@ pub fn view_nodes(world: &World) -> Vec<NodeView> {
 /// [`sim::squad::rebuild_grid`], см. `order_feedback::squad_grid`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SquadView {
+    /// Последний солдат отряда для _unit_GetSquadUnit (unit.script:9940–9946).
+    pub representative: Option<UnitId>,
     pub alive: bool,
     pub owner: u8,
     /// Индекс маски в `data::formation::CATALOG` (`TSquad.fFormation`).
@@ -620,6 +620,7 @@ pub fn view_squads(world: &World) -> Vec<SquadView> {
         .squads
         .iter()
         .map(|s| SquadView {
+            representative: s.soldiers.last().copied(),
             alive: s.alive,
             owner: s.owner,
             formation: s.formation,
@@ -781,6 +782,8 @@ pub fn class_sound_table(world: &World) -> Vec<ClassSnd> {
 /// `unit.script:10127-10160`, `:202-218`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KillMasks {
+    /// Одиночный священник лечит, даже если его маска совпала с целью.
+    pub priest: bool,
     /// `kmask` объекта ПЛЮС `attmask` всех включённых стволов: «принудительное
     /// оружие» берёт цель, которой сам `kmask` не берёт (`unit.script:2603-2606`
     /// не вливает `attmask` в `kmask` намеренно, зато `_unit_CanKillIncludeAttMask`
@@ -805,6 +808,10 @@ pub struct KillTable {
 }
 
 impl KillTable {
+    pub fn is_priest(&self, class: u16) -> bool {
+        self.units.get(class as usize).is_some_and(|m| m.priest)
+    }
+
     /// Может ли класс юнита `attacker` нанести урон материалу с маской
     /// `target_mmask`. Неизвестный класс или нулевая маска цели — «может»
     /// (см. про разрешительное чтение выше).
@@ -833,6 +840,7 @@ pub fn kill_table(world: &World) -> KillTable {
             .classes
             .iter()
             .map(|c| KillMasks {
+                priest: c.bpriest,
                 kill: c.slots().iter().fold(c.kmask, |acc, w| acc | w.attmask),
                 mmask: sim::class::mmask(c.material),
             })

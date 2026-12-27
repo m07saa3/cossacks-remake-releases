@@ -213,6 +213,7 @@ impl CursorSet {
                 (CR_DEFAULT, Icon::Default),
                 (CR_ATTACK, Icon::Crosshair),
                 (CR_GAIN_WOOD, Icon::Grab),
+                (CR_CONSTRUCT, Icon::Cell),
                 (CR_GUARD, Icon::Pointer),
                 (CR_NOT_GUARD, Icon::NotAllowed),
             ]
@@ -333,18 +334,6 @@ fn edge_cursor(d: crate::camera::Dirs) -> Option<&'static str> {
     }
 }
 
-/// Есть ли в выделении крестьянин (sid с префиксом `pea`): по нему включаются
-/// курсоры добычи и стройки (`_unit_UnitsCanBuild`, usage = peasant).
-fn selection_has_peasant(game: &Game, sel: &SelRes) -> bool {
-    sel.current.iter().any(|id| {
-        game.units
-            .get(id.index as usize)
-            .filter(|u| u.alive && u.id == *id)
-            .and_then(|u| game.class_sids.get(u.class as usize))
-            .is_some_and(|sid| sid.starts_with("pea"))
-    })
-}
-
 /// Пересечение луча с AABB в ЛОКАЛЬНЫХ осях объекта (slab-метод). Возвращает
 /// расстояние до ближней грани; `None` — мимо. Луч задан точкой и НЕ обязан
 /// быть нормирован — расстояние в тех же единицах, что `dir`.
@@ -385,8 +374,7 @@ fn hit_distance(ray: (Vec3, Vec3), tf: &GlobalTransform, aabb: &Aabb) -> Option<
     ray_aabb(o, d, c - h, c + h).filter(|&t| t <= 1.0)
 }
 
-/// Что под курсором ПО ЛУЧУ (а не по точке на земле): ближайший к камере узел
-/// ресурса или здание. Это наш эквивалент связки
+/// Все попадания по ресурсам и зданиям. Это наш эквивалент связки
 /// `GameObjectRayCastMouseRay` + `GetGameObjectRayCastAABBByHandle`
 /// (`control.script:164-184`): у дерева крона висит высоко, и проекция
 /// курсора на землю уходит далеко за ствол — круг фиксированного радиуса
@@ -419,7 +407,7 @@ impl MeshPick {
     }
 }
 
-fn pick_meshes(
+fn visit_mesh_hits(
     ray: client::logic::pick::Ray,
     fow: &client::logic::fow::Fow,
     buildings: &[client::logic::BuildingView],
@@ -431,14 +419,17 @@ fn pick_meshes(
         &InheritedVisibility,
     )>,
     bld: &Query<(&BuildingRef, &GlobalTransform, &Aabb, &InheritedVisibility)>,
-) -> MeshPick {
+    mut hit: impl FnMut(f32, MeshPick),
+) {
     let eye = Vec3::new(ray.eye.0, ray.eye.1, ray.eye.2);
     let dir = Vec3::new(
         ray.ground.0 - ray.eye.0,
         ray.ground.1 - ray.eye.1,
         ray.ground.2 - ray.eye.2,
     );
-    let mut node: Option<(f32, sim::NodeId)> = None;
+    if dir.length_squared() < 1e-12 {
+        return;
+    }
     for (r, tf, box_, vis) in env.iter() {
         if !vis.get() {
             continue; // снятое со сцены целью не становится
@@ -460,12 +451,15 @@ fn pick_meshes(
         b.min.1 += p.y;
         b.max.1 += p.y;
         if let Some(t) = client::logic::pick::ray_box_t(ray, (p.x, p.z), b.min, b.max) {
-            if node.is_none_or(|(bt, _)| t < bt) {
-                node = Some((t, r.0));
-            }
+            hit(
+                t,
+                MeshPick {
+                    node: Some(r.0),
+                    building: None,
+                },
+            );
         }
     }
-    let mut building: Option<(f32, sim::BuildingId)> = None;
     // Авторская коробка принадлежит слоту здания, а не сущности меша.
     // Фундамент доступен и при отсутствии меша текущей стадии.
     for b in buildings
@@ -473,9 +467,13 @@ fn pick_meshes(
         .filter(|b| b.alive && visible(b.owner, b.x, b.y))
     {
         if let Some(t) = b.pick_box.and_then(|bounds| bounds.hit_t(ray, (b.x, b.y))) {
-            if building.is_none_or(|(bt, _)| t < bt) {
-                building = Some((t, b.id));
-            }
+            hit(
+                t,
+                MeshPick {
+                    node: None,
+                    building: Some(b.id),
+                },
+            );
         }
     }
     for (r, tf, aabb, vis) in bld.iter() {
@@ -487,29 +485,14 @@ fn pick_meshes(
             continue;
         }
         if let Some(t) = hit_distance((eye, dir), tf, aabb) {
-            if building.is_none_or(|(bt, _)| t < bt) {
-                building = Some((t, r.0));
-            }
+            hit(
+                t,
+                MeshPick {
+                    node: None,
+                    building: Some(r.0),
+                },
+            );
         }
-    }
-    // Побеждает то, что ближе к камере: за деревом может стоять здание.
-    match (node, building) {
-        (Some((tn, n)), Some((tb, _))) if tn <= tb => MeshPick {
-            node: Some(n),
-            building: None,
-        },
-        (Some(_), Some((_, b))) => MeshPick {
-            node: None,
-            building: Some(b),
-        },
-        (Some((_, n)), None) => MeshPick {
-            node: Some(n),
-            building: None,
-        },
-        (None, b) => MeshPick {
-            node: None,
-            building: b.map(|(_, b)| b),
-        },
     }
 }
 
@@ -551,14 +534,9 @@ impl client::logic::select::PickVisibility for crate::fow::FowRes {
 }
 
 impl ScenePicks<'_, '_> {
-    /// Что под лучом мыши: ближайший к камере узел ресурса или здание.
+    /// Ближайший к камере узел или здание для отдельного режима охраны.
     ///
-    /// Луч ОДИН И ТОТ ЖЕ у курсора и у приказа — «глаз камеры → точка на
-    /// земле» (`control.script:170-172`). ПКМ считает цель по точке НАЖАТИЯ
-    /// (`onmousedown.inc:617-624`), экранной позиции которой к моменту
-    /// отпускания уже нет, поэтому метод берёт готовый
-    /// [`client::logic::pick::Ray`], а не экранные координаты: другого способа
-    /// стрелять тем же лучом у приказа нет.
+    /// В этом режиме курсор и приказ используют одну точку и один луч.
     pub fn along(
         &self,
         ray: client::logic::pick::Ray,
@@ -566,16 +544,75 @@ impl ScenePicks<'_, '_> {
         buildings: &[client::logic::BuildingView],
         visible: impl Fn(u8, f32, f32) -> bool,
     ) -> MeshPick {
-        let dx = ray.ground.0 - ray.eye.0;
-        let dy = ray.ground.1 - ray.eye.1;
-        let dz = ray.ground.2 - ray.eye.2;
-        if dx * dx + dy * dy + dz * dz < 1e-12 {
-            return MeshPick {
+        let mut nearest = None;
+        visit_mesh_hits(
+            ray,
+            fow,
+            buildings,
+            visible,
+            &self.env,
+            &self.bld,
+            |t, hit| {
+                if nearest.as_ref().is_none_or(|(best, _)| t < *best) {
+                    nearest = Some((t, hit));
+                }
+            },
+        );
+        nearest.map_or(
+            MeshPick {
                 node: None,
                 building: None,
-            };
-        }
-        pick_meshes(ray, fow, buildings, visible, &self.env, &self.bld)
+            },
+            |(_, hit)| hit,
+        )
+    }
+
+    /// Общий пик контекстного курсора и ПКМ. Никакого отбора по глубине
+    /// до сравнения весов (control.script:180–266).
+    pub fn target(
+        &self,
+        game: &Game,
+        selected: &[sim::UnitId],
+        side: u8,
+        ray: client::logic::pick::Ray,
+        fow: &crate::fow::FowRes,
+    ) -> orders::WorldTarget {
+        let mut pick = orders::WorldPick::new(
+            selected,
+            &game.units,
+            &game.buildings,
+            &game.nodes,
+            &game.teams,
+            side,
+            ray,
+            fow,
+            &game.kill,
+            &game.peasants,
+            &game.squads,
+            &game.building_usages,
+        );
+        let height = |x, z| game.terrain.height(x, z);
+        pick.units(height);
+        visit_mesh_hits(
+            ray,
+            &fow.fow,
+            &game.buildings,
+            |owner, x, z| fow.shows(owner, x, z),
+            &self.env,
+            &self.bld,
+            |_, hit| {
+                if let Some(id) = hit.building {
+                    let b = &game.buildings[id.index as usize];
+                    pick.building(id, height(b.x, b.y));
+                }
+                if let Some(id) = hit.node {
+                    if let Some(n) = game.nodes.get(id.index as usize) {
+                        pick.node(id, height(n.x, n.y));
+                    }
+                }
+            },
+        );
+        pick.finish()
     }
 }
 
@@ -800,15 +837,9 @@ fn enemy_cursor(
     game: &Game,
     sel: &[sim::UnitId],
     target: sim::Target,
+    can_attack: bool,
     fow: &crate::fow::FowRes,
 ) -> &'static str {
-    // `_unit_SelectedUnitsCanAttack` — тот же гейт, что у ПКМ
-    // (`input::order_system`): по цели, которую ранить нечем, приказа атаки не
-    // будет, значит и `crAttack` над ней не бывает (`:74`). Раньше здесь стоял
-    // безусловный `crAttack`, и вражеская пушка обещала атаку, которой не
-    // случится, — а на деле по ней выдаётся Move «идти захватывать».
-    let can_attack =
-        orders::selection_can_attack(sel, &game.units, &game.buildings, target, &game.kill);
     if capture_possible(game, sel, target, fow) {
         return if can_attack {
             CR_CAPTURE_ATTACK
@@ -823,66 +854,33 @@ fn enemy_cursor(
     }
 }
 
-/// Shared scene target for the right-button order and its cursor.
-pub(crate) fn attack_target(
-    game: &Game,
-    side: u8,
-    ray: client::logic::pick::Ray,
-    fow: &crate::fow::FowRes,
-    pick: &MeshPick,
-) -> Option<sim::Target> {
-    let (target, owner) = guard_target(game, ray, fow, pick)?;
-    // A closer resource wins over a building; retain the footprint fallback
-    // when no scene mesh was picked.
-    if matches!(target, sim::Target::Building(_)) && pick.node().is_some() {
-        return None;
-    }
-    orders::hostile(&game.teams, side, owner).then_some(target)
-}
-
 fn target_cursor(
     game: &Game,
     sel: &SelRes,
     side: u8,
-    ray: client::logic::pick::Ray,
     fow: &crate::fow::FowRes,
-    pick: &MeshPick,
+    target: orders::WorldTarget,
 ) -> &'static str {
-    // Ветки 10-12 дерева: под курсором ВРАГ. Захват стои́т ВЫШЕ атаки
-    // (`doupdatecursor.inc:65-75`), поэтому спрашиваем сначала его.
-    //
-    // Цель берётся тем же [`attack_target`], каким её берёт ПКМ
-    // (`input::order_system`): курсор и приказ обязаны видеть ОДИН объект.
-    if let Some(target) = attack_target(game, side, ray, fow, pick) {
-        return enemy_cursor(game, &sel.current, target, fow);
+    match target {
+        orders::WorldTarget::Enemy { target, can_attack } => {
+            enemy_cursor(game, &sel.current, target, can_attack, fow)
+        }
+        orders::WorldTarget::Work(hover) => peasant_cursor(game, side, hover),
+        orders::WorldTarget::Board(_) => CR_GO_INSIDE,
+        orders::WorldTarget::None => CR_DEFAULT,
     }
-    if !selection_has_peasant(game, sel) {
-        return CR_DEFAULT;
-    }
-    // Ветки 13-15 разбирают ОДИН объект под курсором, тот же `goHnd`, что и
-    // ветки 10-12 (`doupdatecursor.inc:54`). Считает его
-    // [`orders::hover_target`] — одна функция на курсор и на ПКМ.
-    let hover = orders::hover_target(
-        &game.nodes,
-        &game.buildings,
-        pick.node,
-        pick.building,
-        ray,
-        fow,
-    );
-    peasant_cursor(game, side, hover)
 }
 
 /// Ветки 13-15 дерева `DoUpdateCursor` по УЖЕ ВЫБРАННОМУ объекту под курсором
-/// (выделение с крестьянином — предусловие вызова).
+/// (для стройки и добычи нужен крестьянин).
 ///
 /// Ветка 13 (`:78-86`) — добыча по виду ресурса; сам гейт «клетка ресурса не
 /// занята» (`GetMapCollisionTag = 0`, `:80`) уже отработал в
-/// [`orders::hover_target`], поэтому здание, построенное поверх леса, сюда
+/// [`orders::WorldPick`], поэтому здание, построенное поверх леса, сюда
 /// узлом не доедет: над ним считаются ветки 14-15, а не топор.
 /// Ветка 14 (`:89-94`) — свой недострой (и свой ранен) → `crConstruct`.
 /// Ветка 15 (`:96-97`) — своя шахта с местом → `crGoInside`; предикат ТОТ ЖЕ,
-/// что у ПКМ-приказа ([`orders::rmb_world_command`]): вместимость считает ядро
+/// что у ПКМ-приказа ([`orders::WorldTarget::command`]): вместимость считает ядро
 /// и кладёт во взгляд ([`BuildingView::absorb_free`]), а «в шахту только
 /// крестьян» — `_unit_CanGoInside` (`unit.script:10048-10055`).
 fn peasant_cursor(game: &Game, side: u8, hover: orders::Hover) -> &'static str {
@@ -999,15 +997,14 @@ pub fn update(
         // Цель под курсором — сперва лучом по коробкам объектов (эквивалент
         // `GameObjectRayCastMouseRay` + `GetGameObjectRayCastAABBByHandle`), и
         // только потом по точке на земле. Луч тот же, что уедет в приказ.
-        let pick = picks.along(ray, &fow.fow, &game.buildings, |owner, x, y| {
-            fow.shows(owner, x, y)
-        });
-        // Ветка 7 дерева: режим охраны отвечает ДО всех обычных веток и
-        // спрашивает ровно одно — не враг ли под курсором.
         if modes.guard {
+            let pick = picks.along(ray, &fow.fow, &game.buildings, |owner, x, y| {
+                fow.shows(owner, x, y)
+            });
             break 'pick guard_cursor(&game, side, ray, &fow, &pick);
         }
-        target_cursor(&game, &sel, side, ray, &fow, &pick)
+        let target = picks.target(&game, &sel.current, side, ray, &fow);
+        target_cursor(&game, &sel, side, &fow, target)
     };
 
     if set.current.as_deref() == Some(name) {
@@ -1025,6 +1022,17 @@ mod tests {
 
     use crate::game::CaptureFlags;
     use client::logic::{KillMasks, KillTable};
+
+    fn test_enemy_cursor(
+        game: &Game,
+        sel: &[sim::UnitId],
+        target: sim::Target,
+        fow: &crate::fow::FowRes,
+    ) -> &'static str {
+        let can_attack =
+            orders::selection_can_attack(sel, &game.units, &game.buildings, target, &game.kill);
+        enemy_cursor(game, sel, target, can_attack, fow)
+    }
 
     // Классы сцены захвата: 0 — пехота, 1 — пушка, 2 — крестьянин ukr/sco,
     // 3 — крестьянин обычный (его ЗАБИРАЮТ).
@@ -1083,10 +1091,26 @@ mod tests {
         game.units = units;
         game.kill = KillTable {
             units: vec![
-                KillMasks { kill: 1, mmask: 1 }, // пехота
-                KillMasks { kill: 0, mmask: 2 }, // пушка — железо, ранить нечем
-                KillMasks { kill: 1, mmask: 1 }, // крестьянин ukr/sco
-                KillMasks { kill: 1, mmask: 1 }, // крестьянин обычный
+                KillMasks {
+                    priest: false,
+                    kill: 1,
+                    mmask: 1,
+                }, // пехота
+                KillMasks {
+                    priest: false,
+                    kill: 0,
+                    mmask: 2,
+                }, // пушка — железо, ранить нечем
+                KillMasks {
+                    priest: false,
+                    kill: 1,
+                    mmask: 1,
+                }, // крестьянин ukr/sco
+                KillMasks {
+                    priest: false,
+                    kill: 1,
+                    mmask: 1,
+                }, // крестьянин обычный
             ],
             buildings: Vec::new(),
         };
@@ -1386,6 +1410,54 @@ mod tests {
     }
 
     #[test]
+    fn scene_targets_compare_all_resources_before_depth() {
+        use bevy::ecs::system::SystemState;
+        use client::logic::pick::{HitBox, Ray};
+
+        let mut ecs = World::new();
+        let mut state = SystemState::<ScenePicks>::new(&mut ecs);
+        let mut game = scene(vec![unit(0, 0, PEASANT, 8., 8.)]);
+        game.peasants = vec![false, false, false, true];
+        game.nodes = vec![
+            node(0, 1, 10., 10., false),
+            node(1, 0, 10., 10., false),
+            node(2, 2, 10., 10., false),
+        ];
+        let fow = crate::fow::FowRes::default();
+        let pick = |ecs: &World, game: &Game, state: &mut SystemState<ScenePicks>| {
+            state
+                .get(ecs)
+                .unwrap()
+                .target(game, &[uid(0)], 0, Ray::vertical((10., 10.)), &fow)
+        };
+        for (n, box_) in game
+            .nodes
+            .iter()
+            .zip([HitBox::ENV, HitBox::ENV_FIELD, HitBox::ENV_STONES])
+        {
+            ecs.spawn((
+                EnvNodeRef(n.id),
+                GlobalTransform::from_xyz(10., 0., 10.),
+                EnvPickBox(box_),
+                InheritedVisibility::VISIBLE,
+            ));
+        }
+        let gather = |id| {
+            orders::WorldTarget::Work(orders::Hover {
+                node: Some(id),
+                building: None,
+            })
+        };
+        assert_eq!(pick(&ecs, &game, &mut state), gather(game.nodes[2].id));
+        game.nodes[2].blocked = true;
+        assert_eq!(pick(&ecs, &game, &mut state), gather(game.nodes[1].id));
+        game.nodes[1].raised = false;
+        assert_eq!(pick(&ecs, &game, &mut state), gather(game.nodes[0].id));
+        game.nodes[0].blocked = true;
+        assert_eq!(pick(&ecs, &game, &mut state), orders::WorldTarget::None);
+    }
+
+    #[test]
     fn fog_hidden_building_does_not_mask_visible_mesh_pick() {
         use bevy::ecs::system::SystemState;
 
@@ -1651,7 +1723,7 @@ mod tests {
             unit(1, 1, CANNON, 11.0, 10.0),
         ]);
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1677,11 +1749,20 @@ mod tests {
         let target = sim::Target::Unit(uid(1));
         assert!(fow.shows(1, 9.0, 10.0));
         assert!(!fow.shows(1, 10.5, 10.0));
-        assert_eq!(enemy_cursor(&game, &[uid(0)], target, &fow), CR_CAPTURE);
+        assert_eq!(
+            test_enemy_cursor(&game, &[uid(0)], target, &fow),
+            CR_CAPTURE
+        );
         game.units.push(unit(2, 1, INFANTRY, 10.5, 10.0));
-        assert_eq!(enemy_cursor(&game, &[uid(0)], target, &fow), CR_CAPTURE);
+        assert_eq!(
+            test_enemy_cursor(&game, &[uid(0)], target, &fow),
+            CR_CAPTURE
+        );
         fow.fow.set_enabled(false);
-        assert_eq!(enemy_cursor(&game, &[uid(0)], target, &fow), CR_DEFAULT);
+        assert_eq!(
+            test_enemy_cursor(&game, &[uid(0)], target, &fow),
+            CR_DEFAULT
+        );
     }
 
     #[test]
@@ -1709,11 +1790,20 @@ mod tests {
         assert!(fow.shows(2, 13.0, 10.0));
         assert!(!fow.shows(1, 14.5, 10.0));
         let target = sim::Target::Unit(uid(1));
-        assert_eq!(enemy_cursor(&game, &[uid(0)], target, &fow), CR_CAPTURE);
+        assert_eq!(
+            test_enemy_cursor(&game, &[uid(0)], target, &fow),
+            CR_CAPTURE
+        );
         game.buildings.push(building(0, 1, true, 14.5, 10.0));
-        assert_eq!(enemy_cursor(&game, &[uid(0)], target, &fow), CR_CAPTURE);
+        assert_eq!(
+            test_enemy_cursor(&game, &[uid(0)], target, &fow),
+            CR_CAPTURE
+        );
         fow.fow.set_enabled(false);
-        assert_eq!(enemy_cursor(&game, &[uid(0)], target, &fow), CR_DEFAULT);
+        assert_eq!(
+            test_enemy_cursor(&game, &[uid(0)], target, &fow),
+            CR_DEFAULT
+        );
     }
 
     /// Ветка 10: вражеского крестьянина и забрать можно, и убить.
@@ -1724,7 +1814,7 @@ mod tests {
             unit(1, 1, PEASANT, 11.0, 10.0),
         ]);
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1746,7 +1836,7 @@ mod tests {
         ]);
         // Пушку крестьянин не ранит и забрать не может — курсор обычный.
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1761,7 +1851,7 @@ mod tests {
             unit(1, 1, PEASANT, 11.0, 10.0),
         ]);
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1781,7 +1871,7 @@ mod tests {
             unit(2, 1, INFANTRY, 12.0, 10.0), // защитник пушки
         ]);
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1801,7 +1891,7 @@ mod tests {
             unit(2, 1, INFANTRY, 11.0 + 4.0 * 3.0, 10.0), // та же строка ячеек, край окна
         ]);
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &near,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1815,7 +1905,7 @@ mod tests {
             unit(2, 1, INFANTRY, 11.0 + 4.0 * 5.0, 10.0), // за окном
         ]);
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &far,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1836,7 +1926,7 @@ mod tests {
         ]);
         game.teams = vec![0, 1, 1]; // сторона 2 в команде врага
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1847,7 +1937,7 @@ mod tests {
         // Тот же союзник, но в ячейке цели — защищает.
         game.units[2].x = 11.5;
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),
@@ -1866,7 +1956,7 @@ mod tests {
         ]);
         game.units[0].alive = false;
         assert_eq!(
-            enemy_cursor(
+            test_enemy_cursor(
                 &game,
                 &[uid(0)],
                 sim::Target::Unit(uid(1)),

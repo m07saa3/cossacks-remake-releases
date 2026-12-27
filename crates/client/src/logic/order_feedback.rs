@@ -526,8 +526,15 @@ pub fn front_dir(press: (f32, f32), cursor: (f32, f32), center: (f32, f32)) -> O
 /// Граница плоского жеста (order-feedback.md §9.2). Ветка цели
 /// срабатывает строго внутри радиуса (cossacks.exe:0x007a1bc7–0x007a1bee).
 pub fn dragged(press: (f32, f32), release: (f32, f32)) -> bool {
+    dragged_xyz((press.0, 0., press.1), (release.0, 0., release.1))
+}
+
+/// SLogicFrmRotateGetStretchResult сравнивает полную длину жеста
+/// (0x007a1bc7–0x007a1bee). Направление строя остаётся плоским.
+pub fn dragged_xyz(press: (f32, f32, f32), release: (f32, f32, f32)) -> bool {
+    let dz = release.2 - press.2;
     let (dx, dy) = (release.0 - press.0, release.1 - press.1);
-    dx * dx + dy * dy >= STRETCH_RADIUS * STRETCH_RADIUS
+    dx * dx + dy * dy + dz * dz >= STRETCH_RADIUS * STRETCH_RADIUS
 }
 
 fn norm(v: (f32, f32), fallback: (f32, f32)) -> (f32, f32) {
@@ -782,6 +789,7 @@ section.end
             .collect();
         (
             crate::logic::SquadView {
+                representative: None,
                 alive: true,
                 owner: 0,
                 formation,
@@ -980,6 +988,9 @@ section.end
     /// длинный — «идти на землю» и фронт по протяжке.
     #[test]
     fn stretch_radius_splits_click_and_drag() {
+        assert!(dragged_xyz((0., 0., 0.), (0.08, 0.08, 0.)));
+        assert!(dragged_xyz((0., 0., 0.), (0.1, 0., 0.)));
+        assert!(!dragged_xyz((0., 0., 0.), (0.09, 0., 0.)));
         assert!(!dragged((10.0, 10.0), (10.05, 10.0)));
         for (dx, drag) in [(0.099, false), (0.1, true), (0.101, true)] {
             assert_eq!(dragged((0.0, 0.0), (dx, 0.0)), drag);

@@ -4147,3 +4147,369 @@ fn naval_mouse_and_hotkeys_route_to_real_commands() {
         ship.order, ship.facing
     );
 }
+
+/// Путь мыши через ScenePicks с мирами на извлечённых классах, включая
+/// авторские коробки и фактические маски. Камера смотрит вертикально.
+fn store_world(sid: &str) -> (Scene, sim::World, BuildingId) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted");
+    let units = sim::classgen::SpecDb::load(&dir.join("units.ron")).unwrap();
+    let buildings = sim::classgen::BuildingDb::load(&dir.join("buildings.ron")).unwrap();
+    let mut world = sim::World::new(1, Map::open(64, 64), sim::classgen::build(&units))
+        .with_building_classes(sim::classgen::build_buildings(&buildings));
+    let class = sim::classgen::building_index(&world.building_classes, sid).unwrap();
+    let peasant = world
+        .classes
+        .iter()
+        .position(|c| c.sid == "peatur")
+        .unwrap() as u16;
+    let worker = world.spawn(0, peasant, Map::tile_center(27, 30));
+    let store = world
+        .place_foundation(0, class, Map::tile_center(31, 30))
+        .unwrap();
+    let mut s = los_scene();
+    assert_eq!(worker, s.a);
+    los_at(&mut s, 31.25, 30.75, true);
+    show_store_world(&mut s, &world);
+    (s, world, store)
+}
+
+fn show_store_world(s: &mut Scene, world: &sim::World) {
+    let game = &mut *s.app.world_mut().resource_mut::<Game>();
+    game.units = client::logic::view_units(world);
+    game.buildings = client::logic::view_buildings(world);
+    game.nodes = client::logic::view_nodes(world);
+    game.kill = client::logic::kill_table(world);
+    game.peasants = world.classes.iter().map(|c| c.is_peasant()).collect();
+    game.class_sids = world.classes.iter().map(|c| c.sid.clone()).collect();
+    game.building_usages = world.building_classes.iter().map(|c| c.usage).collect();
+    game.teams = vec![0, 1];
+    game.terrain.raise_building_pick_boxes(&mut game.buildings);
+    game.terrain.raise_boxes(&mut game.units);
+    s.app
+        .world_mut()
+        .insert_resource(NetRes::for_test_world(world.clone()));
+}
+
+#[test]
+fn store_scene_picks_all_stages_and_repair() {
+    use bevy::window::SystemCursorIcon as Icon;
+    for (sid, cells, angle, edge) in [
+        ("eursto", 5, 45_f32, 0.15),
+        ("russto", 5, 45., 0.15),
+        ("tursto", 8, 225., 0.85),
+        ("spasto", 11, 135., 1.50),
+    ] {
+        let (mut s, mut world, store) = store_world(sid);
+        let b = &world.buildings[store.index as usize];
+        let class = &world.building_classes[b.class as usize];
+        let anchor = b.anchor;
+        let occupied = class.footprint.cells_at(anchor).collect::<Vec<_>>();
+        assert_eq!(occupied.len(), cells, "{sid}");
+        assert!(!occupied.contains(&anchor));
+        let x = b.pos().x.to_num::<f32>();
+        let z = b.pos().y.to_num::<f32>();
+        let (sin, cos) = angle.to_radians().sin_cos();
+        // На перспективном луче верх корпуса смещается относительно
+        // точки на земле. За край выходим с запасом на эту проекцию.
+        for delta in [-0.02, 0.12] {
+            let at = (x + cos * (edge + delta), z - sin * (edge + delta));
+            s.cursor(at.0, at.1);
+            assert_cursor(
+                &s,
+                if delta < 0. {
+                    Icon::Cell
+                } else {
+                    Icon::Default
+                },
+            );
+            s.mouse(MouseButton::Right, Pressed);
+            s.mouse(MouseButton::Right, Released);
+            if delta < 0. {
+                assert!(
+                    matches!(s.commands().as_slice(), [Command::Build { target, .. }] if *target == store)
+                );
+            } else {
+                assert_los_move(&s, at.0, at.1);
+            }
+        }
+        for stage in 0..=4 {
+            let b = &mut world.buildings[store.index as usize];
+            b.built = stage == 4;
+            b.hp = match stage {
+                0 => 10,
+                4 => 9999,
+                _ => stage * 2500 + 1,
+            };
+            b.build_progress = if b.built {
+                sim::Fx::ONE
+            } else {
+                sim::Fx::from_num(b.hp) / sim::Fx::from_num(10000)
+            };
+            if !b.built {
+                assert_eq!(b.build_stage(), stage as u8);
+            }
+            show_store_world(&mut s, &world);
+            for hz in anchor.1 - 4..=anchor.1 + 4 {
+                for hx in anchor.0 - 4..=anchor.0 + 4 {
+                    let tag = world.map.tag(hx, hz, sim::map::Layer::Buildings);
+                    assert_eq!(
+                        tag != sim::map::TAG_NONE,
+                        occupied.contains(&(hx, hz)),
+                        "{sid} {stage} {hx} {hz}"
+                    );
+                }
+            }
+            s.cursor(x, z);
+            assert_cursor(&s, Icon::Cell);
+            s.mouse(MouseButton::Right, Pressed);
+            assert!(s.commands().is_empty());
+            s.mouse(MouseButton::Right, Released);
+            let cmds = s.commands();
+            if stage == 4 {
+                assert!(
+                    matches!(cmds.as_slice(), [Command::Repair { units, target }] if units == &[s.a] && *target == store)
+                );
+            } else {
+                assert!(
+                    matches!(cmds.as_slice(), [Command::Build { units, target }] if units == &[s.a] && *target == store)
+                );
+            }
+        }
+        world.buildings[store.index as usize].hp = 10000;
+        show_store_world(&mut s, &world);
+        s.frame();
+        assert_cursor(&s, Icon::Default);
+        s.mouse(MouseButton::Right, Pressed);
+        s.mouse(MouseButton::Right, Released);
+        assert_los_move(&s, x, z);
+    }
+}
+
+#[test]
+fn store_scene_picks_overlap_and_retarget_on_release() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, mut world, store) = store_world("tursto");
+    let x = 30.85;
+    let z = 30.75;
+    let worker = world.units[s.a.index as usize].class;
+    let pos = sim::V2::new(sim::Fx::from_num(x), sim::Fx::from_num(z));
+    let other = world.spawn(0, worker, pos);
+    let tree = world.spawn_resource_node(sim::economy::RES_WOOD, pos, 10);
+    s.app.world_mut().spawn((
+        crate::envnodes::EnvNodeRef(tree),
+        GlobalTransform::from_xyz(x, 0., z),
+        crate::envnodes::EnvPickBox(client::logic::pick::HitBox::ENV),
+        InheritedVisibility::VISIBLE,
+    ));
+    show_store_world(&mut s, &world);
+    s.cursor(x, z);
+    s.tap(&[KeyA]);
+    assert_cursor(&s, Icon::Crosshair);
+    s.mouse(MouseButton::Right, Pressed);
+    assert_cursor(&s, Icon::Cell);
+    assert!(s.commands().is_empty());
+    assert!(!s.app.world().resource::<OrderModes>().attack);
+    s.key(&[ShiftLeft], Pressed);
+    s.mouse(MouseButton::Right, Released);
+    assert!(
+        matches!(s.commands().as_slice(), [Command::Enqueue { units, order: OrderRequest::Build { target } }] if units == &[s.a] && *target == store)
+    );
+    s.mouse(MouseButton::Right, Pressed);
+    s.key(&[ShiftLeft], Released);
+    s.mouse(MouseButton::Right, Released);
+    assert!(matches!(s.commands().as_slice(), [Command::Build { target, .. }] if *target == store));
+
+    s.mouse(MouseButton::Right, Pressed);
+    world.units[other.index as usize].owner = 1;
+    show_store_world(&mut s, &world);
+    s.mouse(MouseButton::Right, Released);
+    assert!(
+        matches!(s.commands().as_slice(), [Command::Attack { target: sim::Target::Unit(id), .. }] if *id == other)
+    );
+    s.tap(&[KeyA]);
+    s.key(&[ShiftLeft], Pressed);
+    s.mouse(MouseButton::Right, Pressed);
+    assert!(
+        matches!(s.commands().as_slice(), [Command::Enqueue { order: OrderRequest::Attack { target: sim::Target::Unit(id) }, .. }] if *id == other)
+    );
+    assert!(!s.app.world().resource::<OrderModes>().attack);
+    world.units[other.index as usize].owner = 0;
+    show_store_world(&mut s, &world);
+    s.mouse(MouseButton::Right, Released);
+    assert!(s.commands().is_empty());
+    s.key(&[ShiftLeft], Released);
+
+    world.nodes[tree.index as usize].alive = false;
+    let b = &mut world.buildings[store.index as usize];
+    b.built = true;
+    b.hp = 9500;
+    b.build_progress = sim::Fx::ONE;
+    show_store_world(&mut s, &world);
+    s.frame();
+    assert_cursor(&s, Icon::Default);
+    s.mouse(MouseButton::Right, Pressed);
+    s.mouse(MouseButton::Right, Released);
+    assert_los_move(&s, x, z);
+}
+
+#[test]
+fn store_scene_picks_rechecks_generation_and_resources() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, mut world, store) = store_world("tursto");
+    let pos = world.buildings[store.index as usize].pos();
+    let class = world.buildings[store.index as usize].class;
+    s.cursor(pos.x.to_num(), pos.y.to_num());
+    s.mouse(MouseButton::Right, Pressed);
+    world.demolish_building(store);
+    show_store_world(&mut s, &world);
+    s.mouse(MouseButton::Right, Released);
+    assert!(s.commands().is_empty());
+
+    // Недострой оставляет руины с занятыми клетками на 30 секунд.
+    for _ in 0..601 {
+        world.step(&[]);
+    }
+    let second = world.place_foundation(0, class, pos).unwrap();
+    show_store_world(&mut s, &world);
+    s.mouse(MouseButton::Right, Pressed);
+    world.demolish_building(second);
+    for _ in 0..601 {
+        world.step(&[]);
+    }
+    let third = world.place_foundation(0, class, pos).unwrap();
+    assert_eq!(third.index, second.index);
+    assert_ne!(third.generation, second.generation);
+    show_store_world(&mut s, &world);
+    s.mouse(MouseButton::Right, Released);
+    assert!(matches!(s.commands().as_slice(), [Command::Build { target, .. }] if *target == third));
+
+    s.mouse(MouseButton::Right, Pressed);
+    world.demolish_building(third);
+    let node = world.spawn_resource_node(sim::economy::RES_WOOD, pos, 10);
+    show_store_world(&mut s, &world);
+    s.mouse(MouseButton::Right, Released);
+    assert_cursor(&s, Icon::Grab);
+    assert!(matches!(s.commands().as_slice(), [Command::Gather { node: id, .. }] if *id == node));
+    s.mouse(MouseButton::Right, Pressed);
+    s.app
+        .world_mut()
+        .resource_mut::<Game>()
+        .peasants
+        .fill(false);
+    s.mouse(MouseButton::Right, Released);
+    assert_cursor(&s, Icon::Default);
+    assert!(s.commands().is_empty());
+}
+
+#[test]
+fn store_scene_picks_resume_build_in_world_without_second_payment() {
+    let (mut s, mut world, store) = store_world("tursto");
+    let pos = world.building(store).unwrap().pos();
+    let click = |s: &mut Scene, world: &mut sim::World| {
+        show_store_world(s, world);
+        s.cursor(pos.x.to_num(), pos.y.to_num());
+        s.mouse(MouseButton::Right, Pressed);
+        assert!(s.commands().is_empty());
+        s.mouse(MouseButton::Right, Released);
+        let commands = s.commands();
+        assert!(matches!(commands.as_slice(), [Command::Build { target, .. }] if *target == store));
+        world.step(&commands);
+    };
+    let resources = world.resources(0);
+    let count = world.buildings.len();
+    click(&mut s, &mut world);
+    let point = match world.unit(s.a).unwrap().order {
+        sim::Order::Build { target, point, .. } if target == store => point,
+        ref order => panic!("строитель не получил точку: {order:?}"),
+    };
+    click(&mut s, &mut world);
+    assert!(
+        matches!(world.unit(s.a).unwrap().order, sim::Order::Build { point: p, .. } if p == point)
+    );
+    for _ in 0..2 {
+        let hp = world.building(store).unwrap().hp;
+        world.step(&[Command::Stop { units: vec![s.a] }]);
+        click(&mut s, &mut world);
+        for _ in 0..300 {
+            if world.building(store).unwrap().hp > hp {
+                break;
+            }
+            world.step(&[]);
+        }
+        assert!(world.building(store).unwrap().hp > hp);
+    }
+    assert_eq!(world.resources(0), resources);
+    assert_eq!(world.buildings.len(), count);
+}
+
+#[test]
+fn attack_input_musketeer_ignores_range_on_press_and_shift_a() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, mut world, _) = store_world("tursto");
+    let musketeer = world
+        .classes
+        .iter()
+        .position(|c| c.sid == "musketeer")
+        .unwrap() as u16;
+    world.units[s.a.index as usize].class = musketeer;
+    let pos = world.unit(s.a).unwrap().pos;
+    let enemy = world.spawn(1, musketeer, Map::tile_center(35, 30));
+    let x = pos.x.to_num::<f32>() + 7.5;
+    let z = pos.y.to_num::<f32>();
+    los_at(&mut s, x, z, true);
+    s.tap(&[ShiftLeft, KeyA]);
+    assert!(!s.app.world().resource::<OrderModes>().attack);
+    for distance in [7.49, 7.5, 7.51] {
+        world.units[enemy.index as usize].pos.x = pos.x + sim::Fx::from_num(distance);
+        show_store_world(&mut s, &world);
+        s.cursor(pos.x.to_num::<f32>() + distance, z);
+        assert_cursor(&s, Icon::Crosshair);
+        s.tap(&[KeyA]);
+        s.mouse(MouseButton::Right, Pressed);
+        assert!(
+            matches!(s.commands().as_slice(), [Command::Attack { units, target: sim::Target::Unit(id) }] if units == &[s.a] && *id == enemy)
+        );
+        assert!(!s.app.world().resource::<OrderModes>().attack);
+        assert!(!s.app.world().resource::<OrderBrush>().is_active());
+        s.mouse(MouseButton::Right, Released);
+        assert!(s.commands().is_empty());
+    }
+}
+
+#[test]
+fn attack_input_unhittable_overlap_keeps_attack_move_and_shift_latch() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, mut world, _) = store_world("tursto");
+    let cannon = world
+        .classes
+        .iter()
+        .position(|c| c.sid == "cannon")
+        .unwrap() as u16;
+    let own = world.units[s.a.index as usize].class;
+    let x = 35.;
+    let z = 30.;
+    let position = |dx, dz| sim::V2::new(sim::Fx::from_num(x + dx), sim::Fx::from_num(z + dz));
+    let friendly = world.spawn(0, own, position(0.05, 0.8));
+    world.spawn(1, cannon, position(0.2, 0.1));
+    show_store_world(&mut s, &world);
+    s.app.world_mut().resource_mut::<Game>().units[friendly.index as usize]
+        .pick_box
+        .min
+        .2 = -1.;
+    los_at(&mut s, x, z, true);
+    s.cursor(x, z);
+    assert_cursor(&s, Icon::Default);
+    s.tap(&[KeyA]);
+    s.key(&[ShiftLeft], Pressed);
+    s.mouse(MouseButton::Right, Pressed);
+    assert!(s.commands().is_empty());
+    s.mouse(MouseButton::Right, Released);
+    assert!(matches!(
+        s.commands().as_slice(),
+        [Command::Enqueue {
+            order: OrderRequest::Move { attack: true, .. },
+            ..
+        }]
+    ));
+    assert!(s.app.world().resource::<OrderModes>().attack);
+}

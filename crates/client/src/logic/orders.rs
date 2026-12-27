@@ -8,6 +8,9 @@ use crate::logic::select::PickVisibility;
 use crate::logic::{pick, select, BuildingView, KillTable, NodeView, UnitView};
 use sim::{Command, Fx, OrderRequest, Target, UnitId, V2};
 
+mod target;
+pub use target::{WorldPick, WorldTarget};
+
 fn to_v2(p: (f32, f32)) -> V2 {
     V2 {
         x: Fx::from_num(p.0),
@@ -18,7 +21,7 @@ fn to_v2(p: (f32, f32)) -> V2 {
 /// Радиус ЗАПАСНОГО пика ресурса по точке на земле, тайлов.
 ///
 /// Основной пик — луч против коробки объекта из `.prop`
-/// (`crate::logic::pick::env_box_for`, `cursors::pick_meshes`), ровно как у
+/// (`crate::logic::pick::env_box_for`, `cursors::visit_mesh_hits`), ровно как у
 /// оригинала (`GetGameObjectRayCastAABBByHandle`, `control.script:184`). Этот
 /// круг работает только там, где луч не взял НИЧЕГО ([`hover_target`]):
 /// сущности объекта может не быть на сцене вовсе (модель ещё разбирается,
@@ -105,19 +108,22 @@ pub fn board_target(
     fow: &impl PickVisibility,
 ) -> Option<UnitId> {
     let target = select::click_pick_any(units, ray, fow)?;
-    let ferry = units.get(target.index as usize)?;
+    can_board(selected, units, side, target).then_some(target)
+}
+
+fn can_board(selected: &[UnitId], units: &[UnitView], side: u8, target: UnitId) -> bool {
+    let Some(ferry) = units.get(target.index as usize) else {
+        return false;
+    };
     if ferry.owner != side || !matches!(ferry.naval, super::naval::Naval::Ferry { open: true, .. })
     {
-        return None;
+        return false;
     }
-    selected
-        .iter()
-        .any(|id| {
-            units.get(id.index as usize).is_some_and(|u| {
-                u.alive && !u.hidden && u.id == *id && u.owner == side && !u.naval.is_water()
-            })
+    selected.iter().any(|id| {
+        units.get(id.index as usize).is_some_and(|u| {
+            u.alive && !u.hidden && u.id == *id && u.owner == side && !u.naval.is_water()
         })
-        .then_some(target)
+    })
 }
 
 /// Приказ с миникарты (minimap.md §8.3): всегда «идти в точку», без выбора
@@ -395,12 +401,8 @@ pub fn hostile(teams: &[u8], side: u8, owner: u8) -> bool {
     }
 }
 
-/// Цель приказа атаки под курсором — юнит ИЛИ здание (`control.script:225`).
-///
-/// Порядок как у `_control_GetUnitUnderCursor`: побеждает объект, а не его
-/// владелец, поэтому СВОЙ юнит под курсором гасит выбор целиком, а не уступает
-/// место зданию за ним. Туман снимает цель на обоих путях
-/// ([`select::click_pick_any`], [`building_under`]).
+/// Пик по отдельным снимкам без контекста выделения. Обычный курсор и
+/// оба события ПКМ используют WorldPick со всеми попаданиями луча.
 pub fn attack_target(
     units: &[UnitView],
     buildings: &[BuildingView],
@@ -440,6 +442,17 @@ pub fn selection_can_attack(
     target: Target,
     kill: &KillTable,
 ) -> bool {
+    selection_can_attack_with_squads(sel, units, buildings, target, kill, &[])
+}
+
+fn selection_can_attack_with_squads(
+    sel: &[UnitId],
+    units: &[UnitView],
+    buildings: &[BuildingView],
+    target: Target,
+    kill: &KillTable,
+    squads: &[super::SquadView],
+) -> bool {
     let target_mmask = match target {
         Target::Unit(id) => match units.get(id.index as usize) {
             Some(u) => kill.unit_mmask(u.class),
@@ -454,12 +467,18 @@ pub fn selection_can_attack(
     // `False`, как у оригинала (`Result := False` первой строкой,
     // unit.script:10129: пустой список кандидатов приказа атаки не даёт), и
     // ПКМ уходит в ветку движения.
-    sel.iter().any(|id| {
+    let live = |id: UnitId| {
         units
             .get(id.index as usize)
-            .filter(|u| u.alive && u.id == *id)
-            .is_some_and(|u| kill.unit_can_kill(u.class, target_mmask))
-    })
+            .filter(|u| u.alive && u.id == id)
+    };
+    let selected = || sel.iter().filter_map(|&id| live(id));
+    selected().any(|u| !kill.is_priest(u.class) && kill.unit_can_kill(u.class, target_mmask))
+        || selected()
+            .filter_map(|u| squads.get(u.squad? as usize))
+            .filter(|s| s.alive)
+            .filter_map(|s| live(s.representative?))
+            .any(|u| kill.unit_can_kill(u.class, target_mmask))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,30 +547,9 @@ pub fn release_brush(
     ground_move(sel, at, attack)
 }
 
-/// ПКМ выделенными юнитами — полный диспетчер оригинала в объёме пакета К1б:
-///
-/// 1. своё здание с доступным крестьянином → [`peasant_action`];
-/// 2. объект ресурса под курсором → `Gather`
-///    (`gc_obj_order_type_gainres`, dmscript.global:633);
-/// 3. ВРАЖЕСКИЙ юнит или здание под курсором → `Attack` по цели
-///    (`_unit_OrderAttack`, режим lock-target, player.script:1415), но ТОЛЬКО
-///    если выделение способно его ранить ([`selection_can_attack`]); иначе —
-///    обычный Move в точку клика (пушку врага не бьют, к ней идут);
-/// 4. иначе — [`rmb_command`] (Move / attack-move).
-///
-/// Шаг 3 — это Я4-семантика: приказ держится за конкретную цель, преследует её
-/// без предела дистанции и не меняет на удобную по дороге. До пакета «К2
-/// проводка» клиент слал вместо него attack-move в точку клика: юнит шёл к
-/// месту и бил первого встречного, а раненая цель, отошедшая на два шага,
-/// оставалась в покое.
-///
-/// Не-крестьяне из выделения в команды 1 и 2 попадают вместе со всеми: ядро
-/// само отсеивает тех, кто не умеет (`player.script:1164`, `unit.script:9409`),
-/// и повторять этот фильтр на клиенте значит завести второй источник истины.
-/// С атакой иначе: там `_unit_CanKill` решает не «кто из выделения пойдёт», а
-/// КАКОЙ ПРИКАЗ вообще родится, и эта развилка стои́т в обработчике мыши
-/// (onmousedown.inc:494) — то есть на клиенте, у нас тоже.
-#[allow(clippy::too_many_arguments)] // диспетчер ПКМ: весь контекст клика
+/// ПКМ без сцены: известные попадания мешей и коробки из снимка.
+/// В интерактивном вводе ScenePicks передаёт все попадания в тот же WorldPick.
+#[allow(clippy::too_many_arguments)]
 pub fn rmb_world_command(
     sel: &[UnitId],
     units: &[UnitView],
@@ -568,60 +566,37 @@ pub fn rmb_world_command(
     mesh_building: Option<sim::BuildingId>,
 ) -> Option<Command> {
     let at = (ray.ground.0, ray.ground.2);
-    if sel.is_empty() {
-        return None;
+    if sel.is_empty() || attack_mod {
+        return ground_move(sel, at, attack_mod);
     }
-    if !attack_mod {
-        // ОДИН объект под курсором на весь разбор — как `goHnd`
-        // (`onmousedown.inc:686`). Тот же [`hover_target`] считает и курсор
-        // ([`crate::cursors`]), поэтому «курсор обещал одно, ПКМ сделал
-        // другое» невозможно по построению.
-        if let Some(target) = board_target(sel, units, side, ray, fow) {
-            return Some(Command::Board {
-                units: sel.to_vec(),
-                target,
-            });
-        }
-        let hover = hover_target(nodes, buildings, mesh_node, mesh_building, ray, fow);
-        if let Some((target, action)) = peasant_action(buildings, hover, side) {
-            // _unit_UnitsCanBuild (unit.script:10164–10177) требует крестьянина.
-            // Кого из группы впустить, определяет ядро (player.script:1253–1326).
-            if selection_has_peasant(sel, units, peasants) {
-                let units = sel.to_vec();
-                return Some(match action {
-                    PeasantAction::Build => Command::Build { units, target },
-                    PeasantAction::Repair => Command::Repair { units, target },
-                    PeasantAction::GoInside => Command::GoInside { units, target },
-                });
-            }
-        }
-        if let Some(node) = hover.node {
-            return Some(Command::Gather {
-                units: sel.to_vec(),
-                node,
-            });
-        }
-        if let Some(target) = attack_target(units, buildings, teams, side, ray, fow) {
-            if selection_can_attack(sel, units, buildings, target, kill) {
-                return Some(Command::Attack {
-                    units: sel.to_vec(),
-                    target,
-                });
-            }
-            // Ранить не можем (пушка врага, `iron` против `body`-kmask) — у
-            // оригинала `move` остаётся `true` и уходит ОБЫЧНЫЙ приказ
-            // движения в точку клика (onmousedown.inc:494, 544). Не
-            // attack-move: `gbool_gui_goinattackmode` эта ветка не трогает.
-            // Подойдя, юниты заберут цель захватом (`sim::capture`).
-            return Some(Command::Move {
-                units: sel.to_vec(),
-                goal: to_v2(at),
-                attack: false,
-                dir: V2::ZERO,
-            });
+    let mut pick = WorldPick::new(
+        sel,
+        units,
+        buildings,
+        nodes,
+        teams,
+        side,
+        ray,
+        fow,
+        kill,
+        peasants,
+        &[],
+        &[],
+    );
+    pick.units(|_, _| 0.);
+    for b in buildings {
+        if mesh_building == Some(b.id) || b.pick_box.is_some_and(|box_| box_.hits(ray, (b.x, b.y)))
+        {
+            pick.building(b.id, 0.);
         }
     }
-    rmb_command(sel, units, teams, side, ray, attack_mod, fow)
+    if let Some(id) = mesh_node {
+        pick.node(id, 0.);
+    }
+    let target = pick.finish();
+    target
+        .command(sel, buildings, side)
+        .or_else(|| ground_move(sel, at, false))
 }
 
 /// Есть ли в выделении хоть один КРЕСТЬЯНИН (`usage = gc_obj_usage_peasant`).
@@ -2288,14 +2263,17 @@ mod tests {
         KillTable {
             units: vec![
                 crate::logic::KillMasks {
+                    priest: false,
                     kill: foot,
                     mmask: mmask(MATERIAL_BODY),
                 },
                 crate::logic::KillMasks {
+                    priest: false,
                     kill: gun,
                     mmask: mmask(MATERIAL_IRON),
                 },
                 crate::logic::KillMasks {
+                    priest: false,
                     kill: foot,
                     mmask: mmask(MATERIAL_BODY),
                 },
@@ -2303,6 +2281,56 @@ mod tests {
             // Здание — камень (`building`), пехотным `cankill` не берётся.
             buildings: vec![mmask(MATERIAL_BUILDING)],
         }
+    }
+
+    #[test]
+    fn attack_input_ranks_by_xy_and_preserves_ties_and_los() {
+        struct Fog(bool);
+        impl PickVisibility for Fog {
+            fn los(&self, x: f32, _: f32) -> bool {
+                !self.0 || x < 10.15
+            }
+            fn shows(&self, _: u8, _: f32, _: f32) -> bool {
+                true
+            }
+        }
+        let mut units = [
+            uv(0, 0, 1., 1.),
+            uv(1, 0, 10.05, 10.8),
+            uv(2, 1, 10.2, 10.1),
+        ];
+        units[1].pick_box.max.2 = 1.;
+        units[1].pick_box.min.2 = -1.;
+        let ray = pick::Ray::vertical((10., 10.));
+        let kill = masks();
+        let select = [id(0)];
+        let choose = |units: &[UnitView], fog: &Fog| {
+            let mut best = WorldPick::new(
+                &select,
+                units,
+                &[],
+                &[],
+                &[0, 1],
+                0,
+                ray,
+                fog,
+                &kill,
+                &[],
+                &[],
+                &[],
+            );
+            best.units(|_, _| 0.);
+            best.finish().attack()
+        };
+        assert_eq!(choose(&units, &Fog(false)), Some(Target::Unit(id(2))));
+        assert_eq!(choose(&units, &Fog(true)), None);
+        units[2].class = 1;
+        assert_eq!(choose(&units, &Fog(false)), None);
+        units[1].owner = 1;
+        units[2].class = 0;
+        assert_eq!(choose(&units, &Fog(false)), Some(Target::Unit(id(1))));
+        units[2].x = units[1].x;
+        assert_eq!(choose(&units, &Fog(false)), Some(Target::Unit(id(1))));
     }
 
     /// ПКМ по СВОЕМУ недострою — присоединиться к стройке.
@@ -2365,7 +2393,7 @@ mod tests {
     #[test]
     fn rmb_on_resource_is_gather() {
         let units = [uv(0, 0, 0.0, 0.0)];
-        let nodes = [nv(3, 1, 20.0, 20.0), nv(4, 3, 30.0, 30.0)];
+        let nodes = [nv(0, 1, 20.0, 20.0), nv(1, 3, 30.0, 30.0)];
         let cmd = rmb(
             &[id(0)],
             &units,
@@ -2379,7 +2407,7 @@ mod tests {
         match cmd {
             Command::Gather { units: u, node } => {
                 assert_eq!(u, vec![id(0)]);
-                assert_eq!(node.index, 3);
+                assert_eq!(node.index, 0);
             }
             other => panic!("ожидался Gather, получено {other:?}"),
         }
@@ -2513,6 +2541,9 @@ mod tests {
         let ray = pick::Ray::vertical(at);
         let teams = [1, 2, 1];
         let mut units = [uv(0, 1, 11.9, 10.0), uv(1, 0, 12.05, 10.0)];
+        // Орудие вне маски пехоты. Видимый свой юнит выигрывает до
+        // проверки LOS, поэтому цель обнуляется без поиска второго.
+        units[0].class = 1;
         let mut buildings = [bv(0, 0, true, 12.05, 10.0), bv(1, 1, true, 11.9, 10.0)];
         assert_eq!(
             attack_target(&units[..1], &[], &teams, 0, ray, &fow),
@@ -2544,12 +2575,12 @@ mod tests {
                     ray,
                     false,
                     &fow,
-                    &KillTable::default(),
+                    &masks(),
                     &[],
                     None,
                     None
                 ),
-                Some(Command::Move { attack, .. }) if attack == (owner == 0)
+                Some(Command::Move { attack: false, .. })
             ));
         }
         let nodes = [nv(0, 1, 11.9, 10.0), nv(1, 1, 12.05, 10.0)];
@@ -2614,6 +2645,35 @@ mod tests {
         let tree = [nv(7, sim::economy::RES_WOOD, 20.0, 20.0)];
         assert!(node_under(&tree, (20.9, 20.0), &open).is_none());
         assert!(node_under(&tree, (20.5, 20.0), &open).is_some());
+    }
+
+    #[test]
+    fn attack_input_requires_a_non_priest_or_squad_representative() {
+        let mut kill = masks();
+        kill.units[0].priest = true;
+        let mut units = [uv(0, 0, 0., 0.), uv(1, 1, 2., 0.)];
+        let target = Target::Unit(id(1));
+        assert!(!selection_can_attack(&[id(0)], &units, &[], target, &kill));
+        units[0].squad = Some(0);
+        let squad = crate::logic::SquadView {
+            alive: true,
+            owner: 0,
+            formation: 0,
+            dir: (0., 1.),
+            grid: vec![Some(id(0))],
+            officer: None,
+            drummer: None,
+            need_rebuild: false,
+            representative: Some(id(0)),
+        };
+        assert!(selection_can_attack_with_squads(
+            &[id(0)],
+            &units,
+            &[],
+            target,
+            &kill,
+            &[squad]
+        ));
     }
 
     /// ПКМ по вражескому ЮНИТУ и по вражескому ЗДАНИЮ — приказ атаки по цели

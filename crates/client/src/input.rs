@@ -1945,24 +1945,8 @@ pub fn orders_system(
         let at = (ray.ground.0, ray.ground.2);
         // Атака по цели выдаётся ПРЯМО НА НАЖАТИИ, кисть при этом не
         // стартует (onmousedown.inc:494-499).
-        let pick = picks.along(ray, &fow.fow, &game.buildings, |owner, x, y| {
-            fow.shows(owner, x, y)
-        });
-        if let Some(target) =
-            crate::cursors::attack_target(&game, side, ray, &fow, &pick).filter(|t| {
-                // Ранить цель нечем — приказа атаки не будет вовсе
-                // (`_unit_SelectedUnitsCanAttack`, onmousedown.inc:494): ПКМ
-                // уходит в общую ветку ниже и станет обычным Move. Так игрок
-                // ведёт пехоту ЗАХВАТЫВАТЬ вражескую пушку.
-                orders::selection_can_attack(
-                    &selected,
-                    &game.units,
-                    &game.buildings,
-                    *t,
-                    &game.kill,
-                )
-            })
-        {
+        let target = picks.target(&game, &selected, side, ray, &fow);
+        if let Some(target) = target.attack() {
             let cmd = Command::Attack {
                 units: selected.clone(),
                 target,
@@ -2002,19 +1986,13 @@ pub fn orders_system(
         for name in client::logic::soundcat::formation_sounds(units) {
             uisnd.play(name);
         }
-        let use_stretch_radius = !modes.attack
-            && orders::board_target(&selected, &game.units, side, ray, &*fow).is_some()
-            || orders::selection_has_peasant(&selected, &game.units, &game.peasants) && {
-                let hover = orders::hover_target(
-                    &game.nodes,
-                    &game.buildings,
-                    pick.node(),
-                    pick.building(),
-                    ray,
-                    &*fow,
-                );
+        let use_stretch_radius = match target {
+            orders::WorldTarget::Board(_) => !modes.attack,
+            orders::WorldTarget::Work(hover) => {
                 orders::begin_peasant_gesture(&game.buildings, hover, side, &mut modes.attack)
-            };
+            }
+            _ => false,
+        };
         brush.start(crate::order_feedback::Press {
             at,
             ray,
@@ -2037,7 +2015,7 @@ pub fn orders_system(
         return;
     };
     let release_at = (release.ground.0, release.ground.2);
-    let stretched = client::logic::order_feedback::dragged(at, release_at);
+    let stretched = client::logic::order_feedback::dragged_xyz(press.ray.ground, release.ground);
     let cmd = orders::release_brush(
         &selected,
         at,
@@ -2045,28 +2023,10 @@ pub fn orders_system(
         press.use_stretch_radius,
         stretched,
         || {
-            // Цель ПКМ ищется ТЕМ ЖЕ лучом, что и цель курсора: сперва меши сцены
-            // (`GameObjectRayCastMouseRay`), и только если луч не взял ничего —
-            // круг по точке на земле. Иначе приказ видел бы дерево ЗА зданием,
-            // тогда как курсор видит здание (точка на земле для мыши на крыше
-            // лежит в 1.6·h тайла за ним).
-            let pick = picks.along(release, &fow.fow, &game.buildings, |owner, x, y| {
-                fow.shows(owner, x, y)
-            });
-            orders::rmb_world_command(
+            picks.target(&game, &selected, side, release, &fow).command(
                 &selected,
-                &game.units,
                 &game.buildings,
-                &game.nodes,
-                &game.teams,
                 side,
-                release,
-                false,
-                &*fow,
-                &game.kill,
-                &game.peasants,
-                pick.node(),
-                pick.building(),
             )
         },
     );
