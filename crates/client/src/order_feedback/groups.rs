@@ -3,6 +3,7 @@
 //! Расчёт общий для отрисовки и отпускания ПКМ (order-feedback.md §10).
 
 use super::{ofb, Press, Shape, MARK_DIAMETER, MAX_SLOTS};
+use crate::game::Game;
 use bevy::math::Vec2;
 use client::logic::{orders, SquadView, UnitView};
 use sim::{Command, Fx, UnitId, V2};
@@ -22,24 +23,55 @@ struct Group<'a> {
     dir: Vec2,
 }
 
-fn live(units: &[UnitView], id: UnitId) -> Option<&UnitView> {
-    units
-        .get(id.index as usize)
-        .filter(|u| u.alive && u.id == id)
+/// Координаты кисти до визуального продолжения шага. Обращаемся только
+/// к выбранным слотам и участникам маски, без копии всей армии.
+#[derive(Clone, Copy)]
+pub(crate) struct BrushUnits<'a> {
+    units: &'a [UnitView],
+    game: Option<&'a Game>,
+}
+
+impl<'a> From<&'a Game> for BrushUnits<'a> {
+    fn from(game: &'a Game) -> Self {
+        Self {
+            units: &game.units,
+            game: Some(game),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<&'a Vec<UnitView>> for BrushUnits<'a> {
+    fn from(units: &'a Vec<UnitView>) -> Self {
+        Self { units, game: None }
+    }
+}
+
+impl BrushUnits<'_> {
+    fn live(self, id: UnitId) -> Option<UnitView> {
+        let mut unit = *self
+            .units
+            .get(id.index as usize)
+            .filter(|u| u.alive && u.id == id)?;
+        if let Some(game) = self.game {
+            (unit.x, unit.y) = game.interp.unpredicted(&unit, game.alpha);
+        }
+        Some(unit)
+    }
 }
 
 impl Press {
     fn groups<'a>(
         self,
         selected: &[UnitId],
-        units: &[UnitView],
+        units: BrushUnits<'_>,
         squads: &'a [SquadView],
         cursor: Point,
     ) -> Vec<Group<'a>> {
         let mut by_squad = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for &id in selected {
-            let Some(u) = live(units, id) else { continue };
+            let Some(u) = units.live(id) else { continue };
             if !seen.insert(id) {
                 continue;
             }
@@ -103,13 +135,14 @@ impl Press {
         groups
     }
 
-    pub(super) fn shapes(
+    pub(super) fn shapes<'a>(
         self,
         selected: &[UnitId],
-        units: &[UnitView],
+        units: impl Into<BrushUnits<'a>>,
         squads: &[SquadView],
         cursor: Point,
     ) -> Vec<Shape> {
+        let units = units.into();
         let mut remaining = MAX_SLOTS;
         self.groups(selected, units, squads, cursor)
             .into_iter()
@@ -117,7 +150,7 @@ impl Press {
                 let center = g.goal.into();
                 let dir = g.dir.into();
                 let mut grid = if let Some(s) = g.squad {
-                    ofb::squad_grid(s, center, dir, |id| live(units, id).map(|u| (u.x, u.y)))
+                    ofb::squad_grid(s, center, dir, |id| units.live(id).map(|u| (u.x, u.y)))
                 } else {
                     ofb::loose_grid(g.members.len())
                 };
@@ -139,10 +172,10 @@ impl Press {
 
     /// Ветка ПКМ по объекту возвращает ровно одну исходную команду.
     /// Shift применяется после разбиения, ко всем группам.
-    pub(crate) fn commands(
+    pub(crate) fn commands<'a>(
         self,
         mut cmd: Command,
-        units: &[UnitView],
+        units: impl Into<BrushUnits<'a>>,
         squads: &[SquadView],
         cursor: Point,
         shift: bool,
@@ -157,7 +190,7 @@ impl Press {
         else {
             return vec![wrap(cmd)];
         };
-        let groups = self.groups(selected, units, squads, cursor);
+        let groups = self.groups(selected, units.into(), squads, cursor);
         let fixed = |p: Vec2| V2::new(Fx::from_num(p.x), Fx::from_num(p.y));
         if let [single] = groups.as_slice() {
             // Сохраняем цель и порядок исходного выделения. Нулевой dir
@@ -311,3 +344,56 @@ fn rows(groups: &mut [Group], front: Vec2, mut target: Vec2, dir: Vec2) {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn pacing_brush_uses_confirmed_center_for_preview_and_release() {
+    use sim::{scenario, Map, World};
+    let mut world = World::new(17, Map::open(64, 64), scenario::m1_classes());
+    let id = world.spawn(0, 0, Map::tile_center(8, 8));
+    world.spawn(1, 0, Map::tile_center(40, 40));
+    world.start_match(&[0, 1]);
+    let order = Command::Move {
+        units: vec![id],
+        goal: Map::tile_center(40, 8),
+        attack: false,
+        dir: V2::new(Fx::ONE, Fx::ZERO),
+    };
+    world.step(&[order]);
+    let mut game = Game::new();
+    game.alpha = 1.0;
+    game.units = client::logic::view_units(&world);
+    game.units[0].walking = true;
+    game.units[0].x = 8.1;
+    game.interp.resync(game.units.clone());
+    game.units[0].x = 8.5;
+    game.interp.push_paced(game.units.clone(), Some(&world));
+    let at = (9.3, 8.5);
+    let press = Press {
+        at,
+        ray: client::logic::pick::Ray::vertical(at),
+        map_size: (64.0, 64.0),
+        use_stretch_radius: false,
+        attack: false,
+        dir_lock: false,
+        locked_front: None,
+    };
+    let cmd = Command::Move {
+        units: vec![id],
+        goal: V2::new(Fx::from_num(at.0), Fx::from_num(at.1)),
+        attack: false,
+        dir: V2::new(Fx::ZERO, Fx::ZERO),
+    };
+    let preview = |g: &Game| press.shapes(&[id], g, &[], at)[0].prev.dir;
+    let issue = |g: &Game| press.commands(cmd.clone(), g, &[], at, false);
+    let expected = issue(&game);
+    assert_eq!(preview(&game), (1.0, 0.0));
+    assert!(
+        matches!(&expected[..], [Command::Move { dir, .. }] if *dir == V2::new(Fx::ONE, Fx::ZERO))
+    );
+    game.interp
+        .continue_walk(Some(&world), None, Some(0), 3.0, 1.0, 0.4);
+    game.units[0].x = game.interp.pos(0, 1.0).unwrap().0;
+    assert!(game.units[0].x > at.0);
+    assert_eq!(preview(&game), (1.0, 0.0));
+    assert_eq!(issue(&game), expected);
+}

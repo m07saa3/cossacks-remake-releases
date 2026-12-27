@@ -4,10 +4,13 @@ use net::{ClientSession, HostMsg, HostSession};
 use sim::{snapshot::state_hash, Command, Map};
 use std::time::{Duration, Instant};
 
+mod udp;
+
 struct Match {
     app: App,
     session: ClientSession,
     host: HostSession,
+    peer: net::PeerId,
     pending: Vec<HostMsg>,
     scout: sim::UnitId,
 }
@@ -47,6 +50,10 @@ impl Match {
     fn with_world(world: sim::World, scout: sim::UnitId, side: u8, rate: u32) -> Self {
         let mut host = HostSession::new(world, vec![], default());
         host.enable_lan_migration(rate, 0);
+        Self::with_host(host, scout, side, rate)
+    }
+
+    fn with_host(mut host: HostSession, scout: sim::UnitId, side: u8, rate: u32) -> Self {
         let mut session = Self::connect(&mut host, side);
         host.advance(0);
         for (_, msg) in host.drain_outbox() {
@@ -89,6 +96,7 @@ impl Match {
             app,
             session,
             host,
+            peer: 1,
             pending: vec![],
             scout,
         }
@@ -106,7 +114,7 @@ impl Match {
         let commands = self.net().sim.take_test_commands();
         self.session.send_commands(commands);
         for msg in self.session.drain_outbox() {
-            self.host.on_msg(1, msg);
+            self.host.on_msg(self.peer, msg);
         }
     }
 
@@ -265,6 +273,120 @@ fn pacing_solo_group_motion() {
 }
 
 #[test]
+fn pacing_command_response() {
+    for side in [0, 1] {
+        for rate in [14, 20, 28] {
+            let mut m = Match::new(side, rate);
+            let mut first_move = None;
+            let mut first_stop = None;
+            let mut last = m.game().units[0].x;
+            for frame in 1..=180 {
+                if frame == 121 {
+                    m.net().send_commands(vec![Command::Stop {
+                        units: vec![m.scout],
+                    }]);
+                    m.transfer();
+                }
+                let now = Duration::from_secs_f64(frame as f64 / 60.0);
+                let dt = now - Duration::from_secs_f64((frame - 1) as f64 / 60.0);
+                m.frame(dt, frame * u64::from(rate) / 60, true);
+                let x = m.game().interp.pos(0, m.game().alpha).unwrap().0;
+                if x > last {
+                    first_move.get_or_insert(frame);
+                } else if frame > 120 {
+                    first_stop.get_or_insert(frame - 120);
+                }
+                last = x;
+            }
+            let first_move = first_move.unwrap();
+            let first_stop = first_stop.unwrap();
+            println!("{rate}/60 side={side} move={first_move} stop={first_stop} frames");
+            assert!(first_move <= 6 && first_stop <= 9);
+            if rate == 28 {
+                assert!(first_move <= 4 && first_stop <= 6);
+            }
+            assert_eq!(m.host.replay().commands.len(), 2);
+            for _ in 0..8 {
+                m.frame(Duration::from_millis(17), 3 * u64::from(rate), true);
+            }
+            assert_eq!(
+                state_hash(m.host.world()),
+                state_hash(m.session.world().unwrap())
+            );
+        }
+    }
+}
+
+#[test]
+fn pacing_stop_during_first_gap() {
+    for side in [0, 1] {
+        for rate in [14, 20, 28] {
+            let mut m = Match::new(side, rate);
+            let stop = Command::Stop {
+                units: vec![m.scout],
+            };
+            let mut assigned = 0;
+            let mut applied = None;
+            let mut visible = None;
+            let mut stopped = None;
+            for frame in 1..=240 {
+                let now = Duration::from_secs_f64(frame as f64 / 60.0);
+                let dt = now - Duration::from_secs_f64((frame - 1) as f64 / 60.0);
+                if frame == 124 {
+                    assert!(!m.pending.is_empty());
+                    assigned = m.host.world().tick;
+                    m.net().send_commands(vec![stop.clone()]);
+                    m.transfer();
+                }
+                m.frame(
+                    dt,
+                    frame * u64::from(rate) / 60,
+                    !(120..129).contains(&frame),
+                );
+                if frame < 124 {
+                    continue;
+                }
+                if m.host.world().tick > assigned && stopped.is_none() {
+                    assert!(frame < 129);
+                    assert_eq!(m.host.replay().commands[1], (assigned, stop.clone()));
+                    let unit = m.host.world().unit(m.scout).unwrap();
+                    assert!(matches!(unit.order, sim::Order::Idle));
+                    stopped = Some(unit.pos);
+                }
+                let world = m.session.world().unwrap();
+                if world.tick > assigned {
+                    applied.get_or_insert(frame - 124 + 1);
+                    let unit = world.unit(m.scout).unwrap();
+                    assert!(matches!(unit.order, sim::Order::Idle));
+                    assert_eq!(unit.pos, stopped.unwrap());
+                }
+                let game = m.game();
+                if game.craters.display_tick() > assigned {
+                    let x = game.interp.pos(0, game.alpha).unwrap().0;
+                    if (x - stopped.unwrap().x.to_num::<f32>()).abs() < 0.0001 {
+                        visible.get_or_insert(frame - 124 + 1);
+                    }
+                }
+            }
+            for _ in 0..60 {
+                m.frame(Duration::from_millis(17), 4 * u64::from(rate), true);
+            }
+            let replay = m.host.replay();
+            assert_eq!(replay.commands.len(), 2);
+            assert!(matches!(replay.commands[0].1, Command::Move { .. }));
+            assert_eq!(replay.commands[1], (assigned, stop));
+            let hash = state_hash(m.host.world());
+            assert_eq!(state_hash(m.session.world().unwrap()), hash);
+            assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+            assert!(m.game().tickbuf.is_empty());
+            let (applied, visible) = (applied.unwrap(), visible.unwrap());
+            assert!(applied >= 6 && visible >= applied);
+            println!("gap stop {rate}/60 side={side} tick={assigned} applied={applied} visible={visible} frames hash={hash:016x}");
+        }
+    }
+}
+
+#[test]
 fn pacing_reset_disconnect_pause_and_first_resync() {
     let mut m = Match::new(0, 28);
     for frame in 1..=60 {
@@ -386,6 +508,240 @@ fn pacing_resync_and_host_replacement_drop_buffered_snapshots() {
                 state_hash(m.host.world())
             );
             println!("side={side} replace_host={replace_host} buffered={buffered} alpha={alpha:.3} snapshot={head} deaths={deaths}");
+        }
+    }
+}
+
+/// Подтверждаем локальный слот через тот же loopback, что и в LAN.
+/// После регистрации доставляем сообщения в памяти с контролируемым временем.
+fn register_local(host: &mut HostSession) -> net::PeerId {
+    use net::{udp::LocalHostLink, Transport, TransportEvent};
+    let mut server = net::UdpServerTransport::bind(0, false).unwrap();
+    let link = LocalHostLink::default();
+    let mut local =
+        net::UdpClientTransport::connect_with_host(server.local_addr(), Some(&link)).unwrap();
+    let start = Instant::now();
+    loop {
+        local.poll();
+        local.flush();
+        for event in server.poll() {
+            if let TransportEvent::Connected(peer) = event {
+                link.on_connect(host, &server, peer);
+                return peer;
+            }
+        }
+        server.flush();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn pacing_rejoin_and_transfer_journal() {
+    for successor in [false, true] {
+        check_rejoin_and_transfer(successor, 60, false);
+    }
+}
+
+#[test]
+fn pacing_motion_after_rejoin_and_transfer() {
+    for successor in [false, true] {
+        for fps in [20, 60, 120] {
+            check_rejoin_and_transfer(successor, fps, true);
+        }
+    }
+}
+
+fn check_rejoin_and_transfer(successor: bool, fps: u64, motion: bool) {
+    for rate in [14, 20, 28] {
+        let mut replay = sim::scenario::battle(1, 900, 83);
+        if motion {
+            replay.map = Map::open(256, 32);
+            replay.classes[0].usage = sim::class::USAGE_PEASANT;
+            replay.classes[0].speed = sim::Fx::from_num(8);
+            replay.classes[0].weapon = None;
+            replay.commands.truncate(2);
+            for index in 0..2 {
+                replay.commands.push((
+                    1,
+                    Command::Move {
+                        units: vec![sim::UnitId {
+                            index,
+                            generation: 0,
+                        }],
+                        goal: Map::tile_center(230, 8),
+                        attack: false,
+                        dir: sim::V2::new(sim::Fx::ONE, sim::Fx::ZERO),
+                    },
+                ));
+            }
+        }
+        let mut host = HostSession::new_with_start_map(
+            replay.world(),
+            replay.commands,
+            net::HostConfig {
+                seed: replay.seed,
+                ..default()
+            },
+            replay.map,
+        );
+        host.enable_lan_migration(rate, 900);
+        host.set_session_id(1);
+        host.on_connect(2);
+        host.on_msg(
+            2,
+            net::ClientMsg::Hello {
+                session: None,
+                proto: net::PROTO_VERSION,
+                replay_version: sim::replay::REPLAY_VERSION,
+                name: "owner".into(),
+                side_hint: Some(0),
+            },
+        );
+        host.drain_outbox();
+        let mut m = Match::with_host(
+            host,
+            sim::UnitId {
+                index: 1,
+                generation: 0,
+            },
+            1,
+            rate,
+        );
+        let dt = Duration::from_secs_f64(1.0 / 60.0);
+        for frame in 1..=120 {
+            m.frame(dt, frame * u64::from(rate) / 60, true);
+        }
+        for promote in [false, true] {
+            let before = m.game().world_time;
+            let old_head = m.host.world().tick;
+            m.host.on_disconnect(1);
+            m.session.on_disconnected();
+            let sim = m.net().sim.clone();
+            sim.test_frame(&mut m.session);
+            m.draw(dt);
+            assert!(!m.game().pacer.network_active());
+            assert!(m.game().tickbuf.is_empty());
+            assert_eq!(m.game().world_time, before);
+            if promote {
+                let recovery = m.session.prepare_migration().unwrap();
+                assert_eq!(recovery.tick(), old_head);
+                let restored = recovery.into_host();
+                assert_eq!(restored.replay().commands, m.host.replay().commands);
+                assert_eq!(state_hash(restored.world()), state_hash(m.host.world()));
+                m.host = restored;
+                m.host.set_session_id(2);
+                if successor {
+                    m.peer = register_local(&mut m.host);
+                    m.session = ClientSession::new("test", None);
+                } else {
+                    m.session = ClientSession::new("owner", Some(0));
+                    m.host.on_connect(1);
+                }
+                m.session.on_connected();
+                m.transfer();
+            } else {
+                for tick in old_head..old_head + 10 {
+                    m.host.advance(tick * 50);
+                    m.host.drain_outbox();
+                }
+                m.host.on_connect(1);
+                m.session.on_connected();
+                m.transfer();
+            }
+            for (_, msg) in m.host.drain_outbox() {
+                m.session.on_msg(msg);
+            }
+            m.session.poll(0);
+            assert_eq!(m.session.state(), ClientState::Live);
+            assert_eq!(m.session.side(), Some(u8::from(!promote || successor)));
+            sim.test_publish(&mut m.session, true);
+            m.draw(dt);
+            let head = m.host.world().tick;
+            assert_eq!(m.game().world_time, before);
+            assert_eq!(m.game().craters.display_tick(), head);
+            assert_eq!(m.game().alpha, 1.0);
+            assert_eq!(
+                state_hash(m.host.world()),
+                state_hash(m.session.world().unwrap())
+            );
+            let mut first = None;
+            let mut longest = 0;
+            let mut gap = 0;
+            let mut max_step = 0.0_f32;
+            let start = if promote { 0 } else { head - 1 };
+            let dt = Duration::from_secs_f64(1.0 / fps as f64);
+            let slot = m.session.side().unwrap() as usize;
+            let mut last = m.game().units[slot].x;
+            let mut min_speed = f32::INFINITY;
+            let mut max_speed = 0.0_f32;
+            let mut max_change = 0.0_f32;
+            let mut previous_speed: Option<f32> = None;
+            let mut peak_queue = 0;
+            for frame in 1..=2 * fps {
+                let tick = frame * u64::from(rate) / fps;
+                let previous = m.game().world_time;
+                let hold = motion && frame >= fps && frame * 1000 < 1150 * fps;
+                m.frame(dt, start + tick, !hold);
+                if motion {
+                    let game = m.game();
+                    let x = game.units[slot].x;
+                    assert_eq!(game.interp.pos(slot, game.alpha).unwrap().0, x);
+                    let speed = (x - last) / (0.4 * rate as f32 / fps as f32);
+                    last = x;
+                    if frame > fps / 2 {
+                        min_speed = min_speed.min(speed);
+                        max_speed = max_speed.max(speed);
+                        if let Some(prev) = previous_speed {
+                            max_change = max_change.max((speed - prev).abs());
+                        }
+                        previous_speed = Some(speed);
+                    }
+                    peak_queue = peak_queue.max(game.tickbuf.len());
+                }
+                let step = (m.game().world_time - previous).as_secs_f32() * 20.0;
+                max_step = max_step.max(step);
+                if step > 0.0 {
+                    first.get_or_insert(frame);
+                    gap = 0;
+                } else {
+                    assert!(first.is_none());
+                    gap += 1;
+                    longest = longest.max(gap);
+                }
+            }
+            let first = first.unwrap();
+            // Первый вызов advance задаёт эпоху восстановленного хоста.
+            // Помимо батча нужен полный бюджет. Например, шесть кадров
+            // по 8 333 333 нс при 20 TPS ещё не дают 50 мс.
+            let first_batch = fps.div_ceil(u64::from(rate)) + u64::from(promote);
+            let frame = dt * rate / sim::TICK_RATE;
+            let first_budget = Duration::from_millis(50)
+                .as_nanos()
+                .div_ceil(frame.as_nanos());
+            let deadline = first_batch.max(first_budget as u64) + 1;
+            assert!(
+                first <= deadline,
+                "{rate}/{fps} promote={promote} first={first}"
+            );
+            assert!(longest < first && max_step <= 1.2 * rate as f32 / fps as f32);
+            if motion {
+                println!("motion {rate}/{fps} promote={promote} successor={successor} speed={min_speed:.3}..{max_speed:.3} change={max_change:.3} q={peak_queue}");
+                assert!(min_speed >= 0.5 && max_speed <= 1.2 && max_change <= 0.25);
+                assert!(peak_queue <= logic::pacing::NETWORK_BUFFER);
+            }
+            for _ in 0..fps {
+                m.frame(dt, start + 2 * u64::from(rate), true);
+            }
+            assert!(m.game().tickbuf.is_empty());
+            assert_eq!(
+                state_hash(m.host.world()),
+                state_hash(m.session.world().unwrap())
+            );
+            println!(
+                "rate={rate} promote={promote} successor={successor} {old_head}→{head} first={first} longest={longest} frames step={max_step:.3} hash={:016x}",
+                state_hash(m.host.world())
+            );
         }
     }
 }
@@ -638,6 +994,46 @@ fn pacing_long_frame_delivers_strike_and_impact_once() {
 }
 
 #[test]
+fn pacing_closing_without_new_tick_clears_walk() {
+    let mut m = Match::new(0, 28);
+    let dt = Duration::from_millis(17);
+    for frame in 1..=60 {
+        m.frame(dt, frame * 28 / 60, true);
+    }
+    for _ in 0..8 {
+        m.frame(dt, 28, false);
+    }
+    let tick = m.host.world().tick;
+    let hash = state_hash(m.host.world());
+    let game = m.game();
+    assert!(game.tickbuf.is_empty());
+    assert_eq!(game.craters.display_tick(), tick);
+    let confirmed = (game.interp.curr[0].x, game.interp.curr[0].y);
+    assert!(game.units[0].x > confirmed.0);
+    assert!(game.interp.curr[0].walking);
+    let sim = m.net().sim.clone();
+    sim.test_close(
+        &mut m.session,
+        HostMsg::Closing {
+            tick,
+            hash,
+            replay: false,
+        },
+    );
+    for dt in [Duration::ZERO, dt] {
+        m.draw(dt);
+        let game = m.game();
+        assert!(m.net().closed());
+        assert_eq!(game.alpha, 1.0);
+        assert_eq!(game.interp.pos(0, game.alpha), Some(confirmed));
+        assert_eq!((game.units[0].x, game.units[0].y), confirmed);
+        assert_eq!(game.craters.display_tick(), tick);
+        assert_eq!(state_hash(m.net().world().unwrap()), hash);
+        assert!(game.cues.is_empty());
+    }
+}
+
+#[test]
 fn pacing_closing_delivers_all_ticks_and_death_once() {
     let mut m = Match::new(0, 20);
     for frame in 1..=60 {
@@ -840,6 +1236,7 @@ struct Sample {
     stop: f32,
     max_step: f32,
     max_change: f32,
+    min_speed: f32,
     speed: f32,
     delay: Vec<f32>,
     max_queue: usize,
@@ -855,7 +1252,10 @@ struct Sample {
 // новые тики от этого снимка, а сценарий низкого FPS задаёт полную голову.
 fn run(side: u8, rate: u32, fps: u32, gap: u32, repeat: bool, start_tick: u32) -> Sample {
     let mut m = Match::new(side, rate);
-    let mut sample = Sample::default();
+    let mut sample = Sample {
+        min_speed: f32::INFINITY,
+        ..default()
+    };
     let mut last = m.game().units[0].x;
     let mut phase = 0.0;
     let mut time = Duration::ZERO;
@@ -889,6 +1289,7 @@ fn run(side: u8, rate: u32, fps: u32, gap: u32, repeat: bool, start_tick: u32) -
         assert!(step >= -0.0001);
         if ms >= 1000 {
             let speed = step / (dt.as_secs_f32() * rate as f32);
+            sample.min_speed = sample.min_speed.min(speed);
             if step < 0.0001 {
                 sample.stops += 1;
                 sample.stop += dt.as_secs_f32() * 1000.0;
@@ -969,30 +1370,69 @@ fn pacing_low_fps_recovers_during_live_delivery() {
                     assert!(s.end_queue <= 4 && s.end_lag <= 6.0);
                 }
                 assert!(s.missed == 0 && s.walk_error < 0.005);
+                assert_eq!(s.stops, 0);
             }
         }
     }
 }
 
 #[test]
+fn pacing_changes_frame_rate_without_reversing_motion() {
+    let mut m = Match::new(1, 28);
+    let mut tick = 0;
+    let mut last = m.game().units[0].x;
+    for fps in [60, 14, 8, 60] {
+        for frame in 1..=fps * 2 {
+            let dt = Duration::from_secs_f64(1.0 / fps as f64);
+            m.frame(dt, tick + frame * 28 / fps, true);
+            let game = m.game();
+            let x = game.interp.pos(0, game.alpha).unwrap().0;
+            assert!(x >= last && (x - last) / 0.4 <= 4.001);
+            if tick > 0 {
+                assert!(x > last, "{fps} FPS frame {frame}");
+            }
+            assert!(game.tickbuf.len() <= logic::pacing::NETWORK_BUFFER);
+            last = x;
+        }
+        tick += 56;
+    }
+    for _ in 0..60 {
+        m.frame(Duration::from_millis(17), tick, true);
+    }
+    assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+    assert_eq!(
+        state_hash(m.session.world().unwrap()),
+        state_hash(m.host.world())
+    );
+}
+
+#[test]
 fn pacing_matrix() {
     for rate in [14, 20, 28] {
         for fps in [20, 60, 120] {
-            for (side, gap, repeat) in [(0, 0, false), (0, 130, false), (1, 150, true)] {
-                let s = run(side, rate, fps, gap, repeat, 1);
-                assert_eq!(s.missed, 0);
-                assert!(s.walk_error < 0.005);
-                assert!(s.max_queue <= logic::pacing::NETWORK_BUFFER);
-                assert!(s.max_step <= 1.2 * rate as f32 / fps as f32);
-                if gap == 0 {
-                    assert_eq!(s.stops, 0);
-                    assert!(s.max_change < 0.05);
-                } else {
-                    assert!(s.longest < gap as f32);
-                    assert!(s.stops as f32 * 1000.0 / fps as f32 <= s.longest + 0.1);
+            for side in [0, 1] {
+                for (gap, repeat) in [
+                    (0, false),
+                    (130, false),
+                    (150, false),
+                    (130, true),
+                    (150, true),
+                ] {
+                    let s = run(side, rate, fps, gap, repeat, 1);
+                    assert_eq!(s.missed, 0);
+                    assert!(s.walk_error < 0.005);
+                    assert!(s.max_queue <= logic::pacing::NETWORK_BUFFER);
+                    println!("{rate}/{fps} {side} {gap} stops={} longest={:.1} min_speed={:.2} step={:.2} change={:.2} lag={:.2}/{:.2} q={} miss={} walk={:.2} cost={}/{}",
+                    s.stops, s.longest, s.min_speed, s.max_step, s.max_change, s.delay[s.delay.len()/2], s.delay.last().unwrap(), s.max_queue, s.missed, s.walk_error, s.cost[s.cost.len()/2], s.cost[s.cost.len()*95/100]);
+                    assert!(s.max_step <= 1.2 * rate as f32 / fps as f32);
+                    if gap == 0 {
+                        assert_eq!(s.stops, 0);
+                        assert!(s.max_change < 0.05);
+                    } else {
+                        assert_eq!(s.stops, 0);
+                        assert!(s.min_speed >= 0.5 && s.max_change <= 0.25);
+                    }
                 }
-                println!("{rate}/{fps} {side} {gap} stops={} longest={:.1} step={:.2} change={:.2} lag={:.2}/{:.2} q={} miss={} walk={:.2} cost={}/{}",
-                    s.stops, s.longest, s.max_step, s.max_change, s.delay[s.delay.len()/2], s.delay.last().unwrap(), s.max_queue, s.missed, s.walk_error, s.cost[s.cost.len()/2], s.cost[s.cost.len()*95/100]);
             }
         }
     }
@@ -1044,7 +1484,9 @@ fn pacing_hud_delivery() {
             continue;
         }
         let v = step * 1_000_000.0 / (dt as f32 * 28.0);
-        change = change.max((speed - v).abs());
+        if !delay.is_empty() {
+            change = change.max((speed - v).abs());
+        }
         speed = v;
         max = max.max(step);
         queue = queue.max(game.tickbuf.len());
@@ -1071,7 +1513,8 @@ fn pacing_hud_delivery() {
     delay.sort_by(f32::total_cmp);
     println!("HUD stops={stops} longest={longest}us step={max:.2} change={change:.2} lag={:.2}/{:.2} q={queue}",delay[delay.len()/2],delay.last().unwrap());
     assert_eq!(index, HUD.len());
-    assert!(max <= 0.56 && longest < 133_000);
+    assert!(max <= 0.56 && stops == 0);
+    assert!(change <= 0.25);
     assert_eq!(
         state_hash(m.host.world()),
         state_hash(m.session.world().unwrap())

@@ -276,6 +276,11 @@ type MigrationLauncher = Box<
 
 impl Shared {
     #[cfg(test)]
+    pub(crate) fn test_launcher(&self, launch: MigrationLauncher) {
+        *lock(&self.migration_launcher) = Some(launch);
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_migration_requested(&self) -> bool {
         self.migration_request.swap(false, Ordering::Relaxed)
     }

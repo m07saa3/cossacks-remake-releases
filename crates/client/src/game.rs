@@ -654,6 +654,7 @@ pub(crate) fn world_delta(
 /// Насос кадра. Тика мира здесь больше НЕТ: он исполняется в потоке
 /// симуляции (`crate::simthread`, кирпич N-P4), а кадр только забирает
 /// наработанное — снимки тиков, события и копию мира для UI.
+#[allow(clippy::too_many_arguments)] // системе нужны ресурсы кадра, сети, мира и видимости
 pub fn pump(
     time: Res<Time>,
     mut net_res: ResMut<NetRes>,
@@ -662,6 +663,7 @@ pub fn pump(
     game_dir: Res<crate::GameDirRes>,
     host: Option<Res<crate::hostctl::HostGuard>>,
     relief: Option<Res<crate::scene::ReliefRes>>,
+    fog: Option<Res<crate::fow::FowRes>>,
 ) {
     let net = &mut *net_res;
     let game = &mut *game_res;
@@ -1060,7 +1062,21 @@ pub fn pump(
         }
     }
     game.waiting_for_view.clear();
-    if paced {
+    let restore = if paced && !net.closed() && !net.closing() {
+        game.interp.continue_walk(
+            net.world(),
+            fog.as_ref().map(|res| &res.fow),
+            game.side,
+            game.pacer.walk_lead(),
+            game.alpha,
+            dt * sim::TICK_RATE as f32,
+        );
+        false
+    } else {
+        // При равном финальном тике Closing может прийти без Resync.
+        game.interp.clear_walk()
+    };
+    if paced || (restore && !fresh_world) {
         // Ввод проверяет владельца, поколение и доступность по свежему миру,
         // а геометрию — по той же позиции, что и модель на экране.
         for (i, u) in game.units.iter_mut().enumerate() {

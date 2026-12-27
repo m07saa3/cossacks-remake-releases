@@ -306,7 +306,7 @@ impl Fow {
                 self.keys.push((cx, cy, r));
             }
         }
-        self.keys.sort_unstable();
+        self.keys.sort_unstable_by_key(|&(x, y, r)| (y, r, x));
         self.keys.dedup();
 
         for i in 0..self.keys.len() {
@@ -315,26 +315,54 @@ impl Fow {
         }
         let (state, templates, keys, w, h) =
             (&mut self.state, &self.templates, &self.keys, self.w, self.h);
-        for &(cx, cy, r) in keys {
-            let Some(rows) = templates.get(&r) else {
-                continue;
+        stamp_rows(state, templates, keys, w, h, VISIBLE);
+    }
+}
+
+/// Круги с одним радиусом и одной координатой Y объединяем построчно.
+/// Пока интервалы соседей смыкаются, достаточно одного fill.
+/// У полюсов круга разрывы оставляем и штампуем обычным способом.
+fn stamp_rows(
+    data: &mut [u8],
+    templates: &BTreeMap<i32, Vec<i32>>,
+    mut keys: &[(i32, i32, i32)],
+    w: i32,
+    h: i32,
+    value: u8,
+) {
+    while let Some(&(first_x, cy, r)) = keys.first() {
+        let mut last_x = first_x;
+        let mut widest_gap = 1;
+        let mut count = 1;
+        for &(x, y, radius) in &keys[1..] {
+            if y != cy || radius != r || x > last_x.saturating_add(r) {
+                break;
+            }
+            widest_gap = widest_gap.max(x - last_x);
+            last_x = x;
+            count += 1;
+        }
+        let rows = &templates[&r];
+        for y in cy.saturating_sub(r).max(0)..=cy.saturating_add(r).min(h - 1) {
+            let half = rows[(y - cy).unsigned_abs() as usize];
+            let base = (y * w) as usize;
+            let line = &mut data[base..base + w as usize];
+            let mut fill = |left: i32, right: i32| {
+                let lo = left.saturating_sub(half).max(0);
+                let hi = right.saturating_add(half).min(w - 1);
+                if lo <= hi {
+                    line[lo as usize..=hi as usize].fill(value);
+                }
             };
-            for (i, half) in rows.iter().enumerate() {
-                for dy in [i as i32, -(i as i32)] {
-                    let y = cy + dy;
-                    if y < 0 || y >= h || (dy == 0 && i != 0) {
-                        continue;
-                    }
-                    let x0 = (cx - half).max(0);
-                    let x1 = (cx + half).min(w - 1);
-                    if x0 > x1 {
-                        continue;
-                    }
-                    let base = (y * w) as usize;
-                    state[base + x0 as usize..=base + x1 as usize].fill(VISIBLE);
+            if 2 * half + 1 >= widest_gap {
+                fill(first_x, last_x);
+            } else {
+                for &(x, _, _) in &keys[..count] {
+                    fill(x, x);
                 }
             }
         }
+        keys = &keys[count..];
     }
 }
 
@@ -598,7 +626,7 @@ impl FogMask {
                         .push((cx.div_euclid(q) * q, cy.div_euclid(q) * q, r));
                 }
             }
-            self.keys.sort_unstable();
+            self.keys.sort_unstable_by_key(|&(x, y, r)| (y, r, x));
             self.keys.dedup();
             if self.keys.len() <= FOG_SOURCE_BUDGET || q >= self.subdiv {
                 break;
@@ -615,26 +643,7 @@ impl FogMask {
             self.w,
             self.h,
         );
-        for &(cx, cy, r) in keys {
-            let Some(rows) = templates.get(&r) else {
-                continue;
-            };
-            for (i, half) in rows.iter().enumerate() {
-                for dy in [i as i32, -(i as i32)] {
-                    let y = cy + dy;
-                    if y < 0 || y >= h || (dy == 0 && i != 0) {
-                        continue;
-                    }
-                    let x0 = (cx - half).max(0);
-                    let x1 = (cx + half).min(w - 1);
-                    if x0 > x1 {
-                        continue;
-                    }
-                    let base = (y * w) as usize;
-                    target[base + x0 as usize..=base + x1 as usize].fill(0);
-                }
-            }
-        }
+        stamp_rows(target, templates, keys, w, h, 0);
         self.blur();
         self.mark_active();
     }
@@ -646,9 +655,19 @@ impl FogMask {
         if r <= 0 {
             return;
         }
+        // На обычных картах делитель постоянный. Оставляем компилятору
+        // возможность заменить деление на каждом текселе умножением.
+        if r == FOG_PCF_RADIUS {
+            self.blur_radius(FOG_PCF_RADIUS as usize);
+        } else {
+            self.blur_radius(r as usize);
+        }
+    }
+
+    #[inline(always)]
+    fn blur_radius(&mut self, r: usize) {
         let (w, h) = (self.w as usize, self.h as usize);
         let win = (2 * r + 1) as u32;
-        let r = r as usize;
 
         // Горизонтальный проход: target -> scratch.
         for y in 0..h {
@@ -690,9 +709,20 @@ impl FogMask {
     /// Список текселей, которым ещё ехать.
     fn mark_active(&mut self) {
         self.active.clear();
-        for (i, (&t, &s)) in self.target.iter().zip(self.shown.iter()).enumerate() {
-            if t != s {
-                self.active.push(i as u32);
+        // Внутри однородных областей сравниваем сразу 64 байта.
+        for (block, (target, shown)) in self
+            .target
+            .chunks(64)
+            .zip(self.shown.chunks(64))
+            .enumerate()
+        {
+            if target == shown {
+                continue;
+            }
+            for (i, (&t, &s)) in target.iter().zip(shown).enumerate() {
+                if t != s {
+                    self.active.push((block * 64 + i) as u32);
+                }
             }
         }
     }
@@ -889,6 +919,48 @@ mod tests {
         assert_eq!(fow.at(0.5, 0.5), Vis::Visible);
         assert_eq!(fow.at(63.5, 63.5), Vis::Unknown, "угол напротив не зажёгся");
         assert_eq!(fow.at(63.5, 1.0), Vis::Unknown, "и строка не завернулась");
+    }
+
+    #[test]
+    fn merged_rows_keep_gaps_at_circle_poles_and_clip_both_edges() {
+        let mut grid = Fow::new(16., 10.);
+        let sources = [-2., 1., 5., 8., 12., 16.].map(|x| Source { x, y: 4., dov: 4 });
+        grid.recompute(sources);
+        let mut mask = FogMask::new(16, 10);
+        mask.rebuild(&sources);
+        // Полюс каждой окружности — одна клетка. На соседней строке
+        // интервалы уже пересекаются, включая центры за краями карты.
+        for y in 0..10 {
+            for x in 0..16 {
+                let expected = sources.iter().any(|s| {
+                    let dx = x - s.x as i32;
+                    let dy = y - 4;
+                    dx * dx + dy * dy <= 16
+                });
+                assert_eq!(grid.is_visible(x as f32, y as f32), expected, "{x},{y}");
+            }
+        }
+        let (w, h) = mask.size();
+        let s = mask.subdiv();
+        let clear = |x: i32, y: i32| {
+            sources.iter().any(|src| {
+                let dx = x.clamp(0, w - 1) - src.x as i32 * s;
+                let dy = y.clamp(0, h - 1) - 4 * s;
+                dx * dx + dy * dy <= (4 * s).pow(2)
+            })
+        };
+        let r = FOG_PCF_RADIUS;
+        let win = 2 * r + 1;
+        for y in 0..h {
+            for x in 0..w {
+                let sum: i32 = (-r..=r)
+                    .map(|dy| {
+                        (-r..=r).filter(|&dx| !clear(x + dx, y + dy)).count() as i32 * 255 / win
+                    })
+                    .sum();
+                assert_eq!(mask.target()[(y * w + x) as usize], (sum / win) as u8);
+            }
+        }
     }
 
     /// Толпа в одной клетке штампуется один раз (схлопывание источников).

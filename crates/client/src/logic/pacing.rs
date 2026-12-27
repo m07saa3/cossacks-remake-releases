@@ -52,9 +52,15 @@ pub const MAX_BUFFERED_TICKS: usize = SOFT_LAG as usize;
 /// на 60 FPS очередь достигала семи, а при лимите шесть — скачок в два тика.
 pub const NETWORK_BUFFER: usize = 8;
 
+/// Только для видимого шага на открытом месте. При 28 TPS это 125 мс
+/// сверх подтверждённого пути. Остаток паузы покрывают интерполяция
+/// и плавное снижение темпа. Время симуляции по-прежнему задаёт хост.
+const MAX_WALK_LEAD: f32 = 3.5;
+
 #[derive(Debug)]
 struct NetworkClock {
-    /// Игровые тики с последнего принятого снимка, без времени паузы.
+    started: bool,
+    /// На редких кадрах сохраняем запас снимков после разрыва.
     gap: f32,
     reserve: f32,
     hold: f32,
@@ -115,6 +121,7 @@ impl Pacer {
             // текущего снимка, а не за тик до него.
             self.phase_ms = TICK_MS;
             NetworkClock {
+                started: false,
                 gap: 0.0,
                 reserve: 0.0,
                 hold: 0.0,
@@ -125,40 +132,54 @@ impl Pacer {
         let ahead = queued as f32 + 1.0 - self.phase_ms / TICK_MS;
         if finished {
             self.phase_ms = (queued as f32 + 1.0) * TICK_MS;
-            return ahead * TICK_MS;
+            return ahead.max(0.0) * TICK_MS;
         }
-        if dt == 0.0 {
+        clock.started |= received || queued > 0;
+        if dt == 0.0 || (!clock.started && dt < 2.0) {
             return 0.0;
         }
-        clock.gap += dt;
-        clock.hold = (clock.hold - dt).max(0.0);
-        if received {
-            // Один тик плюс квантование кадром — обычная доставка.
-            // Долгий кадр сам по себе не считается сетевой паузой.
-            if clock.gap > 1.5 + dt {
-                clock.reserve = clock.reserve.max((clock.gap - 0.5).min(4.0));
-                clock.hold = 24.0;
+        // Отрицательный запас означает уже показанную часть будущего
+        // отрезка. С приходом снимков она оплачивается раньше нового шага.
+        // При двух и более тиках за кадр прежний запас помогает покрыть
+        // повторный разрыв, пока поток исполняет пачки по 2–4 тика.
+        let (base, brake, response) = if dt >= 2.0 {
+            clock.gap += dt;
+            clock.hold = (clock.hold - dt).max(0.0);
+            if received {
+                if clock.gap > 1.5 + dt {
+                    clock.reserve = clock.reserve.max((clock.gap - 0.5).min(4.0));
+                    clock.hold = 24.0;
+                }
+                clock.gap = 0.0;
             }
+            if clock.hold == 0.0 {
+                clock.reserve = (clock.reserve - dt / 20.0).max(0.0);
+            }
+            (1.0 + clock.reserve, -0.30, 3.0)
+        } else {
             clock.gap = 0.0;
-        }
-        if clock.hold == 0.0 {
-            clock.reserve = (clock.reserve - dt / 20.0).max(0.0);
-        }
-        // Половина тика покрывает обычное ожидание, ещё полкадра —
-        // дискретную доставку. На редких кадрах запас ограничен одним тиком.
-        let base = (0.5 + dt * 0.5).min(1.0);
-        let error = ahead - dt - base - clock.reserve;
-        let target = 1.0 + (error * 0.13).clamp(-0.30, 0.18);
-        clock.speed += (target - clock.speed) * (dt / 3.0).min(1.0);
+            clock.reserve = 0.0;
+            clock.hold = 0.0;
+            ((0.5 + 0.5 * dt).min(1.0), -0.38, 2.5)
+        };
+        let error = ahead - dt - base;
+        let target = 1.0 + (error * 0.13).clamp(brake, 0.18);
+        clock.speed += (target - clock.speed) * (dt / response).min(1.0);
         // На сетевом низком FPS кадр естественно вмещает три–четыре
         // интервала. Одиночный спайк свыше этого по-прежнему ограничен.
         let elapsed = if dt <= 4.0 { dt } else { 2.0 };
+        let lead = if dt < 2.0 { MAX_WALK_LEAD } else { 0.0 };
         let step = (elapsed * clock.speed)
             .min(4.0)
             .max((queued.saturating_sub(NETWORK_BUFFER)) as f32)
-            .min(ahead);
+            .min((ahead + lead).max(0.0));
         self.phase_ms += step * TICK_MS;
         step * TICK_MS
+    }
+
+    /// Вне подтверждённого отрезка остаётся только визуальный ход.
+    pub fn walk_lead(&self) -> f32 {
+        (self.phase_ms / TICK_MS - 1.0).max(0.0)
     }
 
     /// В сетевом Live на длинном кадре выдаём накопившиеся интервалы,
@@ -220,7 +241,9 @@ impl Pacer {
     /// очереди: картинка отстаёт, пока её резко не подвинет клапан буфера.
     pub fn render_step(&mut self, have_tick: bool) -> bool {
         if !have_tick {
-            self.phase_ms = self.phase_ms.min(PHASE_CAP_MS);
+            if self.network.is_none() {
+                self.phase_ms = self.phase_ms.min(PHASE_CAP_MS);
+            }
             return false;
         }
         if self.phase_ms < TICK_MS {

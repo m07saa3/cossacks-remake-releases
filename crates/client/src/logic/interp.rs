@@ -7,7 +7,8 @@
 //! рождает [`Corpse`] — пока это гаснущий диск (~2 с); агент B посадит на
 //! эти записи death-анимацию, поэтому список публичен.
 
-use crate::logic::{yaw_from_dir, UnitView};
+use crate::logic::{fow::Fow, yaw_from_dir, UnitView};
+use bevy::math::Vec2;
 
 /// Срок жизни трупа; `age >= CORPSE_FADE_SECS` — запись удаляется.
 /// 12 с: death-цикл (~2 с) + полежать + уход в землю (тайминги — scene.rs).
@@ -72,12 +73,87 @@ pub struct Interp {
     pub curr: Vec<UnitView>,
     /// Сетевая поправка на текущем отрезке, только у непрерывно идущих юнитов.
     corrections: Vec<(f32, f32)>,
+    /// Только экранная координата. Снимки и события остаются неизменными.
+    walks: Vec<Option<Walk>>,
     /// Сглаженный yaw по слоту юнита (радианы).
     pub facing: Vec<f32>,
     /// Поза при расстановке до первого действия. Вне редактора вектор пуст.
     palette_pose: Vec<bool>,
     pub corpses: Vec<Corpse>,
     next_corpse_key: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Walk {
+    id: sim::UnitId,
+    step: Vec2,
+    shown: Vec2,
+}
+
+/// Прямой ход по подтверждённому приказу. Консервативно проверяем все
+/// полуклетки заметённого прямоугольника, включая радиус тела.
+fn walk_step(
+    w: &sim::World,
+    fog: Option<&Fow>,
+    p: &UnitView,
+    c: &UnitView,
+    lead: f32,
+) -> Option<Vec2> {
+    if p.id != c.id
+        || !p.walking
+        || !c.walking
+        || p.hidden
+        || p.birth
+        || c.birth
+        || p.strike_seq != c.strike_seq
+        || p.clip_after_strike
+        || c.clip_after_strike
+        || c.naval.surface().is_some()
+    {
+        return None;
+    }
+    let unit = w.unit(c.id)?;
+    if unit.owner != c.owner || !unit.alive || unit.is_inside() {
+        return None;
+    }
+    let sim::Order::Move {
+        goal,
+        arrived: false,
+        ..
+    } = unit.order
+    else {
+        return None;
+    };
+    let start = Vec2::new(c.x, c.y);
+    let step = start - Vec2::new(p.x, p.y);
+    let goal = Vec2::new(goal.x.to_num(), goal.y.to_num());
+    if step.length_squared() < STILL_EPS * STILL_EPS
+        || (goal - start).dot(step) <= (lead + 1.0) * step.length_squared()
+    {
+        return None;
+    }
+    walk_clear(w, fog, start, start + step * lead, c.radius).then_some(step)
+}
+
+fn walk_clear(w: &sim::World, fog: Option<&Fow>, start: Vec2, end: Vec2, radius: f32) -> bool {
+    let min = ((start.min(end) - Vec2::splat(radius)) * 2.0)
+        .floor()
+        .as_ivec2();
+    let max = ((start.max(end) + Vec2::splat(radius)) * 2.0)
+        .floor()
+        .as_ivec2();
+    for y in min.y..=max.y {
+        for x in min.x..=max.x {
+            // Сначала проверяем LOS, чтобы препятствие в темноте не влияло
+            // на ход модели. Каждая полуклетка целиком лежит в одном тайле.
+            if fog.is_some_and(|f| !f.is_visible(x as f32 * 0.5 + 0.25, y as f32 * 0.5 + 0.25))
+                || w.map.blocked_half(x, y)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl Interp {
@@ -89,6 +165,7 @@ impl Interp {
     /// prev = curr — телепорт без lerp, смертей не ищем (иначе весь догон
     /// высыпался бы горой трупов).
     pub fn resync(&mut self, snap: Vec<UnitView>) {
+        self.walks.clear();
         self.corrections.clear();
         self.palette_pose.clear();
         self.prev = snap.clone();
@@ -116,6 +193,7 @@ impl Interp {
     /// Из копии мира читаем только режим сессии и справочник классов.
     /// Переходы позы ведём по снимкам тиков, включая промежуточные при догоне.
     pub fn push_with_world(&mut self, snap: Vec<UnitView>, world: Option<&sim::World>) {
+        self.walks.clear();
         self.corrections.clear();
         self.push_snapshot(snap, world);
     }
@@ -241,6 +319,36 @@ impl Interp {
     /// меш, кисть выделения и тень: их держит одна и та же сущность слота
     /// ([`crate::scene::sync_units`], [`crate::scene::sync_unit_shadows`]).
     pub fn pos(&self, i: usize, alpha: f32) -> Option<(f32, f32)> {
+        if let Some(Some(walk)) = self.walks.get(i) {
+            let c = self.curr.get(i)?;
+            if c.alive && !c.hidden && c.id == walk.id {
+                return Some(walk.shown.into());
+            }
+        }
+        self.confirmed_pos(i, alpha)
+    }
+
+    /// Для обзора и кисти берём обычный lerp только у слотов с прогнозом.
+    /// Остальные координаты уже готовы в представлении ввода.
+    pub fn unpredicted(&self, u: &UnitView, alpha: f32) -> (f32, f32) {
+        let i = u.id.index as usize;
+        if self
+            .walks
+            .get(i)
+            .is_some_and(|w| w.is_some_and(|walk| walk.id == u.id))
+        {
+            return self.confirmed_pos(i, alpha).unwrap_or((u.x, u.y));
+        }
+        (u.x, u.y)
+    }
+
+    pub fn clear_walk(&mut self) -> bool {
+        let active = !self.walks.is_empty();
+        self.walks.clear();
+        active
+    }
+
+    fn confirmed_pos(&self, i: usize, alpha: f32) -> Option<(f32, f32)> {
         let c = self.curr.get(i)?;
         if !c.alive || c.hidden {
             return None;
@@ -264,6 +372,78 @@ impl Interp {
                 Some((x, y))
             }
             _ => Some((c.x, c.y)),
+        }
+    }
+
+    /// Продолжаем только подтверждённый шаг. На приходе пачки возвращаемся
+    /// к lerp. При несовпадении направления или Stop ограничиваем поправку
+    /// длиной шага за кадр, чтобы не переносить модель одним скачком.
+    pub fn continue_walk(
+        &mut self,
+        world: Option<&sim::World>,
+        fog: Option<&Fow>,
+        side: Option<u8>,
+        lead: f32,
+        alpha: f32,
+        dt: f32,
+    ) {
+        if lead == 0.0 && self.walks.is_empty() {
+            return;
+        }
+        let Some(world) = world else {
+            self.walks.clear();
+            return;
+        };
+        self.walks.resize(self.curr.len(), None);
+        let mut active = false;
+        for i in 0..self.curr.len() {
+            let c = &self.curr[i];
+            let old = self.walks[i].take().filter(|walk| walk.id == c.id);
+            let Some(p) = self.prev.get(i) else { continue };
+            if side != Some(c.owner)
+                || p.owner != c.owner
+                || !c.alive
+                || c.hidden
+                || !p.alive
+                || p.id != c.id
+                || p.strike_seq != c.strike_seq
+            {
+                continue;
+            }
+            let step = if lead > 0.0 {
+                walk_step(world, fog, p, c, lead)
+            } else {
+                None
+            };
+            let target =
+                Vec2::from(self.confirmed_pos(i, alpha).unwrap()) + step.unwrap_or_default() * lead;
+            let (shown, velocity) = match old {
+                Some(walk) => {
+                    let max = walk.step.length() * dt * 1.2;
+                    let delta = target - walk.shown;
+                    if delta.length_squared() <= max * max {
+                        let Some(step) = step else { continue };
+                        (target, step)
+                    } else if !walk_clear(world, fog, walk.shown, target, c.radius) {
+                        continue;
+                    } else {
+                        (walk.shown + delta.clamp_length_max(max), walk.step)
+                    }
+                }
+                None => {
+                    let Some(step) = step else { continue };
+                    (target, step)
+                }
+            };
+            self.walks[i] = Some(Walk {
+                id: c.id,
+                shown,
+                step: velocity,
+            });
+            active = true;
+        }
+        if !active {
+            self.walks.clear();
         }
     }
 
@@ -448,6 +628,80 @@ mod tests {
     fn dead(mut u: UnitView) -> UnitView {
         u.alive = false;
         u
+    }
+
+    #[test]
+    fn pacing_walk_stays_inside_visible_path_and_drops_on_discontinuity() {
+        let mut w = sim::World::new(17, sim::Map::open(64, 64), sim::scenario::m1_classes())
+            .with_building_classes(vec![sim::scenario::m1_tower_class()]);
+        let id = w.spawn(0, 0, sim::Map::tile_center(8, 8));
+        w.spawn(1, 0, sim::Map::tile_center(44, 44));
+        w.start_match(&[0, 1]);
+        let order = |x| sim::Command::Move {
+            units: vec![id],
+            goal: sim::Map::tile_center(x, 8),
+            attack: false,
+            dir: sim::V2::new(sim::Fx::ONE, sim::Fx::ZERO),
+        };
+        w.step(&[order(40)]);
+        let p = UnitView {
+            id,
+            walking: true,
+            ..uv(0, 0, 8.1, 8.5)
+        };
+        let c = UnitView { x: 8.5, ..p };
+        let mut interp = Interp::new();
+        interp.resync(vec![p]);
+        interp.push_paced(vec![c], Some(&w));
+        interp.continue_walk(Some(&w), None, Some(1), 3.0, 1.0, 0.4);
+        assert_eq!(interp.pos(0, 1.0), Some((8.5, 8.5)));
+        let mut fog = Fow::new(64.0, 64.0);
+        fog.recompute([crate::logic::fow::Source {
+            x: 7.5,
+            y: 8.5,
+            dov: 1,
+        }]);
+        assert!(fog.is_visible(c.x, c.y));
+        assert!(!fog.is_visible(9.7, c.y));
+        interp.continue_walk(Some(&w), Some(&fog), Some(0), 3.0, 1.0, 0.4);
+        assert_eq!(interp.pos(0, 1.0), Some((8.5, 8.5)));
+        fog.set_enabled(false);
+        interp.continue_walk(Some(&w), Some(&fog), Some(0), 3.0, 1.0, 0.4);
+        assert!((interp.pos(0, 1.0).unwrap().0 - 9.7).abs() < 0.001);
+        interp.continue_walk(Some(&w), None, Some(0), 3.0, 1.0, 0.4);
+        assert!((interp.pos(0, 1.0).unwrap().0 - 9.7).abs() < 0.001);
+        assert_eq!(interp.curr[0], c);
+        let turn = UnitView { y: 8.9, ..c };
+        interp.push_paced(vec![turn], Some(&w));
+        let old = Vec2::from(interp.pos(0, 1.0).unwrap());
+        interp.continue_walk(Some(&w), None, Some(0), 0.0, 1.0, 0.4);
+        let corrected = Vec2::from(interp.pos(0, 1.0).unwrap());
+        assert!(old.distance(corrected) <= 0.193);
+        for _ in 0..10 {
+            interp.continue_walk(Some(&w), None, Some(0), 0.0, 1.0, 0.4);
+        }
+        assert_eq!(interp.pos(0, 1.0), Some((turn.x, turn.y)));
+        interp.resync(vec![p]);
+        interp.push_paced(vec![c], Some(&w));
+        interp.continue_walk(Some(&w), None, Some(0), 3.0, 1.0, 0.4);
+        interp.push_paced(vec![dead(c)], Some(&w));
+        assert!(interp.pos(0, 1.0).is_none());
+        assert_eq!(interp.corpses[0].x, c.x);
+        interp.resync(vec![c]);
+        assert_eq!(interp.pos(0, 1.0), Some((8.5, 8.5)));
+        interp.resync(vec![p]);
+        interp.push_paced(vec![c], Some(&w));
+        w.step(&[order(9)]);
+        interp.continue_walk(Some(&w), None, Some(0), 3.0, 1.0, 0.4);
+        assert_eq!(interp.pos(0, 1.0), Some((8.5, 8.5)));
+        w.step(&[order(40)]);
+        w.place_building_forced(0, 0, sim::Map::tile_center(10, 8))
+            .unwrap();
+        interp.continue_walk(Some(&w), None, Some(0), 3.0, 1.0, 0.4);
+        assert_eq!(interp.pos(0, 1.0), Some((8.5, 8.5)));
+        w.map.set_blocked(9, 8, true);
+        interp.continue_walk(Some(&w), None, Some(0), 3.0, 1.0, 0.4);
+        assert_eq!(interp.pos(0, 1.0), Some((8.5, 8.5)));
     }
 
     #[test]

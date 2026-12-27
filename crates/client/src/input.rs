@@ -2051,7 +2051,7 @@ pub fn orders_system(
         // ставит стрелку туда же на `RButtonUp` (:869).
         let arrow = orders::spawns_move_arrow(&cmd, shift);
         // Shift — приказ в ХВОСТ очереди (`Command::Enqueue`, 12 слотов).
-        let commands = press.commands(cmd, &game.units, &game.squads, release_at, shift);
+        let commands = press.commands(cmd, &*game, &game.squads, release_at, shift);
         if commands.is_empty() {
             return; // Отказ кисти: без отправки, стрелки и смены режима.
         }

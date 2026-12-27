@@ -93,6 +93,35 @@ pub fn fog_toggle_allowed(editor: bool) -> bool {
 }
 
 impl FowRes {
+    /// Тот же набор источников для LOS и маски. Визуальный шаг вперёд
+    /// не открывает соседние клетки до прихода снимка.
+    pub(crate) fn recompute(&mut self, game: &Game) {
+        let units = game
+            .units
+            .iter()
+            .filter(|u| u.alive && !u.hidden && self.eyes.contains(&u.owner))
+            .map(|u| {
+                let (x, y) = game.interp.unpredicted(u, game.alpha);
+                Source {
+                    x,
+                    y,
+                    dov: self.unit_dov.get(u.class as usize).copied().unwrap_or(0),
+                }
+            });
+        let blds = game
+            .buildings
+            .iter()
+            .filter(|b| b.alive && b.built && self.eyes.contains(&b.owner))
+            .map(|b| Source {
+                x: b.x,
+                y: b.y,
+                dov: self.bld_dov.get(b.class as usize).copied().unwrap_or(0),
+            });
+        let sources: Vec<Source> = units.chain(blds).collect();
+        self.fow.recompute(sources.iter().copied());
+        self.mask.rebuild(&sources);
+    }
+
     #[cfg(test)]
     pub(crate) fn for_input_test(side: u8, width: f32, height: f32) -> Self {
         Self {
@@ -350,31 +379,9 @@ pub fn update(
         // Источники обзора: живые юниты команды вне зданий и ДОСТРОЕННЫЕ
         // здания команды. Недострой и сидящий внутри дают 0
         // (`unit.script:11590-11600`).
-        let eyes = std::mem::take(&mut res.eyes);
-        let units = game
-            .units
-            .iter()
-            .filter(|u| u.alive && !u.hidden && eyes.contains(&u.owner))
-            .map(|u| Source {
-                x: u.x,
-                y: u.y,
-                dov: res.unit_dov.get(u.class as usize).copied().unwrap_or(0),
-            });
-        let blds = game
-            .buildings
-            .iter()
-            .filter(|b| b.alive && b.built && eyes.contains(&b.owner))
-            .map(|b| Source {
-                x: b.x,
-                y: b.y,
-                dov: res.bld_dov.get(b.class as usize).copied().unwrap_or(0),
-            });
-        let sources: Vec<Source> = units.chain(blds).collect();
-        res.eyes = eyes;
         // Решётка — игровой ответ `GetFOWLOSData > 0` (клетка в тайл),
         // маска — картинка пелены (четверть тайла плюс PCF).
-        res.fow.recompute(sources.iter().copied());
-        res.mask.rebuild(&sources);
+        res.recompute(&game);
     }
 
     // Перетекание идёт КАЖДЫЙ кадр, а не раз в пересчёт: иначе край тумана
@@ -444,6 +451,88 @@ fn advance_texture(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pacing_visibility_and_orders_follow_confirmed_step() {
+        use super::*;
+        use client::logic::{orders::WorldPick, pick::Ray, select, view_units};
+        use sim::{scenario, Command, Map, World};
+
+        let mut world = World::new(17, Map::open(64, 64), scenario::m1_classes());
+        let scout = world.spawn(0, 0, Map::tile_center(8, 8));
+        let enemy = world.spawn(1, 0, Map::tile_center(29, 8));
+        world.start_match(&[0, 1]);
+        world.step(&[Command::Move {
+            units: vec![scout],
+            goal: Map::tile_center(40, 8),
+            attack: false,
+            dir: sim::V2::new(sim::Fx::ONE, sim::Fx::ZERO),
+        }]);
+        let mut game = Game::new();
+        game.alpha = 1.0;
+        game.units = view_units(&world);
+        game.units[0].walking = true;
+        game.units[0].x = 8.1;
+        game.interp.resync(game.units.clone());
+        game.units[0].x = 8.5;
+        game.interp.push_paced(game.units.clone(), Some(&world));
+        let mut fog = FowRes::for_input_test(0, 64.0, 64.0);
+        fog.mask = FogMask::new(64, 64);
+        fog.unit_dov = vec![20];
+        fog.recompute(&game);
+        let before = fog.mask.target().to_vec();
+        game.interp
+            .continue_walk(Some(&world), Some(&fog.fow), Some(0), 3.0, 1.0, 0.4);
+        let shown = game.interp.pos(0, 1.0).unwrap();
+        assert!(shown.0 > 9.0);
+        game.units[0].x = shown.0;
+        fog.recompute(&game);
+        assert_eq!(before, fog.mask.target());
+        assert_eq!(
+            select::click_pick_own(&game.units, 0, Ray::vertical(shown)),
+            Some(scout)
+        );
+        let ray = Ray::vertical((29.5, 8.5));
+        let selected = [scout];
+        let kill = client::logic::kill_table(&world);
+        let order = |game: &Game, fog: &FowRes| {
+            let mut pick = WorldPick::new(
+                &selected,
+                &game.units,
+                &[],
+                &[],
+                &[0, 1],
+                0,
+                ray,
+                fog,
+                &kill,
+                &[],
+                &[],
+                &[],
+            );
+            pick.units(|_, _| 0.0);
+            pick.finish().command(&selected, &[], 0)
+        };
+        assert!(!fog.shows_world(29.5, 8.5));
+        assert_eq!(select::click_pick_enemy(&game.units, 0, ray, &fog), None);
+        assert_eq!(order(&game, &fog), None);
+
+        game.units[0].x = 9.1;
+        game.interp.push_paced(game.units.clone(), Some(&world));
+        game.interp
+            .continue_walk(Some(&world), Some(&fog.fow), Some(0), 0.0, 1.0, 0.4);
+        game.units[0].x = game.interp.pos(0, 1.0).unwrap().0;
+        fog.recompute(&game);
+        assert_ne!(before, fog.mask.target());
+        assert!(fog.shows_world(29.5, 8.5));
+        assert_eq!(
+            select::click_pick_enemy(&game.units, 0, ray, &fog),
+            Some(enemy)
+        );
+        assert!(
+            matches!(order(&game, &fog), Some(Command::Attack { target: sim::Target::Unit(id), .. }) if id == enemy)
+        );
+    }
+
     /// Кирпич N-C84b: условие действия `Ctrl+F` — `onshortcut.inc:1187`.
     /// В обычной партии клавиша не делает ничего, в редакторе — пускает.
     #[test]

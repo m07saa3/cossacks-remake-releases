@@ -388,7 +388,7 @@ pub fn sync(
             .and_then(|(c, (camera, tf))| game.terrain.cursor(camera, tf, c));
         res.shapes = press.shapes(
             &sel.current,
-            &game.units,
+            &*game,
             &game.squads,
             cursor.unwrap_or(press.at),
         );
