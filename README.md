@@ -8,12 +8,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.8/Cossacks-Remake-Windows-x64-v0.1.8.zip"><img src="download.svg" width="340" alt="Скачать для Windows x64 (ZIP)"></a>
+  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.9/Cossacks-Remake-Windows-x64-v0.1.9.zip"><img src="download.svg" width="340" alt="Скачать для Windows x64 (ZIP)"></a>
 </p>
 
 <p align="center">
-  <strong>v0.1.8</strong> · Тестовая сборка ·
-  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.8/Cossacks-Remake-Windows-x64-v0.1.8.zip.sha256">SHA-256</a> ·
+  <strong>v0.1.9</strong> · Тестовая сборка ·
+  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.9/Cossacks-Remake-Windows-x64-v0.1.9.zip.sha256">SHA-256</a> ·
   <a href="https://github.com/m07saa3/cossacks-remake-releases/releases">Все версии</a>
 </p>
 
@@ -40,7 +40,7 @@
 Откройте PowerShell в папке загрузок и сравните результат с файлом SHA-256 рядом с кнопкой скачивания.
 
 ```powershell
-Get-FileHash .\Cossacks-Remake-Windows-x64-v0.1.8.zip -Algorithm SHA256
+Get-FileHash .\Cossacks-Remake-Windows-x64-v0.1.9.zip -Algorithm SHA256
 ```
 
 </details>
@@ -76,7 +76,7 @@ Get-FileHash .\Cossacks-Remake-Windows-x64-v0.1.8.zip -Algorithm SHA256
 
 - **Экономика и бой.** Стройте поселения, добывайте ресурсы, торгуйте, исследуйте улучшения и командуйте армией и флотом. Можно играть против компьютера.
 - **Сетевая симуляция.** Хост ведёт матч без графики. Участники выполняют команды в одинаковом порядке, сверяют состояние мира и при расхождении восстанавливают его из снимка. Если подготовлен преемник, игру можно продолжить после смены хоста. Для возвращения по сети нужен доступный адрес нового хоста. [Условия возврата](PLAY.md#если-сменился-хост).
-- **Повторы.** В `v0.1.8` используется формат `160`. Для старых повторов и сохранений используйте ту сборку, в которой они были созданы.
+- **Повторы.** В `v0.1.9` используется формат `160`. Для старых повторов и сохранений используйте ту сборку, в которой они были созданы.
 
 Оригинальный клиент Cossacks 3 к матчам Remake подключиться не может. Проект ориентирован на случайные карты. Поддержка оригинальных кампаний не заявлена.
 
