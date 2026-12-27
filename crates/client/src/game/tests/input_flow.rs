@@ -4462,14 +4462,47 @@ fn naval_mouse_and_hotkeys_route_to_real_commands() {
     );
 }
 
-/// Путь мыши через ScenePicks с мирами на извлечённых классах, включая
-/// авторские коробки и фактические маски. Камера смотрит вертикально.
+// В чистом checkout проверяем те же события на разреженной маске без
+// центральной клетки. Коробку выбора клиент определяет по sid склада.
+fn synthetic_store_classes(sid: &str) -> (Vec<sim::UnitClass>, Vec<BuildingClass>) {
+    use sim::class::{MATERIAL_IRON, USAGE_PEASANT};
+
+    let mut units = sim::scenario::m1_classes();
+    let worker = &mut units[sim::scenario::CLASS_PIKEMAN as usize];
+    worker.sid = "peatur".into();
+    worker.usage = USAGE_PEASANT;
+    let mut cannon = worker.clone();
+    cannon.sid = "cannon".into();
+    cannon.material = MATERIAL_IRON;
+    units.push(cannon);
+
+    let rows = match sid {
+        "eursto" | "russto" => ["0100", "1010", "0100", "0001"],
+        "tursto" => ["0110", "1001", "1001", "0110"],
+        "spasto" => ["1110", "1001", "1101", "0111"],
+        _ => panic!("Неизвестный склад: {sid}"),
+    };
+    let footprint = Footprint::from_mask(&rows.map(String::from));
+    let mut store = BuildingClass::simple(sid, 10_000, footprint);
+    store.buildtime = 1000;
+    (units, vec![store])
+}
+
 fn store_world(sid: &str) -> (Scene, sim::World, BuildingId) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted");
-    let units = sim::classgen::SpecDb::load(&dir.join("units.ron")).unwrap();
-    let buildings = sim::classgen::BuildingDb::load(&dir.join("buildings.ron")).unwrap();
-    let mut world = sim::World::new(1, Map::open(64, 64), sim::classgen::build(&units))
-        .with_building_classes(sim::classgen::build_buildings(&buildings));
+    let units = dir.join("units.ron");
+    let buildings = dir.join("buildings.ron");
+    let (units, buildings) = if units.is_file() && buildings.is_file() {
+        let units = sim::classgen::SpecDb::load(&units).unwrap();
+        let buildings = sim::classgen::BuildingDb::load(&buildings).unwrap();
+        (
+            sim::classgen::build(&units),
+            sim::classgen::build_buildings(&buildings),
+        )
+    } else {
+        synthetic_store_classes(sid)
+    };
+    let mut world = sim::World::new(1, Map::open(64, 64), units).with_building_classes(buildings);
     let class = sim::classgen::building_index(&world.building_classes, sid).unwrap();
     let peasant = world
         .classes
