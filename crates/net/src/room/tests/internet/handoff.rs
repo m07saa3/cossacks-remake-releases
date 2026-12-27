@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(windows)]
 use crate::udp::saved_matches;
 use sim::{Command, V2};
 
