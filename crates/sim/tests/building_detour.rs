@@ -1,6 +1,6 @@
 //! Регрессии обхода заблокированных полуклеток, M4-building-detour §5.
 
-use sim::map::{Layer, TAG_BUILDING};
+use sim::map::{half_cell_center, Layer, TAG_BUILDING};
 use sim::scenario::{m1_classes, CLASS_PIKEMAN};
 use sim::snapshot::{load, save, state_hash};
 use sim::{Command, Fx, Map, Order, UnitId, World, V2};
@@ -143,56 +143,122 @@ fn personal_detour_continues_across_the_formation_boundary() {
     }
 }
 
-#[test]
-fn unreachable_slot_stops_while_a_budget_wait_preserves_the_order_and_queue() {
-    use sim::map::half_cell_center;
+fn queued_slot(world: &mut World, y: i32, field: V2) -> (UnitId, Order, Order) {
+    let pos = half_cell_center(20, y);
+    let id = world.spawn(0, CLASS_PIKEMAN, pos);
+    personal_move(world, id, half_cell_center(22, y), field, false);
+    let unit = &mut world.units[id.index as usize];
+    let deferred = Order::AttackPoint { point: pos };
+    assert!(sim::orders::add(unit, deferred, false, false));
+    (id, unit.order, deferred)
+}
 
+#[test]
+fn isolated_group_slots_move_to_replacements_without_losing_the_queue() {
     let mut map = Map::open(24, 24);
-    let mut slots = Vec::new();
-    for (x, y) in [(22, 18), (22, 28)] {
+    for y in [18, 28] {
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if (dx, dy) != (0, 0) {
-                    map.set_tag(x + dx, y + dy, Layer::Units, TAG_BUILDING);
+                    map.set_tag(22 + dx, y + dy, Layer::Units, TAG_BUILDING);
                 }
             }
         }
-        let pos = half_cell_center(x - 2, y);
-        let goal = half_cell_center(x, y);
-        assert!(!map.blocked_at(goal));
-        slots.push((pos, goal));
+        assert!(!map.blocked_at(half_cell_center(22, y)));
     }
     let mut world = World::new(1, map, m1_classes());
-    let units: Vec<_> = slots
-        .into_iter()
-        .map(|(pos, goal)| {
-            let id = world.spawn(0, CLASS_PIKEMAN, pos);
-            personal_move(&mut world, id, goal, goal, false);
-            let unit = &mut world.units[id.index as usize];
-            let move_order = unit.order;
-            let deferred = Order::AttackPoint { point: pos };
-            assert!(sim::orders::add(unit, deferred, false, false));
-            (id, pos, move_order, deferred)
-        })
-        .collect();
+    let units = [18, 28].map(|y| queued_slot(&mut world, y, half_cell_center(22, y)));
+    let step =
+        world.classes[CLASS_PIKEMAN as usize].speed * (Fx::ONE / Fx::from_num(sim::TICK_RATE));
+    world.step(&[]);
+    for (y, (id, mut order, deferred)) in [18, 28].into_iter().zip(units) {
+        let Order::Move { goal, .. } = &mut order else {
+            unreachable!()
+        };
+        // M4-shared-goal: при равном расстоянии выбирается меньшая строка.
+        // К ней ведёт обход слева от здания, поэтому первый шаг строго вверх.
+        *goal = half_cell_center(22, y - 2);
+        let unit = world.unit(id).unwrap();
+        assert_eq!(unit.order, order);
+        assert_eq!(unit.queue, [deferred]);
+        assert_eq!(unit.pos, half_cell_center(20, y) - V2::new(Fx::ZERO, step));
+        assert!(unit.walking);
+    }
+}
+
+#[test]
+fn unreachable_slot_stops_while_a_budget_wait_preserves_the_order_and_queue() {
+    // У целей есть свободные соседи. Стена отделяет их от бойцов,
+    // поэтому нужны два разных полных поля для проверки достижимости.
+    let map = building((21, 0, 21, 47));
+    let mut world = World::new(1, map, m1_classes());
+    let (first, _, _) = queued_slot(&mut world, 18, half_cell_center(22, 18));
+    let (id, move_order, deferred) = queued_slot(&mut world, 28, half_cell_center(22, 28));
+    let pos = half_cell_center(20, 28);
 
     world.step(&[]);
-    let stopped = world.unit(units[0].0).unwrap();
-    assert_eq!(stopped.pos, units[0].1);
+    let stopped = world.unit(first).unwrap();
+    assert_eq!(stopped.pos, half_cell_center(20, 18));
     assert_eq!(stopped.order, Order::Idle);
     assert!(stopped.queue.is_empty());
     assert!(!stopped.walking);
 
-    let (id, pos, move_order, deferred) = units[1];
     let waiting = world.unit(id).unwrap();
     assert_eq!(waiting.pos, pos);
     assert_eq!(waiting.order, move_order);
-    assert_eq!(waiting.queue, vec![deferred]);
+    assert_eq!(waiting.queue, [deferred]);
+    assert!(waiting.walking);
 
+    let mut restored = load(&save(&world).unwrap()).unwrap();
     world.step(&[]);
+    restored.step(&[]);
+    assert_eq!(state_hash(&world), state_hash(&restored));
     let stopped = world.unit(id).unwrap();
     assert_eq!(stopped.pos, pos);
     assert_eq!(stopped.order, Order::Idle);
     assert!(stopped.queue.is_empty());
     assert!(!stopped.walking);
+}
+
+#[test]
+fn two_personal_slots_share_the_long_detour_around_a_building() {
+    let mut map = Map::open(32, 32);
+    // Проход за пределами обоих локальных окон. Якорь связан с обеими целями.
+    for y in 0..=52 {
+        map.set_tag(21, y, Layer::Units, TAG_BUILDING);
+    }
+    let mut world = World::new(1, map, m1_classes());
+    let field = half_cell_center(24, 24);
+    let units = [18, 28].map(|y| queued_slot(&mut world, y, field));
+    world.step(&[]);
+    for (y, (id, order, deferred)) in [18, 28].into_iter().zip(units) {
+        let unit = world.unit(id).unwrap();
+        assert_eq!(unit.order, order);
+        assert_eq!(unit.queue, [deferred]);
+        assert!(unit.pos.y > half_cell_center(20, y).y);
+        assert!(unit.walking);
+    }
+    let mut arrived = [false; 2];
+    for _ in 0..600 {
+        world.step(&[]);
+        for (i, (id, order, deferred)) in units.into_iter().enumerate() {
+            assert_outside_building(&world, id);
+            if arrived[i] {
+                continue;
+            }
+            let Order::Move { goal, .. } = order else {
+                unreachable!()
+            };
+            let unit = world.unit(id).unwrap();
+            assert_eq!(unit.queue, [deferred]);
+            if unit.pos == goal {
+                assert_arrived(&world, id, goal);
+                arrived[i] = true;
+            }
+        }
+        if arrived == [true; 2] {
+            return;
+        }
+    }
+    panic!("не все бойцы дошли до личных мест");
 }

@@ -118,6 +118,134 @@ fn worker_reaches_the_building_and_both_legs_of_a_wood_trip() {
 }
 
 #[test]
+fn center_exit_shares_the_distant_route_but_keeps_the_resource_goal() {
+    use sim::economy::RES_STONE;
+    use sim::map::half_cell_center;
+
+    let mut w = scene(-1);
+    w.map = Map::open(256, 64);
+    w.classes[0].speed = Fx::from_num(3) / 2;
+    w.classes[0].build_ticks = 1;
+    let center = &mut w.building_classes[0];
+    // algcen.prop:46–57, objcustom.cfg:7731–7742.
+    center.footprint = Footprint::from_mask(
+        &[
+            "000000011000",
+            "000000111100",
+            "000001111110",
+            "000011111111",
+            "000111111111",
+            "001111111110",
+            "011111111100",
+            "011111111000",
+            "011111110000",
+            "001111100000",
+            "000000000000",
+        ]
+        .map(String::from),
+    );
+    center.exit_points = vec![
+        V2::new(Fx::lit("1.25"), Fx::lit("-0.73")),
+        V2::new(Fx::lit("2.53"), Fx::lit("0.55")),
+    ];
+    center.exit_point = center.exit_points[1];
+    center.exit_point_prev = Some(center.exit_points[0]);
+    center.produces = vec![sim::production::ProduceEntry::new(0, 0, 0)];
+    center.farm = 100;
+    let id = w.place_building(0, 0, half_cell_center(476, 29)).unwrap();
+    w.place_building(0, 0, half_cell_center(475, 54)).unwrap();
+    let rally = V2::new(Fx::lit("236.6036987305"), Fx::lit("35.2878837585"));
+    let goal = V2::new(Fx::lit("237.736"), Fx::lit("36.521"));
+    let node = w.spawn_resource_node(RES_STONE, goal, 1000);
+    w.step(&[
+        Command::SetRally {
+            buildings: vec![id],
+            pos: rally,
+        },
+        Command::Produce {
+            buildings: vec![id],
+            class: 0,
+            amount: 1,
+        },
+    ]);
+    for _ in 0..40 {
+        if !w.units.is_empty() {
+            break;
+        }
+        w.step(&[]);
+    }
+    assert!(matches!(w.units[0].order, Order::LeaveBuilding { .. }));
+    assert!(matches!(w.units[0].queue.as_slice(), [Order::Gather { point, .. }] if *point == goal));
+    for _ in 0..26 {
+        w.step(&[]);
+    }
+    let exit = w.units[0].pos;
+    assert_eq!(exit, sim::production::exit_point(&w, id.index as usize));
+    assert!(
+        matches!(w.units[0].order, Order::Gather { node: n, goal: g, .. } if n == node && g == goal)
+    );
+    assert!(w.units[0].walking);
+
+    // Как в повторе на 7843, другие рабочие запрашивают соседние цели
+    // за препятствием. Одного нового поля хватает всем в одном тике.
+    let mut starts = vec![exit];
+    for x in 232..=237 {
+        let start = pos(238, x - 225);
+        let worker = w.spawn(0, 0, start);
+        let target = pos(x, 34);
+        let node = w.spawn_resource_node(RES_STONE, target, 1000);
+        w.units[worker.index as usize].order = Order::Gather {
+            node,
+            point: target,
+            kind: RES_STONE,
+            phase: GatherPhase::ToNode,
+            cooldown: 0,
+            goal: target,
+            stop: false,
+            hitting: false,
+            stand: 0,
+        };
+        starts.push(start);
+    }
+    w.step(&[]);
+    for (u, start) in w.units.iter().zip(starts) {
+        assert_ne!(u.pos, start);
+        assert!(!w.map.blocked_at(u.pos));
+    }
+    let mut copy = load(&save(&w).unwrap()).unwrap();
+    for _ in 0..600 {
+        w.step(&[]);
+        copy.step(&[]);
+        let worker = &w.units[0];
+        assert!(!w.map.blocked_at(worker.pos));
+        if worker.carry.amount > 0 {
+            assert_eq!(state_hash(&w), state_hash(&copy));
+            return;
+        }
+    }
+    panic!("крестьянин не начал добычу");
+}
+
+#[test]
+fn distant_worker_falls_back_to_the_personal_field_across_a_cut_anchor() {
+    let mut w = scene(30);
+    // Якорь ячейки 32..40 расположен по другую сторону сплошной стены.
+    for y in 0..64 {
+        w.map.set_blocked(35, y, true);
+    }
+    let worker = w.spawn(0, 0, pos(4, 10));
+    let goal = pos(34, 10);
+    let node = w.spawn_resource_node(RES_WOOD, goal, 1000);
+    w.step(&[Command::Gather {
+        units: vec![worker],
+        node,
+    }]);
+    let max_y = walk_until(&mut w, worker, |w| w.unit(worker).unwrap().carry.amount > 0);
+    assert!(max_y >= Fx::from_num(31));
+    assert!(w.unit(worker).unwrap().pos.x < Fx::from_num(35));
+}
+
+#[test]
 fn repeated_gather_with_full_load_goes_to_store_without_a_node() {
     let mut w = scene(30);
     let worker = w.spawn(0, 0, pos(4, 10));

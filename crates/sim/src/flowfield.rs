@@ -27,6 +27,12 @@ use crate::cellmask::CellMask;
 use crate::fx::{fx_sqrt, Fx, V2};
 use crate::map::{Locomotion, Map};
 
+mod regions;
+
+/// Ключ готовности связности для дальней замены места. Отдельный от
+/// физических полей: один на всю маску и без вытеснения личных целей.
+const CONNECTIVITY_KEY: u32 = u32::MAX;
+
 /// Стоимость прямого шага.
 const COST_STRAIGHT: u32 = 5;
 /// Стоимость диагонального шага (≈ 5·√2).
@@ -148,6 +154,7 @@ struct Cached {
 /// и индекс первого ожидающего нового поля.
 #[derive(Clone, Debug)]
 pub struct FlowCache {
+    components: Option<regions::Components>,
     /// Ключ — линейный индекс полуклетки цели с признаком личного поля.
     fields: BTreeMap<u32, Cached>,
     /// Локальные поля по полуклетке ЛИЧНОЙ цели.
@@ -207,6 +214,7 @@ impl Default for FlowCache {
             V2::new(-diag, -diag),
         ];
         FlowCache {
+            components: None,
             fields: BTreeMap::new(),
             locals: BTreeMap::new(),
             anchors: BTreeMap::new(),
@@ -297,6 +305,7 @@ impl FlowCache {
 
     /// Сброс кэша (обязателен при смене карты или её проходимости).
     pub fn clear(&mut self) {
+        self.components = None;
         self.fields.clear();
         self.locals.clear();
         self.anchors.clear();
@@ -364,6 +373,7 @@ impl FlowCache {
             // водного кэша) — локальные поля и якоря вне правки остаются.
             return;
         }
+        self.components = None;
         let cw = map.half_width().div_euclid(COARSE_HALF) + 1;
         for &(x, y) in &changed {
             let key = (y.div_euclid(COARSE_HALF) * cw + x.div_euclid(COARSE_HALF)) as u32;
@@ -463,7 +473,13 @@ impl FlowCache {
         let pos_idx = map.half_idx(px, py)?;
         let width = map.half_width() as u32;
         let (ax, ay) = ((anchor % width) as i32, (anchor / width) as i32);
-        if anchor != map.half_idx(gx, gy)? as u32 {
+        // Для проверки связи якоря и места достаточно одного пути. Если
+        // свободен весь прямоугольник между ними, путь по осям лежит в
+        // локальном окне. Не строим поле 49×49 для каждого бойца группы.
+        if anchor != map.half_idx(gx, gy)? as u32
+            && !(ay.min(gy)..=ay.max(gy))
+                .all(|y| (ax.min(gx)..=ax.max(gx)).all(|x| !map.blocked_half_loco(x, y, self.loco)))
+        {
             self.local_dir(map, gx, gy, ax, ay)?;
         }
         Some(self.budgeted_field_dir(map, anchor, pos_idx))
@@ -495,20 +511,62 @@ impl FlowCache {
         self.budgeted_field_dir(map, key, pos_idx)
     }
 
-    fn budgeted_field_dir(&mut self, map: &Map, key: u32, pos_idx: usize) -> RouteStep {
+    fn reserve_field(&mut self, key: u32) -> bool {
         if !self.fields.contains_key(&key) {
             // Готовые поля доступны всем. При постоянном вытеснении
             // первые EXACT_CAP + 1 целей иначе забирают весь бюджет.
             if self.requester < self.first_requester {
-                return RouteStep::Pending;
+                return false;
             }
             if self.budget == 0 {
                 if self.next_requester == 0 {
                     self.next_requester = self.requester;
                 }
-                return RouteStep::Pending;
+                return false;
             }
             self.budget -= 1;
+        }
+        true
+    }
+
+    /// Старший бит резервирует личные поля. Последний ключ остаётся свободен
+    /// для разметки, пока последний индекс клетки строго меньше 2³¹−1.
+    pub(crate) fn supports_connectivity(map: &Map) -> bool {
+        map.half_cells() < EXACT_FIELD as usize
+    }
+
+    /// Подготовить доказательство связности для дальней замены места.
+    /// После загрузки готовый ключ восстанавливает разметку без расхода бюджета.
+    pub(crate) fn prepare_connectivity(&mut self, map: &Map) -> bool {
+        if !self.reserve_field(CONNECTIVITY_KEY) {
+            return false;
+        }
+        self.ensure_mask(map);
+        if self.components.is_none() {
+            let side = self.mask.width().max(self.mask.height());
+            self.components = Some(regions::Components::build(&self.mask, side));
+        }
+        if self.fields.contains_key(&CONNECTIVITY_KEY) {
+            return true;
+        }
+        self.clock += 1;
+        self.fields.insert(
+            CONNECTIVITY_KEY,
+            Cached {
+                used: self.clock,
+                dir: Vec::new(),
+            },
+        );
+        true
+    }
+
+    pub(crate) fn connected(&self, from: usize, to: usize) -> bool {
+        self.components.as_ref().is_some_and(|c| c.linked(from, to))
+    }
+
+    fn budgeted_field_dir(&mut self, map: &Map, key: u32, pos_idx: usize) -> RouteStep {
+        if !self.reserve_field(key) {
+            return RouteStep::Pending;
         }
         let d = self.field(map, key)[pos_idx];
         if d == DIR_NONE {
@@ -621,7 +679,7 @@ impl FlowCache {
             // не требует нового места и не расходует FIELD_BUDGET.
         } else {
             let (range, cap) = if key & EXACT_FIELD != 0 {
-                (EXACT_FIELD..=u32::MAX, EXACT_CAP)
+                (EXACT_FIELD..=CONNECTIVITY_KEY - 1, EXACT_CAP)
             } else {
                 (
                     0..=EXACT_FIELD - 1,
@@ -760,6 +818,9 @@ fn compute(
 ) -> Vec<u8> {
     let stride = mask.width() as u32;
     let cells = mask.width() as usize * mask.height() as usize;
+    // Линейные смещения допустимы после проверки координат. Порядок
+    // битов маски соседей совпадает с NB, включая правило ничьих.
+    let offsets = NB.map(|(dx, dy)| (dy * mask.width() + dx) as isize);
     cost.clear();
     cost.resize(cells, u32::MAX);
     let mut dir = vec![DIR_NONE; cells];
@@ -794,14 +855,28 @@ fn compute(
             }
             let tx = (t % stride) as i32;
             let ty = (t / stride) as i32;
+            let mut allowed = 0u8;
+            for (k, (dx, dy)) in NB.iter().enumerate() {
+                if !blocked(mask, tx + dx, ty + dy) {
+                    allowed |= 1 << k;
+                }
+            }
+            // Только у препятствия или края карты диагоналям нужны
+            // дополнительные проверки обеих боковых полуклеток.
+            if allowed & 0b1111 != 0b1111 {
+                for (k, (dx, dy)) in NB.iter().enumerate().skip(4) {
+                    if blocked(mask, tx + dx, ty) || blocked(mask, tx, ty + dy) {
+                        allowed &= !(1 << k);
+                    }
+                }
+            }
             let mut best = u32::MAX;
             let mut best_k = DIR_NONE;
-            for (k, (dx, dy)) in NB.iter().enumerate() {
-                if !step_allowed(mask, tx, ty, k) {
-                    continue;
-                }
+            while allowed != 0 {
+                let k = allowed.trailing_zeros() as usize;
+                allowed &= allowed - 1;
                 // Сосед свободен ⇒ он в границах карты.
-                let n = ((ty + dy) as u32 * stride + (tx + dx) as u32) as usize;
+                let n = (t as usize).wrapping_add_signed(offsets[k]);
                 let cn = cost[n];
                 if cn < best {
                     best = cn;
@@ -828,6 +903,169 @@ fn compute(
 mod tests {
     use super::*;
     use crate::map::{Layer, Map, TAG_WATER, TAG_WATERBORDER};
+
+    #[test]
+    fn connectivity_spends_one_request_and_survives_snapshot_and_mask_changes() {
+        use crate::map::{half_cell_center, TAG_BUILDING, TAG_NONE, TAG_WALL};
+        use crate::snapshot::{load, save, state_hash};
+        use crate::World;
+
+        let mut map = Map::open(40, 10);
+        for y in 0..map.half_height() {
+            if y != 8 {
+                map.set_tag_both(36, y, TAG_WALL);
+            }
+        }
+        let from = map.half_idx(2, 8).unwrap();
+        let to = map.half_idx(70, 8).unwrap();
+        let mut w = World::new(1, map, crate::scenario::m1_classes());
+        let flow = &mut w.scratch.flow;
+        assert!(flow.prepare_connectivity(&w.map));
+        assert!(flow.connected(from, to));
+        assert_eq!(flow.budget, 0);
+        assert_eq!(flow.keys_lru(), [CONNECTIVITY_KEY]);
+        flow.set_requester(4);
+        let start = half_cell_center(2, 8);
+        let end = half_cell_center(70, 8);
+        assert_eq!(flow.group_route(&w.map, start, end), RouteStep::Pending);
+        let mut restored = load(&save(&w).unwrap()).unwrap();
+        for run in [&mut w, &mut restored] {
+            let flow = &mut run.scratch.flow;
+            flow.begin_tick();
+            assert!(flow.prepare_connectivity(&run.map));
+            assert_eq!(flow.budget, FIELD_BUDGET);
+            assert!(flow.connected(from, to));
+            assert!(!flow.connected(from, run.map.half_idx(36, 7).unwrap()));
+            flow.set_requester(4);
+            assert!(matches!(
+                flow.group_route(&run.map, start, end),
+                RouteStep::Direction(_)
+            ));
+            for (before, after) in [
+                (TAG_NONE, TAG_BUILDING),
+                (TAG_BUILDING, TAG_NONE),
+                (TAG_NONE, TAG_WALL),
+                (TAG_WALL, TAG_NONE),
+            ] {
+                run.map.set_tag_both(36, 8, after);
+                run.invalidate_passability_cells(&[(36, 8)], &[before], true);
+                let flow = &mut run.scratch.flow;
+                assert!(flow.keys_lru().is_empty());
+                assert!(!flow.prepare_connectivity(&run.map));
+                flow.begin_tick();
+                flow.set_requester(4);
+                assert!(flow.prepare_connectivity(&run.map));
+                assert_eq!(flow.connected(from, to), after == TAG_NONE);
+            }
+        }
+        assert_eq!(state_hash(&w), state_hash(&restored));
+    }
+
+    #[test]
+    fn connectivity_does_not_evict_personal_fields_or_spend_twice() {
+        use crate::map::half_cell_center;
+        let map = Map::open(48, 8);
+        let mut flow = FlowCache::default();
+        let start = half_cell_center(2, 4);
+        for key in 0..EXACT_CAP as i32 {
+            flow.begin_tick();
+            let goal = half_cell_center(70 + key, 4);
+            assert!(matches!(
+                flow.exact_route(&map, start, goal),
+                RouteStep::Direction(_)
+            ));
+        }
+        let original = flow.keys_lru();
+        flow.begin_tick();
+        assert!(flow.prepare_connectivity(&map));
+        let mut restored = FlowCache::from_lru(flow.keys_lru(), Locomotion::Land);
+        for cache in [&mut flow, &mut restored] {
+            cache.begin_tick();
+            assert!(cache.prepare_connectivity(&map));
+            assert!(cache.prepare_connectivity(&map));
+            assert_eq!(cache.budget, FIELD_BUDGET);
+            assert_eq!(&cache.keys_lru()[..EXACT_CAP], &original);
+            let goal = half_cell_center(78, 4);
+            assert!(matches!(
+                cache.exact_route(&map, start, goal),
+                RouteStep::Direction(_)
+            ));
+            assert_eq!(&cache.keys_lru()[..EXACT_CAP - 1], &original[1..]);
+            assert_eq!(cache.keys_lru()[EXACT_CAP - 1], CONNECTIVITY_KEY);
+            assert_eq!(cache.keys_lru().len(), EXACT_CAP + 1);
+        }
+        assert_eq!(flow.keys_lru(), restored.keys_lru());
+    }
+
+    #[test]
+    fn connectivity_matches_every_small_corner_mask() {
+        use crate::map::TAG_TERRAIN;
+        let mut map = Map::open(2, 2);
+        let mut flow = FlowCache::default();
+        for pattern in 0..(1 << 16) {
+            for i in 0..16 {
+                map.set_tag_both(
+                    i % 4,
+                    i / 4,
+                    if pattern & (1 << i) == 0 {
+                        0
+                    } else {
+                        TAG_TERRAIN
+                    },
+                );
+            }
+            flow.clear();
+            flow.begin_tick();
+            assert!(flow.prepare_connectivity(&map));
+            let connected = flow.components.take().unwrap();
+            for goal in 0..16 {
+                let dir = flow.field(&map, goal);
+                for (pos, &d) in dir.iter().enumerate() {
+                    assert_eq!(
+                        connected.linked(pos, goal as usize),
+                        d != DIR_NONE || (pos == goal as usize && pattern & (1 << goal) == 0)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_field_matches_local_search_for_all_corner_masks() {
+        // Всё поле помещается в окно любой цели. Локальная Дейкстра
+        // проверяет шаги независимо, включая внешние края и ничьи.
+        let mut map = Map::open(3, 2);
+        let mut mask = CellMask::default();
+        let mut buckets = vec![Vec::new(); NBUCKETS];
+        let mut costs = Vec::new();
+        for pattern in 0..256 {
+            for (k, &(dx, dy)) in NB.iter().enumerate() {
+                map.set_tag_both(
+                    2 + dx,
+                    2 + dy,
+                    if pattern & (1 << k) == 0 {
+                        0
+                    } else {
+                        crate::map::TAG_TERRAIN
+                    },
+                );
+            }
+            mask.rebuild(&map, crate::topology::land_passable);
+            for goal in [0, 14, 23] {
+                let full = compute(&mask, goal, &mut costs, &mut buckets);
+                let local = compute_local(&mask, goal as i32 % 6, goal as i32 / 6, 0, &mut buckets);
+                for (i, &d) in full.iter().enumerate() {
+                    let x = i as i32 % 6 - local.x0;
+                    let y = i as i32 / 6 - local.y0;
+                    assert_eq!(
+                        d,
+                        local.dir[(y * LOCAL_SIDE + x) as usize],
+                        "mask {pattern} goal {goal} cell {i}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn exact_detour_keeps_the_full_group_cache_warm() {

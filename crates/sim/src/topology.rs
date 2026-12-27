@@ -65,19 +65,6 @@ const TOPOLOGY_PRIORITY: u8 = 90;
 /// край карты).
 pub const NONE_REGION: u16 = u16::MAX;
 
-/// Восемь соседей полуклетки (8-связность, как заливка островов оригинала
-/// `misc.script:5432-5451`). Порядок фиксирован ради детерминизма.
-const NB8: [(i32, i32); 8] = [
-    (1, 0),
-    (-1, 0),
-    (0, 1),
-    (0, -1),
-    (1, 1),
-    (1, -1),
-    (-1, 1),
-    (-1, -1),
-];
-
 /// Проходима ли полуклетка для СУШИ в смысле топологии: `tag < 90 and
 /// tag <> 87` (`misc.script:5415`, порог `global:150`). Здание (80) проходимо,
 /// стена (95) — нет.
@@ -330,8 +317,9 @@ impl Topology {
 fn label_components(mask: &CellMask, w: i32, h: i32, out: &mut [u16], start: u16) -> u16 {
     let idx = |x: i32, z: i32| z as usize * w as usize + x as usize;
     let mut next = start;
-    // Волна на переиспользуемом стеке: аллокация одна на пересчёт.
-    let mut stack: Vec<(i32, i32)> = Vec::new();
+    // Один элемент стека на горизонтальный отрезок. Помечаем сразу,
+    // чтобы соседние строки не ставили тот же отрезок в стек повторно.
+    let mut stack = Vec::new();
     for z0 in 0..h {
         for x0 in 0..w {
             let i0 = idx(x0, z0);
@@ -340,21 +328,36 @@ fn label_components(mask: &CellMask, w: i32, h: i32, out: &mut [u16], start: u16
             }
             let id = next;
             next += 1;
-            out[i0] = id;
-            stack.push((x0, z0));
-            while let Some((cx, cz)) = stack.pop() {
-                for (dx, dz) in NB8 {
-                    let (nx, nz) = (cx + dx, cz + dz);
-                    if nx < 0 || nz < 0 || nx >= w || nz >= h {
+            let mark = |out: &mut [u16], x: i32, z: i32| {
+                let mut left = x;
+                let mut right = x;
+                while left > 0 && mask.get(left - 1, z) {
+                    left -= 1;
+                }
+                while right + 1 < w && mask.get(right + 1, z) {
+                    right += 1;
+                }
+                out[idx(left, z)..=idx(right, z)].fill(id);
+                (left, right, z)
+            };
+            stack.push(mark(out, x0, z0));
+            while let Some((left, right, z)) = stack.pop() {
+                // По одной клетке за концами для диагональных соседей
+                // (8-связность, misc.script:5432-5451).
+                for nz in [z - 1, z + 1] {
+                    if nz < 0 || nz >= h {
                         continue;
                     }
-                    let ni = idx(nx, nz);
-                    if out[ni] != NONE_REGION {
-                        continue;
-                    }
-                    if mask.get(nx, nz) {
-                        out[ni] = id;
-                        stack.push((nx, nz));
+                    let mut x = (left - 1).max(0);
+                    let end = (right + 1).min(w - 1);
+                    while x <= end {
+                        if out[idx(x, nz)] == NONE_REGION && mask.get(x, nz) {
+                            let run = mark(out, x, nz);
+                            x = run.1 + 1;
+                            stack.push(run);
+                        } else {
+                            x += 1;
+                        }
                     }
                 }
             }
@@ -376,6 +379,28 @@ mod tests {
 
     fn at(x: i32, z: i32) -> V2 {
         V2::new(Fx::from_num(x), Fx::from_num(z))
+    }
+
+    #[test]
+    fn horizontal_runs_keep_diagonal_links_and_region_numbers() {
+        let mut map = Map::open(4, 2);
+        let rows = ["..#.#..#", "##.###.#", ".##.##.#", "####.##."];
+        for (z, row) in rows.iter().enumerate() {
+            for (x, tag) in row.bytes().enumerate() {
+                if tag == b'#' {
+                    map.set_tag_both(x as i32, z as i32, TAG_TERRAIN);
+                }
+            }
+        }
+        let regions = topo(&map);
+        let n = NONE_REGION;
+        assert_eq!(
+            regions.region,
+            [
+                0, 0, n, 0, n, 1, 1, n, n, n, 0, n, n, n, 1, n, 2, n, n, 0, n, n, 1, n, n, n, n, n,
+                0, n, n, 1,
+            ]
+        );
     }
 
     /// §13.1: адресация общая с картой. `region_at(pos)` даёт ту же клетку, что

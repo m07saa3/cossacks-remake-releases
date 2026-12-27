@@ -241,24 +241,20 @@ pub fn slot(
     anchor + hdir.scale(along) - dir.scale(back)
 }
 
-/// Сортировка оригинала — **двоичная вставка** `_misc_SortListByTagFloat`
-/// (`misc.script:1834-1880`), повторённая дословно, включая её кривизну.
-///
-/// Зачем дословно: раздачу клеток строя (`_squad_FullRebuildGrid`,
-/// `squad.script:229-249`) оригинал делает именно ею, а она **не устойчива** —
-/// сравнение с найденной позицией строгое (`if tag > tag1 then maxInd :=
-/// maxInd+1`, `misc.script:1869`), поэтому элемент с РАВНЫМ ключом ложится
-/// ПЕРЕД равными и серия ничьих переворачивается. Любая устойчивая сортировка
-/// даёт другое отображение «юнит → клетка» на каждой ничьей, а ничьи здесь не
-/// экзотика: группа, уже стоящая прямоугольником, даёт целые столбцы с равной
-/// проекцией. Решение владельца от 2026-08-15 — следовать единственному
-/// имеющемуся свидетельству скрипта.
-///
-/// Двоичный поиск оригинала (`:1841-1863`) сам по себе не «нижняя граница»: он
-/// обрывается по `break` и оставляет `maxInd` там, где остановился, поэтому
-/// результат на сериях равных не сводится к простому «вставить перед первым
-/// равным». Отсюда и требование транскрипции, а не эквивалента.
+/// Порядок `_misc_SortListByTagFloat` (misc.script:1834–1880). При вставке
+/// все отброшенные слева ключи строго меньше нового, отброшенные справа
+/// больше либо равны. Последнее строгое сравнение (:1869) ставит новый
+/// элемент перед всеми равными. Поэтому разворот входа и устойчивая
+/// сортировка дают те же места (squad.script:229–249) без сдвига хвоста
+/// на каждой вставке. Проекцию считаем один раз на элемент.
 pub fn sort_by_tag<T: Copy>(list: &mut [T], tag: impl Fn(T) -> Fx) {
+    list.reverse();
+    list.sort_by_cached_key(|&item| tag(item));
+}
+
+/// Эталон двоичной вставки для проверки порядка при ничьих.
+#[cfg(test)]
+fn script_sort_by_tag<T: Copy>(list: &mut [T], tag: impl Fn(T) -> Fx) {
     // curInd := minIndex to maxIndex; у нас диапазон = весь срез, minIndex = 0.
     for cur in 0..list.len() as isize {
         let key = tag(list[cur as usize]);
@@ -475,13 +471,26 @@ mod tests {
                 }
                 let mut got = input.clone();
                 sort_by_tag(&mut got, |e| Fx::from_num(e.1));
-                // Эталон: устойчивая сортировка ВХОДА, развёрнутого задом
-                // наперёд, — это и есть «равный ложится перед равными».
                 let mut want = input.clone();
-                want.reverse();
-                want.sort_by_key(|e| e.1);
+                script_sort_by_tag(&mut want, |e| Fx::from_num(e.1));
                 assert_eq!(got, want, "len={len} code={code} вход={input:?}");
             }
+        }
+    }
+
+    #[test]
+    fn mass_order_matches_script_with_ties_and_crossing_ranks() {
+        for key in [
+            |i: i32| i,
+            |i: i32| -i,
+            |_: i32| 0,
+            |i: i32| i % 150 - i / 150,
+        ] {
+            let mut got: Vec<_> = (0..20_000).collect();
+            let mut want = got.clone();
+            script_sort_by_tag(&mut want, |i| Fx::from_num(key(i)));
+            sort_by_tag(&mut got, |i| Fx::from_num(key(i)));
+            assert_eq!(got, want);
         }
     }
 

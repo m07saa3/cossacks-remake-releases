@@ -397,7 +397,7 @@ fn approach(
     w: &mut World,
     i: usize,
     flow: &mut FlowCache,
-    blocks: &mut Vec<Option<bool>>,
+    blocks: &mut Vec<Option<u64>>,
     goal: V2,
     step: Fx,
 ) {
@@ -431,6 +431,14 @@ fn approach(
         )
     } else if direct {
         RouteStep::Direction(delta.norm())
+    } else if working {
+        // Дальние подходы к соседним ресурсам и точкам работы делят поле
+        // только при наличии пути от общего якоря до личного конца. Иначе
+        // очередь личных полей вытесняет их быстрее, чем рабочие идут.
+        flow.local_route(&w.map, pos, end)
+            .map(RouteStep::Direction)
+            .or_else(|| flow.shared_approach(&w.map, pos, end))
+            .unwrap_or_else(|| flow.exact_route(&w.map, pos, end))
     } else {
         flow.route(&w.map, pos, end)
     };
@@ -521,7 +529,7 @@ fn main_pass(
     // числе после загрузки) проходимость снова читаем из актуальной карты.
     let mut march_blocks = Vec::new();
     let mut reserved = None;
-    for i in 0..w.units.len() {
+    'units: for i in 0..w.units.len() {
         if !w.units[i].is_playable() || rejected.binary_search(&i).is_ok() {
             continue;
         }
@@ -764,7 +772,6 @@ fn main_pass(
         }
         if loco == Locomotion::Land
             && loose_slot
-            && field != goal
             && w.units[i].squad.is_none()
             && !landing
             && !runaway
@@ -772,7 +779,52 @@ fn main_pass(
         {
             let slots = reserved.get_or_insert_with(|| reserve_slots(&w.units));
             let mut free = replacement_slot(&w.map, flow, slots, pos, goal, field);
-            if free.is_none() {
+            if free.is_none() && field == goal {
+                // Изолирован и сам общий ориентир. Проверяем дальний подход
+                // через другое место того же приказа. Его полуклетка остаётся
+                // занятой в slots, поэтому замена не отнимет её у соседа.
+                use crate::map::{half_cell_center, half_cell_of};
+                let first = (field.x, field.y, (i32::MIN, i32::MIN));
+                let last = (field.x, field.y, (i32::MAX, i32::MAX));
+                for (&(_, _, (x, y)), ()) in slots.range(first..=last) {
+                    if (x, y) == half_cell_of(goal) || w.map.blocked_half(x, y) {
+                        continue;
+                    }
+                    let other = half_cell_center(x, y);
+                    match flow.group_route(&w.map, pos, other) {
+                        RouteStep::Pending => continue 'units,
+                        RouteStep::Direction(_) => {
+                            free = replacement_slot(&w.map, flow, slots, other, goal, field);
+                            if free.is_some() {
+                                break;
+                            }
+                        }
+                        RouteStep::Unreachable => {}
+                    }
+                }
+            } else if free.is_none()
+                && !FlowCache::in_local_window(field, goal)
+                && !w.map.blocked_at(pos)
+                && FlowCache::supports_connectivity(&w.map)
+            {
+                // M4-dense-slot. У далёкого якоря окно 49×49 не содержит
+                // кандидатов. Проверяем достижимость прямо от бойца.
+                if !flow.prepare_connectivity(&w.map) {
+                    continue;
+                }
+                let (px, py) = crate::map::half_cell_of(pos);
+                let from = w
+                    .map
+                    .half_idx(px, py)
+                    .expect("свободная клетка внутри карты");
+                free = w
+                    .map
+                    .nearest_free_where(goal, FREE_SEARCH_R, Locomotion::Land, |p| {
+                        let cell = crate::map::half_cell_of(p);
+                        !slots.contains_key(&(field.x, field.y, cell))
+                            && flow.connected(from, w.map.half_idx(cell.0, cell.1).unwrap())
+                    });
+            } else if free.is_none() {
                 // Дальний участок проверяет штатное общее поле. При нехватке
                 // бюджета оставляем приказ как есть до следующего тика.
                 match flow.group_route(&w.map, pos, field) {
@@ -886,10 +938,17 @@ fn main_pass(
             // Если локального пути нет, обе стороны границы окна должны
             // вести к одному якорю. Иначе точное поле внутри окна и общее
             // снаружи могут направлять бойца обратно друг к другу.
-            let group = if personal && loose_slot {
+            // Одиночные приказы, в том числе выходы к разным rallytmp,
+            // сохраняют общий обход и внутри near. При недоступном прямом
+            // и локальном пути смена поля на этой границе разворачивала бойца.
+            let single =
+                !loose_slot && field == goal && !landing && !runaway && clear != Some(true);
+            let personal_detour = loose_slot && (personal || (march && clear == Some(false)));
+            let group = if personal_detour || single {
                 match flow.shared_approach(&w.map, pos, goal) {
                     Some(RouteStep::Pending) => continue,
                     Some(route) => route,
+                    None if single => flow.group_route(&w.map, pos, field),
                     None => RouteStep::Direction(V2::ZERO),
                 }
             } else if personal || near {
@@ -899,6 +958,12 @@ fn main_pass(
             };
             match group {
                 RouteStep::Direction(fd) if fd != V2::ZERO => fd.scale(step),
+                RouteStep::Unreachable if single => {
+                    // Общий якорь связан с целью, либо проверяли саму цель.
+                    // Второй запрос к той же компоненте только задержал бы Stop.
+                    no_route(&mut w.units[i], goal);
+                    continue;
+                }
                 _ if clear.unwrap_or_else(|| march_clear(&w.map, &mut march_blocks, pos, goal)) => {
                     delta.norm().scale(step)
                 }
@@ -1441,9 +1506,9 @@ fn ci_eps_angle() -> Fx {
 
 /// На дальнем марше одна колонна проходит одни и те же блоки карты.
 /// Проверяем целиком лишь встреченные блоки, каждый не более раза за проход.
-/// Размер блока влияет лишь на стоимость проверки. Даже одно препятствие
-/// внутри блока требует точной трассировки, оно может лежать в стороне.
-fn march_clear(map: &Map, blocks: &mut Vec<Option<bool>>, from: V2, to: V2) -> bool {
+/// В занятом блоке проверяем только препятствия, без повторного прохода
+/// по всем полуклеткам от начала маршрута.
+fn march_clear(map: &Map, blocks: &mut Vec<Option<u64>>, from: V2, to: V2) -> bool {
     const SIDE: i32 = 8;
     let (x, y) = crate::map::half_cell_of(from);
     let (tx, ty) = crate::map::half_cell_of(to);
@@ -1458,19 +1523,57 @@ fn march_clear(map: &Map, blocks: &mut Vec<Option<bool>>, from: V2, to: V2) -> b
         }
         let mut blocked = |bx: i32, by: i32| {
             let slot = &mut blocks[by as usize * stride + bx as usize];
-            *slot.get_or_insert_with(|| {
-                let (left, top) = (bx * SIDE, by * SIDE);
-                (top..h.min(top + SIDE))
-                    .any(|j| (left..w.min(left + SIDE)).any(|i| map.blocked_half(i, j)))
-            })
+            let (left, top) = (bx * SIDE, by * SIDE);
+            let mut cells = *slot.get_or_insert_with(|| {
+                let mut mask = 0;
+                for j in top..h.min(top + SIDE) {
+                    for i in left..w.min(left + SIDE) {
+                        if map.blocked_half(i, j) {
+                            mask |= 1 << ((j - top) * SIDE + i - left);
+                        }
+                    }
+                }
+                mask
+            });
+            while cells != 0 {
+                let bit = cells.trailing_zeros() as i32;
+                cells &= cells - 1;
+                let (i, j) = (left + bit % SIDE, top + bit / SIDE);
+                if (i, j) != (x, y)
+                    && (x.min(tx)..=x.max(tx)).contains(&i)
+                    && (y.min(ty)..=y.max(ty)).contains(&j)
+                    && crosses_cell(from, to, i, j)
+                {
+                    return true;
+                }
+            }
+            false
         };
         // Точный обход исключает стартовую полуклетку, но другие клетки
         // её блока могут лежать на пути. Проверяем этот блок отдельно.
-        if !blocked(x / SIDE, y / SIDE) && clear_segment::<SIDE>(from, to, blocked) {
-            return true;
-        }
+        return !blocked(x / SIDE, y / SIDE) && clear_segment::<SIDE>(from, to, blocked);
     }
     clear_land_segment(map, from, to)
+}
+
+/// Клетка уже внутри прямоугольника концов. Интервалы прохождения по
+/// обеим осям должны пересекаться. Равенство включает обе стороны угла,
+/// как в clear_segment. Для осевого хода достаточно проверки диапазона.
+fn crosses_cell(from: V2, to: V2, x: i32, y: i32) -> bool {
+    let cell = Fx::ONE.to_bits() / i64::from(crate::map::HALF_PER_TILE);
+    let entry = |a: Fx, b: Fx, index: i32| {
+        let edge = i64::from(index) * cell;
+        if b >= a {
+            edge - a.to_bits()
+        } else {
+            a.to_bits() - (edge + cell)
+        }
+    };
+    let dx = i128::from((to.x - from.x).abs().to_bits());
+    let dy = i128::from((to.y - from.y).abs().to_bits());
+    let start_x = i128::from(entry(from.x, to.x, x)) * dy;
+    let start_y = i128::from(entry(from.y, to.y, y)) * dx;
+    start_x <= start_y + i128::from(cell) * dx && start_y <= start_x + i128::from(cell) * dy
 }
 
 fn clear_land_segment(map: &Map, from: V2, to: V2) -> bool {
@@ -1522,6 +1625,76 @@ fn clear_segment<const SIDE: i32>(
         }
     }
     true
+}
+
+#[test]
+fn distant_slot_replacement_respects_reservations_and_the_fighters_component() {
+    use crate::map::{half_cell_center, half_cell_of, TAG_BUILDING, TAG_TERRAIN};
+    use crate::scenario::{m1_classes, CLASS_PIKEMAN};
+    use crate::snapshot::{load, save, state_hash};
+
+    for attack in [false, true] {
+        for sealed in [false, true] {
+            let mut map = Map::open(64, 32);
+            let isolated = half_cell_center(80, 30);
+            let field = half_cell_center(120, 30);
+            for (x, y) in [(79, 30), (81, 30), (80, 29), (80, 31)] {
+                map.set_tag_both(x, y, TAG_TERRAIN);
+            }
+            // За зданием лежат якорь и два из четырёх равных кандидатов.
+            for y in 0..map.half_height() {
+                map.set_tag_both(if sealed { 60 } else { 80 }, y, TAG_BUILDING);
+            }
+            map.set_tag_both(80, 30, 0);
+            let mut w = World::new(3, map, m1_classes());
+            let occupied = half_cell_center(79, 29);
+            for (i, goal) in [isolated, isolated, occupied, isolated]
+                .into_iter()
+                .enumerate()
+            {
+                let id = w.spawn(0, CLASS_PIKEMAN, half_cell_center(10, 22 + 3 * i as i32));
+                w.unit_mut(id).unwrap().order = Order::Move {
+                    goal,
+                    field: if i == 3 { isolated } else { field },
+                    loose_slot: i != 3,
+                    attack,
+                    arrived: false,
+                    dir: V2::ZERO,
+                    landing: false,
+                    runaway: false,
+                };
+            }
+            let mut restored = load(&save(&w).unwrap()).unwrap();
+            w.step(&[]);
+            restored.step(&[]);
+            assert_eq!(state_hash(&w), state_hash(&restored));
+            assert!(matches!(w.units[3].order, Order::Move { goal, .. } if goal == isolated));
+            if sealed {
+                assert_eq!(w.units[0].order, Order::Idle);
+                assert_eq!(w.units[1].order, Order::Idle);
+                continue;
+            }
+            for (i, expected) in [(79, 31), (78, 30), (79, 29)].into_iter().enumerate() {
+                let Order::Move {
+                    goal,
+                    attack: search,
+                    ..
+                } = w.units[i].order
+                else {
+                    panic!("lost move {i}");
+                };
+                assert_eq!(half_cell_of(goal), expected);
+                assert_eq!(search, attack);
+            }
+            restored = load(&save(&w).unwrap()).unwrap();
+            for _ in 0..5 {
+                w.step(&[]);
+                restored.step(&[]);
+                assert_eq!(state_hash(&w), state_hash(&restored));
+            }
+            assert_eq!(w.units[3].order, Order::Idle);
+        }
+    }
 }
 
 #[test]
@@ -1831,6 +2004,32 @@ fn march_blocks_match_half_cell_trace() {
                 "{from:?} → {to:?}"
             );
         }
+    }
+}
+
+#[test]
+fn march_block_crossings_match_exact_trace_on_edges_and_axes() {
+    let mut map = Map::open(12, 12);
+    for (x, y) in [(7, 8), (8, 7), (15, 15), (23, 23), (0, 0)] {
+        map.set_tag_both(x, y, crate::map::TAG_TERRAIN);
+        let mut blocks = Vec::new();
+        let points = [0, 1, 15, 16, 17, 31, 32, 33, 46, 47];
+        let point = |x, y| V2::new(Fx::from_num(x) / 4, Fx::from_num(y) / 4);
+        for x in points {
+            for y in points {
+                for tx in points {
+                    for ty in points {
+                        let (a, b) = (point(x, y), point(tx, ty));
+                        assert_eq!(
+                            march_clear(&map, &mut blocks, a, b),
+                            clear_land_segment(&map, a, b),
+                            "{a:?} → {b:?} obstacle ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+        map.set_tag_both(x, y, crate::map::TAG_NONE);
     }
 }
 

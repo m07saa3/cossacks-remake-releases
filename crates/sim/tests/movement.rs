@@ -442,6 +442,238 @@ fn isolated_loose_slot_changes_only_its_own_destination() {
     }
 }
 
+#[test]
+fn single_move_keeps_the_detour_at_the_formation_margin() {
+    use sim::map::{half_cell_center, TAG_NONE, TAG_TERRAIN};
+
+    let mut map = Map::open(64, 64);
+    for y in 0..map.half_height() {
+        for x in 0..map.half_width() {
+            map.set_tag_both(x, y, TAG_TERRAIN);
+        }
+    }
+    // M4-center-exit, первый круг. До цели путь через y=38, до
+    // общего якоря (72,72) через y=96. Оба поворота за окном цели.
+    for (x0, y0, x1, y1) in [
+        (62, 64, 68, 64),
+        (62, 38, 62, 64),
+        (62, 38, 72, 38),
+        (72, 38, 72, 96),
+        (68, 64, 68, 96),
+        (68, 96, 72, 96),
+    ] {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                map.set_tag_both(x, y, TAG_NONE);
+            }
+        }
+    }
+    let start = half_cell_center(66, 64);
+    let goal = half_cell_center(72, 64);
+    for attack in [false, true] {
+        let mut w = World::new(19, map.clone(), scenario::m1_classes());
+        let unit = w.spawn(0, CLASS_PIKEMAN, start);
+        w.step(&[Command::Move {
+            units: vec![unit],
+            goal,
+            dir: V2::from_int(1, 0),
+            attack,
+        }]);
+        assert!(w.units[0].pos.x > start.x, "attack={attack}");
+        let mut restored = load(&save(&w).unwrap()).unwrap();
+        for _ in 0..1200 {
+            let u = &w.units[0];
+            assert!(!w.map.blocked_at(u.pos));
+            assert!(matches!(
+                u.order,
+                Order::Move { goal: g, field, loose_slot: false, attack: search, .. }
+                    if g == goal && field == goal && search == attack
+            ));
+            if u.pos == goal {
+                break;
+            }
+            w.step(&[]);
+            restored.step(&[]);
+        }
+        assert_eq!(state_hash(&w), state_hash(&restored));
+        assert_eq!(w.units[0].pos, goal, "attack={attack}");
+        assert!(matches!(
+            w.units[0].order,
+            Order::Move { arrived: true, .. }
+        ));
+    }
+}
+
+#[test]
+fn attack_move_crosses_the_personal_window_without_reversing() {
+    use sim::map::TAG_BUILDING;
+    let point = |x: &str, y: &str| V2::new(Fx::lit(x), Fx::lit(y));
+    // match-244200, №467/706. Только ближайшие препятствия из снимка
+    // полуклеток, без соседей. Снаружи окна общий вектор ведёт обратно.
+    for (start, goal, rows) in [
+        (
+            point("26.5052718618", "30.741456555"),
+            point("14.3350687006", "26.5705907466"),
+            &[
+                (59, 49, 50),
+                (60, 45, 51),
+                (61, 44, 52),
+                (62, 43, 52),
+                (63, 44, 51),
+                (64, 45, 50),
+                (65, 46, 49),
+                (66, 47, 48),
+            ][..],
+        ),
+        (
+            point("30.0719764961", "35.537837768"),
+            point("13.8601548215", "54.3570435042"),
+            &[
+                (68, 61, 62),
+                (70, 55, 56),
+                (71, 54, 57),
+                (72, 53, 58),
+                (73, 52, 60),
+                (74, 52, 60),
+                (75, 53, 60),
+                (76, 54, 59),
+                (77, 55, 58),
+                (78, 55, 57),
+            ][..],
+        ),
+    ] {
+        let mut map = Map::open(64, 64);
+        for &(y, left, right) in rows {
+            for x in left..=right {
+                map.set_tag_both(x, y, TAG_BUILDING);
+            }
+        }
+        let mut classes = scenario::m1_classes();
+        classes[CLASS_PIKEMAN as usize].speed = Fx::from_num(6) / 5;
+        let mut w = World::new(19, map, classes);
+        let id = w.spawn(0, CLASS_PIKEMAN, start);
+        personal_move(
+            &mut w,
+            id,
+            goal,
+            point("12.9457006454", "39.7558441162"),
+            true,
+        );
+        for _ in 0..1000 {
+            w.step(&[]);
+            assert!(!w.map.blocked_at(w.units[0].pos));
+            if w.units[0].pos == goal {
+                break;
+            }
+        }
+        assert_eq!(w.units[0].pos, goal);
+    }
+}
+
+#[test]
+fn isolated_group_anchor_keeps_the_middle_rider_marching() {
+    use sim::map::{half_cell_center, half_cell_of, TAG_TERRAIN};
+    for attack in [false, true] {
+        for divided in [false, true] {
+            let mut w = World::new(19, Map::open(80, 64), scenario::m1_classes());
+            let units = (0..3)
+                .map(|i| w.spawn(0, scenario::CLASS_REITER, Map::tile_center(8 + i, 32)))
+                .collect::<Vec<_>>();
+            let click = V2::new(Fx::lit("64.5"), Fx::lit("32.8125"));
+            let cmd = Command::Move {
+                units,
+                goal: click,
+                dir: V2::from_int(1, 0),
+                attack,
+            };
+            let mut control = w.clone();
+            control.step(std::slice::from_ref(&cmd));
+            let Order::Move { goal, .. } = control.units[1].order else {
+                unreachable!()
+            };
+            // Оба назначения после проекции попадают в (128,65).
+            let pocket = half_cell_center(128, 65);
+            for (x, y) in [
+                (127, 65),
+                (129, 65),
+                (128, 64),
+                (128, 66),
+                (126, 65),
+                (127, 64),
+                (127, 66),
+            ] {
+                w.map.set_tag_both(x, y, TAG_TERRAIN);
+            }
+            if divided {
+                // Ближайшая свободная точка справа недоступна с места старта.
+                for y in 0..w.map.half_height() {
+                    if y != 65 {
+                        w.map.set_tag_both(128, y, TAG_TERRAIN);
+                    }
+                }
+            }
+            assert_eq!(w.map.nearest_free(click, 16), Some(pocket));
+            assert_eq!(w.map.nearest_free(goal, 16), Some(pocket));
+            let mut single = w.clone();
+            personal_move(
+                &mut single,
+                sim::UnitId {
+                    index: 1,
+                    generation: 0,
+                },
+                pocket,
+                pocket,
+                attack,
+            );
+            single.step(&[]);
+            assert_eq!(single.units[1].order, Order::Idle);
+
+            w.step(&[cmd]);
+            let mut restored = load(&save(&w).unwrap()).unwrap();
+            let mut goals = Vec::new();
+            for (i, u) in w.units.iter().enumerate() {
+                let Order::Move {
+                    goal,
+                    field,
+                    attack: search,
+                    ..
+                } = u.order
+                else {
+                    panic!("потерян приказ {i}");
+                };
+                assert_eq!((field, search), (pocket, attack));
+                if i != 1 {
+                    assert!(
+                        matches!(control.units[i].order, Order::Move { goal: expected, .. } if expected == goal)
+                    );
+                }
+                assert_ne!(goal, pocket);
+                assert!(!w.map.blocked_at(goal));
+                assert!(!goals
+                    .iter()
+                    .any(|&other| half_cell_of(other) == half_cell_of(goal)));
+                goals.push(goal);
+            }
+            if divided {
+                assert!(goals[1].x < pocket.x);
+            }
+            for _ in 0..1000 {
+                w.step(&[]);
+                restored.step(&[]);
+                assert!(w.units.iter().all(|u| !w.map.blocked_at(u.pos)));
+                if w.units.iter().zip(&goals).all(|(u, &goal)| u.pos == goal) {
+                    break;
+                }
+            }
+            assert_eq!(state_hash(&w), state_hash(&restored));
+            for (u, goal) in w.units.iter().zip(goals) {
+                assert_eq!(u.pos, goal);
+                assert!(matches!(u.order, Order::Move { arrived: true, .. }));
+            }
+        }
+    }
+}
+
 /// Происхождение цели принадлежит отдельному приказу, в том числе в хвосте
 /// очереди. Наличие смещения у одиночного юнита не делает его группой.
 #[test]

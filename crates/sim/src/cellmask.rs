@@ -23,6 +23,15 @@ pub(crate) struct CellMask {
 }
 
 impl CellMask {
+    #[cfg(test)]
+    pub(crate) fn empty_area(w: i32, h: i32) -> Self {
+        Self {
+            w,
+            h,
+            bits: vec![0; (w as usize * h as usize).div_ceil(64)],
+        }
+    }
+
     /// Ширина карты в полуклетках на момент построения.
     pub(crate) fn width(&self) -> i32 {
         self.w
