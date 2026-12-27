@@ -18,8 +18,12 @@ use sim::replay::{Replay, REPLAY_VERSION};
 use sim::snapshot::{save, state_hash};
 use sim::{Command, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 mod handoff;
+mod journal;
+use journal::Journal;
+pub use journal::ReplayCheckpoint;
 #[cfg(test)]
 mod local_tests;
 #[cfg(test)]
@@ -109,9 +113,8 @@ pub struct HostSession {
     migration: Option<(u32, u64)>,
     migrated: bool,
     world: World,
-    /// Карта до расстановки. При воспроизведении deploy заново займёт
-    /// полуклетки стартовых зданий, а команды добавят остальные постройки.
-    start_map: sim::Map,
+    /// Неизменяемые исходные данные матча, общие для всех записей повтора.
+    replay_start: Arc<Replay>,
     cfg: HostConfig,
     /// Скриптованные команды сценария (отсортированы по тику) — вливаются
     /// в батчи своих тиков наравне с клиентскими.
@@ -120,13 +123,7 @@ pub struct HostSession {
     /// Команды клиентов, назначенные на ближайший будущий тик.
     pending: Vec<Command>,
     /// Журнал батчей от тика 0: `journal[t]` — команды тика t.
-    journal: Vec<Vec<Command>>,
-    /// Ресурсы игроков стартового мира — для реплея с тика 0 (текущий мир
-    /// их уже потратил, а реплей обязан начинать с исходных).
-    start_resources: Vec<[i64; sim::NUM_RESOURCES]>,
-    /// Объекты ресурсов стартового мира — по той же причине, что и ресурсы:
-    /// команд, создающих их, нет, а реплей обязан начинать с той же рощи.
-    start_nodes: Vec<sim::ResourceNode>,
+    journal: Journal,
     /// Кольцо (tick, hash) хоста на тиках `% HASH_PERIOD == 0`.
     hash_ring: VecDeque<(u64, u64)>,
     checkpoint: Checkpoint,
@@ -208,10 +205,7 @@ impl HostSession {
             })
             .collect();
         scripted.sort_by_key(|(t, _)| *t); // стабильная: порядок внутри тика сохранён
-        let start_resources = (0..sim::MAX_PLAYERS as u8)
-            .map(|o| world.resources(o))
-            .collect();
-        let start_nodes = world.nodes.clone();
+        let replay_start = Arc::new(Self::replay_start(&world, &cfg, start_map));
         let mut host = HostSession {
             session: 0,
             upload: Default::default(),
@@ -225,14 +219,12 @@ impl HostSession {
                 bytes: Default::default(),
             },
             world,
-            start_map,
+            replay_start,
             cfg,
             scripted,
             scripted_next: 0,
             pending: Vec::new(),
-            journal: Vec::new(),
-            start_resources,
-            start_nodes,
+            journal: Journal::default(),
             hash_ring: VecDeque::new(),
             slots,
             reserved_side: None,
@@ -1286,7 +1278,6 @@ impl HostSession {
         cmds.append(&mut self.pending);
 
         debug_assert_eq!(self.journal.len() as u64, t, "журнал без дыр от тика 0");
-        self.journal.push(cmds.clone());
         let batch = HostMsg::Batch {
             tick: t,
             cmds: cmds.clone(),
@@ -1302,6 +1293,7 @@ impl HostSession {
         }
 
         self.world.step(&cmds);
+        self.journal.push(cmds);
         self.mark_boundary();
     }
 
@@ -1422,7 +1414,7 @@ impl HostSession {
                 let tick = sync.next_tick;
                 let msg = HostMsg::Batch {
                     tick,
-                    cmds: self.journal[tick as usize].clone(),
+                    cmds: self.journal.batch(tick as usize).clone(),
                 };
                 let size = msg.encode().map_or(usize::MAX, |bytes| bytes.len());
                 // A single journal batch is indivisible. Send a large one only
@@ -1455,24 +1447,39 @@ impl HostSession {
 
     /// Полный журнал матча как реплей ядра; expected_hash — текущая голова.
     pub fn replay(&self) -> Replay {
+        self.journal
+            .replay(&self.replay_start, self.world.tick, state_hash(&self.world))
+    }
+
+    /// Последний готовый сетевой снимок, даже если advance успел пройти
+    /// ещё несколько тиков. Журнал и хеш относятся к одной границе.
+    pub fn replay_checkpoint(&self) -> ReplayCheckpoint {
+        ReplayCheckpoint {
+            start: self.replay_start.clone(),
+            journal: self.journal.clone(),
+            tick: self.checkpoint.tick,
+            hash: self.checkpoint.hash,
+        }
+    }
+
+    fn replay_start(world: &World, cfg: &HostConfig, start_map: sim::Map) -> Replay {
         Replay {
             version: REPLAY_VERSION,
-            seed: self.cfg.seed,
-            map: self.start_map.clone(),
-            classes: self.world.classes.clone(),
-            building_classes: self.world.building_classes.clone(),
+            seed: cfg.seed,
+            map: start_map,
+            classes: world.classes.clone(),
+            building_classes: world.building_classes.clone(),
             // Объекты ресурсов пишем стартовыми: команд, создающих их, нет —
             // они приходят только из сценария, и прогон реплея обязан
             // начинаться с той же рощи.
-            nodes: self.start_nodes.clone(),
-            // Декор земли неизменен, поэтому берётся прямо из мира.
-            decor: self.world.decor.clone(),
+            nodes: world.nodes.clone(),
+            decor: world.decor.clone(),
             // Справочник апгрейдов и нации игроков — статика матча, ядро их
             // не мутирует (как классы и лимит населения).
-            upgrades: self.world.upgrade_defs.clone(),
-            upgrade_effects: self.world.upgrade_effects.clone(),
+            upgrades: world.upgrade_defs.clone(),
+            upgrade_effects: world.upgrade_effects.clone(),
             nations: (0..sim::MAX_PLAYERS as u8)
-                .map(|owner| self.world.player(owner).nation)
+                .map(|owner| world.player(owner).nation)
                 .collect(),
             // Стороны — тоже статика матча (союзы в партии не меняются,
             // docs/spec/match-frame.md §4.2). Пишем УЖЕ перенумерованные
@@ -1480,38 +1487,35 @@ impl HostSession {
             // `setup_teams` — неподвижная точка на своём выходе (тест
             // `teams.rs::setup_teams_is_a_fixed_point_of_its_own_output`).
             teams: (0..sim::MAX_PLAYERS as u8)
-                .map(|owner| self.world.player(owner).team())
+                .map(|owner| world.player(owner).team())
                 .collect(),
-            start_resources: self.start_resources.clone(),
+            start_resources: (0..sim::MAX_PLAYERS as u8)
+                .map(|owner| world.resources(owner))
+                .collect(),
             // Стартовая расстановка — настройка матча, а не журнал: её юниты
             // родились ДО первого тика и командами не воспроизводятся.
             // Хост несёт её в конфиге ровно ради этой строки: без неё
             // записанный реплей поднялся бы с пустой картой.
-            start: self.cfg.start.clone(),
+            start: cfg.start.clone(),
             // Настройка матча, а не состояние: ядро её не мутирует, поэтому
             // берётся из текущего мира (`sim::population`).
-            population_limit: self.world.population_limit(),
+            population_limit: world.population_limit(),
             // Опция «монгольфьеры» — того же рода (`sim::upgrade::balloon`).
-            balloon: self.world.balloon_option(),
+            balloon: world.balloon_option(),
             // Опции содержания и рамки партии — того же рода настройки МАТЧА
             // (мир их не мутирует, `peacetime` хранится кодом).
-            difficulty: self.world.difficulty(),
-            famine: self.world.famine_option(),
-            peacetime: self.world.peacetime_option(),
-            cannons: self.world.cannons_option(),
-            marketdip: self.world.marketdip_option(),
-            capture: self.world.capture_option(),
+            difficulty: world.difficulty(),
+            famine: world.famine_option(),
+            peacetime: world.peacetime_option(),
+            cannons: world.cannons_option(),
+            marketdip: world.marketdip_option(),
+            capture: world.capture_option(),
             // Опции генератора — тоже настройка матча: они уже разыграны и
             // лежат в мире, ядро их не мутирует (`sim::start::MapOptions`).
-            map_options: self.world.map_options(),
-            ticks: self.world.tick,
-            commands: self
-                .journal
-                .iter()
-                .enumerate()
-                .flat_map(|(t, cmds)| cmds.iter().map(move |c| (t as u64, c.clone())))
-                .collect(),
-            expected_hash: state_hash(&self.world),
+            map_options: world.map_options(),
+            ticks: 0,
+            commands: Vec::new(),
+            expected_hash: 0,
         }
     }
 }

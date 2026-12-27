@@ -8,6 +8,7 @@
 //! лечит клиентов снапшотами и пишет полный реплей матча.
 
 mod atomic_file;
+mod checkpoint;
 mod mapgen;
 mod resume;
 mod room_archive;
@@ -636,16 +637,6 @@ fn match_replay(args: &HostArgs) -> sim::Replay {
     replay
 }
 
-/// Атомарная запись реплея: tmp рядом + rename (std::fs::rename на Windows —
-/// MoveFileExW с REPLACE_EXISTING, существующий файл перезаписывается).
-fn write_replay(path: &Path, host: &HostSession) -> anyhow::Result<()> {
-    let bytes = host
-        .replay()
-        .encode()
-        .map_err(|e| anyhow!("кодек реплея: {e}"))?;
-    atomic_file::Pending::write(path, &bytes)?.publish()
-}
-
 /// Серверный цикл: мир сценария → UDP-порт → тики 20 Гц до стоп-флага или
 /// лимита `ticks`. `status` дёргается из этого же потока (Listening — сразу
 /// после bind, Summary — раз в ~10 с). Выход по стоп-флагу и по лимиту
@@ -975,6 +966,7 @@ fn run(
     if let Some(link) = local.as_ref() {
         transport.authorize_local(link);
     }
+    let writer = checkpoint::Writer::start(record_path.clone())?;
     status(HostStatus::Listening {
         addr: transport.local_addr(),
     });
@@ -1031,7 +1023,7 @@ fn run(
             if waiting_for_solo {
                 break;
             }
-            write_replay(&record_path, &host)?;
+            writer.finish(&host)?;
             println!(
                 "[net-host] стоп-флаг: реплей дописан → {}",
                 record_path.display()
@@ -1150,16 +1142,7 @@ fn run(
         let cp = head - head % CHECKPOINT_PERIOD;
         if cp > attempted_cp {
             attempted_cp = cp;
-            // Журнал остаётся в памяти. Следующий чекпойнт включает всю
-            // историю. При завершении матча ошибка записи возвращается вызывающему.
-            match write_replay(&record_path, &host) {
-                Ok(()) => println!(
-                    "[net-host] чекпойнт tick={cp}: реплей обновлён (журнал {head} тиков)"
-                ),
-                Err(e) => println!(
-                    "[net-host] чекпойнт tick={cp}: повтор не записан, повторим на следующей границе: {e:#}"
-                ),
-            }
+            writer.submit(host.replay_checkpoint());
         }
 
         // 4б) Автосейв по расписанию оригинала (`doprogress.inc:524-537`):
@@ -1217,7 +1200,7 @@ fn run(
         if args.ticks > 0 && head >= args.ticks {
             host.finish_handoff();
             transport.close_match(&mut host);
-            write_replay(&record_path, &host)?;
+            writer.finish(&host)?;
             println!(
                 "[net-host] лимит {} тиков достигнут: реплей дописан → {}",
                 args.ticks,

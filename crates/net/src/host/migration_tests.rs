@@ -312,7 +312,7 @@ fn late_join_rejoin_then_migration_preserves_replay_and_future_ticks() {
         assert_eq!(host.world().tick, t, "время простоя не отыгрывается");
         host.advance(MS_PER_TICK);
         assert_eq!(host.world().tick, t + 1);
-        assert_eq!(host.journal[t as usize].len(), 2);
+        assert_eq!(host.journal.batch(t as usize).len(), 2);
         send(
             &mut host,
             &net,
@@ -331,7 +331,10 @@ fn late_join_rejoin_then_migration_preserves_replay_and_future_ticks() {
             );
         }
         assert_eq!(host.world().tick, 900);
-        assert_eq!(host.journal[860], vec![Command::Stop { units: vec![] }; 2]);
+        assert_eq!(
+            host.journal.batch(860),
+            &vec![Command::Stop { units: vec![] }; 2]
+        );
         let hash = state_hash(host.world());
         assert_eq!(state_hash(local.world().unwrap()), hash);
         assert_eq!(state_hash(former.world().unwrap()), hash);
