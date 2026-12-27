@@ -62,6 +62,123 @@ fn move_to_free_slot_around_blocked_field_or_near_segment() {
     }
 }
 
+/// hits.csv:384775–384779, тик 100144. Координаты и повторяющийся
+/// личный слот сохранены. Рельеф заменён сплошной преградой с обходом.
+#[test]
+fn five_marchers_leave_the_mountain_edge_after_a_snapshot() {
+    let field = V2::new(Fx::lit("161.6008148193"), Fx::lit("52.6472206116"));
+    let slots = [
+        (
+            V2::new(Fx::lit("162.5062814653"), Fx::lit("59.0003009615")),
+            V2::new(Fx::lit("157.25"), Fx::lit("50.75")),
+        ),
+        (
+            V2::new(Fx::lit("165.2500126816"), Fx::lit("59.0001244505")),
+            V2::new(Fx::lit("165.25"), Fx::lit("49.75")),
+        ),
+        (
+            V2::new(Fx::lit("163.499395375"), Fx::lit("59.0252743908")),
+            V2::new(Fx::lit("163.25"), Fx::lit("48.75")),
+        ),
+        (
+            V2::new(Fx::lit("163.125994425"), Fx::lit("59.0002593782")),
+            V2::new(Fx::lit("163.25"), Fx::lit("48.75")),
+        ),
+        (
+            V2::new(Fx::lit("162.5411640028"), Fx::lit("59.0128487353")),
+            V2::new(Fx::lit("157.75"), Fx::lit("50.25")),
+        ),
+    ];
+    for attack in [false, true] {
+        let mut w = World::new(1, Map::open(192, 96), scenario::m1_classes());
+        for (pos, goal) in slots {
+            let id = w.spawn(0, CLASS_PIKEMAN, pos);
+            personal_move(&mut w, id, goal, field, attack);
+        }
+        let mut restored = load(&save(&w).unwrap()).unwrap();
+        for world in [&mut w, &mut restored] {
+            for x in 159..=166 {
+                for y in 52..=58 {
+                    world.map.set_blocked(x, y, true);
+                }
+            }
+            assert!(world.map.blocked_at(field));
+        }
+        for _ in 0..1000 {
+            w.step(&[]);
+            restored.step(&[]);
+            assert!(w.units.iter().all(|u| !w.map.blocked_at(u.pos)));
+            if w.units
+                .iter()
+                .all(|u| matches!(u.order, Order::Move { arrived: true, .. }))
+            {
+                break;
+            }
+        }
+        assert_eq!(state_hash(&w), state_hash(&restored));
+        for (i, u) in w.units.iter().enumerate() {
+            assert!(
+                matches!(u.order, Order::Move { arrived: true, .. }),
+                "№{i}, {:?} {:?}",
+                u.pos,
+                u.order
+            );
+            assert!(u.pos.y < Fx::from_num(52));
+        }
+    }
+}
+
+/// onmousedown.inc:809–858, writemove.inc:85–125. Реальный приказ
+/// группе в занятую точку. Проверяем центр, личные места и обход.
+#[test]
+fn blocked_group_anchor_is_projected_before_the_march() {
+    for attack in [false, true] {
+        let mut map = Map::open(48, 48);
+        map.set_blocked(26, 24, true);
+        for y in 20..=28 {
+            map.set_blocked(18, y, true);
+        }
+        let mut w = World::new(19, map, scenario::m1_classes());
+        let units = (0..5)
+            .map(|i| w.spawn(0, CLASS_PIKEMAN, Map::tile_center(10, 22 + i)))
+            .collect();
+        w.step(&[Command::Move {
+            units,
+            goal: Map::tile_center(26, 24),
+            attack,
+            dir: V2::from_int(1, 0),
+        }]);
+        let mut fields = Vec::new();
+        for u in &w.units {
+            let Order::Move { field, goal, .. } = u.order else {
+                panic!("нет приказа");
+            };
+            assert!(!w.map.blocked_at(field) && !w.map.blocked_at(goal));
+            fields.push(field);
+        }
+        assert!(fields.iter().all(|field| *field == fields[0]));
+        for _ in 0..1000 {
+            w.step(&[]);
+            assert!(w.units.iter().all(|u| !w.map.blocked_at(u.pos)));
+            if w.units
+                .iter()
+                .all(|u| matches!(u.order, Order::Move { arrived: true, .. }))
+            {
+                break;
+            }
+        }
+        for u in &w.units {
+            assert!(
+                matches!(u.order, Order::Move { arrived: true, .. }),
+                "{:?} {:?}",
+                u.pos,
+                u.order
+            );
+            assert!(u.pos.x > Fx::from_num(20));
+        }
+    }
+}
+
 /// Два стоящих соседа выталкивают бойца к углу препятствия.
 /// Из якоря место видно, но из текущей позиции прямой путь закрыт.
 #[test]
