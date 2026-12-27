@@ -978,6 +978,46 @@ mod tests {
     }
 
     #[test]
+    fn water_zero_direction_alone_cannot_confirm_an_empty_track() {
+        let mut map = Map::open(32, 32);
+        for z in 0..map.half_height() {
+            for x in 0..map.half_width() {
+                if x != 32 {
+                    map.set_tag_both(x, z, TAG_WATER);
+                }
+            }
+        }
+        let mut cache = FlowCache::default();
+        cache.use_water();
+        let pos = Map::tile_center(4, 4);
+        let other_side = Map::tile_center(24, 4);
+        let outside = Map::tile_center(32, 4);
+        for goal in [pos, other_side, outside] {
+            assert_eq!(cache.dir(&map, pos, goal), V2::ZERO);
+        }
+        assert_eq!(
+            cache.exact_route(&map, pos, pos),
+            RouteStep::Direction(V2::ZERO)
+        );
+        assert_eq!(
+            cache.exact_route(&map, pos, outside),
+            RouteStep::Unreachable
+        );
+        cache.clear();
+        cache.begin_tick();
+        assert!(matches!(
+            cache.exact_route(&map, pos, Map::tile_center(4, 25)),
+            RouteStep::Direction(_)
+        ));
+        assert_eq!(cache.exact_route(&map, pos, other_side), RouteStep::Pending);
+        cache.begin_tick();
+        assert_eq!(
+            cache.exact_route(&map, pos, other_side),
+            RouteStep::Unreachable
+        );
+    }
+
+    #[test]
     fn water_anchor_tracks_the_ship_mask_at_the_coast() {
         let mut map = Map::open(40, 40);
         // Узкий канал рядом с сухим центром грубой ячейки.

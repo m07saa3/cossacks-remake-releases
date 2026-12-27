@@ -439,6 +439,57 @@ fn landing_lowers_the_ramp_after_one_point_three_seconds() {
     );
 }
 
+/// N-K104. Коридор восточного парома в X,Z (objcustom.cfg:26628–26638,
+/// progress/progress.inc/nothing.inc:241–265). При сходе первый кадр
+/// пассажира стоит в центре корпуса и смотрит от конца аппарели.
+#[test]
+fn eastbound_ferry_disembarks_at_the_hull_facing_west() {
+    use sim::map::half_cell_center;
+    let mut map = Map::open(64, 64);
+    for z in 0..map.half_height() {
+        for x in 0..64 {
+            map.set_tag_both(x, z, TAG_WATER);
+        }
+    }
+    let mut w = World::new(7, map, classes());
+    let start = half_cell_center(63, 40);
+    let east = V2::from_int(1, 0);
+    let f = w.spawn(0, CLASS_FERRY, start);
+    w.units[f.index as usize].facing = east;
+    // Вход Command::Landing в ядре использует шаг свободной группы.
+    let pitch = sim::formation::group_pitch_px(w.classes[CLASS_FERRY as usize].radius);
+    w.step(&[Command::Landing {
+        units: vec![f],
+        goal: start + east.scale(sim::formation::px(pitch) / 2),
+        dir: east,
+    }]);
+    moor(&mut w, f);
+    let ramp = w.unit(f).unwrap().rally.unwrap();
+    assert_eq!(ramp - start, east.scale(ratio(11, 2)));
+    let id = w.spawn(0, CLASS_PIKEMAN, ramp);
+    w.step(&[Command::Board {
+        units: vec![id],
+        target: f,
+    }]);
+    for _ in 0..300 {
+        if w.unit(id).unwrap().aboard.is_some() {
+            break;
+        }
+        w.step(&[]);
+    }
+    assert_eq!(w.unit(id).unwrap().aboard, Some(f));
+    w.step(&[Command::UnloadAll { units: vec![f] }]);
+    let passenger = w.unit(id).unwrap();
+    assert_eq!(passenger.aboard, None);
+    assert!(passenger.is_being_born());
+    assert!(matches!(
+        passenger.order,
+        Order::LeaveTransport { index: 1, .. }
+    ));
+    assert_eq!(passenger.pos, start);
+    assert_eq!(passenger.facing, V2::from_int(-1, 0));
+}
+
 /// Приказ движения ПОДНИМАЕТ аппарель: отмена отложенного `SetRallyPoint`
 /// (miscext.script:325-326) и сброс rally (`:332-336`).
 #[test]

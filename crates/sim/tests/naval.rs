@@ -411,6 +411,37 @@ fn beached_ship_orders_itself_to_water() {
     );
 }
 
+/// N-K104 §8.5. Диагностика водной маски для одного и того же Move.
+/// В этой модели корпус может пересечь кромку из 63, из 62 для этого
+/// потребовалось бы сначала войти в ещё одну сухую полуклетку.
+#[test]
+fn beached_ship_water_mask_depends_on_the_starting_half_cell() {
+    use sim::map::{half_cell_center, half_cell_of};
+    let goal = half_cell_center(40, 72);
+    for (start_z, expected_z) in [(62, 62), (63, 64)] {
+        let mut w = world(sea_map(32));
+        let id = w.spawn(0, CLASS_BOAT, half_cell_center(40, start_z));
+        let u = &mut w.units[id.index as usize];
+        u.facing = V2::from_int(0, 1);
+        u.order = Order::Move {
+            field: goal,
+            goal,
+            loose_slot: false,
+            arrived: false,
+            attack: false,
+            dir: u.facing,
+            landing: false,
+            runaway: false,
+        };
+        for _ in 0..12 {
+            w.step(&[]);
+        }
+        let u = w.unit(id).unwrap();
+        assert_eq!(half_cell_of(u.pos), (40, expected_z));
+        assert!(matches!(u.order, Order::Move { arrived: false, .. }));
+    }
+}
+
 /// Ветка НЕ трогает корабль, который уже на воде, — иначе он каждые 3.075 с
 /// получал бы приказ в голову очереди (`nothing.inc:574`).
 #[test]
