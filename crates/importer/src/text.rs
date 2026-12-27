@@ -1,9 +1,10 @@
 //! Текстовые форматы GSC: `.prop` / `.actor` / `.mat` (пары «ключ = значение»
-//! с refurl-наследованием) и `.aaf` (библиотеки анимационных циклов).
+//! с наследованием, для `.mat` — `refurl` и `refkey`) и `.aaf` (библиотеки анимационных циклов).
 //!
-//! Для M0 refurl-цепочки не разворачиваем: нужные ключи юниты задают явно,
+//! Для M0 refurl-цепочки юнитов не разворачиваем: нужные ключи юниты задают явно,
 //! отсутствие ключа компенсируется фолбэком на sid (см. `load_unit`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -127,7 +128,7 @@ pub fn parse_aaf(text: &str) -> Result<Vec<AnimCycle>> {
 }
 
 /// Режим смешивания материала — `Material.BlendingMode` (перечисление
-/// GLScene `TBlendingMode`). В поставке игры встречаются ровно четыре
+/// GLScene `TBlendingMode`). Под `data/materials` встречаются ровно четыре
 /// значения: `bmOpaque` (`ref/refunit.mat:17`, `ref/refbuilding.mat:17`),
 /// `bmAlphaTest50` (`ref/refbase.mat:17`, `buildings/buildings.mat:543`),
 /// `bmTransparency` (`env/env.mat:572`, `:1387`, `misc/misc.mat:35`),
@@ -145,7 +146,7 @@ pub enum BlendingMode {
 }
 
 /// Отсечение граней — `Material.FaceCulling` (GLScene `TFaceCulling`).
-/// В данных игры два значения: `fcCull` (`ref/refunit.mat:18`,
+/// Под `data/materials` два значения: `fcCull` (`ref/refunit.mat:18`,
 /// `ref/refbuilding.mat:18`, `ref/refpfx.mat:4`) и `fcNoCull`
 /// (`ref/refbase.mat:18` — двусторонние листва и декор окружения).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,8 +171,8 @@ pub struct Rgba {
 }
 
 impl Rgba {
-    /// Серый цвет `v` с непрозрачностью 1 — форма всех цветов в данных игры
-    /// (`Red = Green = Blue`, `Alpha = 1`; проверено по всем `.mat`).
+    /// Серый цвет `v` с непрозрачностью 1 — форма всех цветов в `data/materials`
+    /// (`Red = Green = Blue`, `Alpha = 1`; проверено по всем 15 `.mat` этого корня).
     pub const fn splat(v: f32) -> Self {
         Self {
             r: v,
@@ -203,7 +204,7 @@ pub struct FaceProperties {
 impl Default for FaceProperties {
     /// Умолчания OpenGL (`glMaterial`): ambient 0.2, diffuse 0.8, specular и
     /// emission — 0, shininess 0. До них доходит только материал, у которого
-    /// свойств нет ни у себя, ни в шаблоне: в поставке это пять карт нормалей
+    /// свойств нет ни у себя, ни в шаблоне: в `data/materials` это пять карт нормалей
     /// (`ref/refnormalmap.mat:2,7,12,17,22` через `ref/refnormal.mat`, где
     /// секций `*Properties` нет вовсе) и `ref/refcubemap.mat`. Все боевые
     /// материалы берут числа из шаблона.
@@ -244,12 +245,12 @@ pub struct MaterialInfo {
     /// `Material.BackProperties`.
     pub back: FaceProperties,
     /// `MaterialOptions.moNoLighting`: материал рисуется без освещения.
-    /// В поставке False у всех девяти шаблонов, где ключ вообще есть
+    /// Под `data/materials` False у всех девяти шаблонов, где ключ вообще есть
     /// (`ref/refunit.mat:21`, `ref/refbase.mat:21`, …) — поле заведено,
     /// потому что шейдеры оригинала его читают.
     pub no_lighting: bool,
     /// `MaterialOptions.moIgnoreFog`: туман к материалу не применяется.
-    /// Тоже False во всех шаблонах (`ref/refbase.mat:20`).
+    /// Тоже False во всех шаблонах `data/materials` (`ref/refbase.mat:20`).
     pub ignore_fog: bool,
 }
 
@@ -291,10 +292,10 @@ pub type MaterialIndex = std::collections::BTreeMap<String, MaterialInfo>;
 type MaterialCache = std::collections::HashMap<PathBuf, std::sync::Arc<MaterialIndex>>;
 static MATERIALS: std::sync::Mutex<Option<MaterialCache>> = std::sync::Mutex::new(None);
 
-/// Все именованные материалы игры с развёрнутыми шаблонами `refurl`.
+/// Именованные материалы из `data/materials` с развёрнутыми шаблонами.
 ///
 /// Обход `data\materials` делается один раз на процесс и на папку игры:
-/// прежний `find_material` перечитывал все 15 файлов (860 секций) на КАЖДЫЙ
+/// прежний `find_material` перечитывал все 15 файлов (872 секции) на КАЖДЫЙ
 /// вызов, а зовут его на каждую модель. Папка игры для нас только на чтение
 /// и во время работы не меняется — устареть индексу не от чего (тот же довод,
 /// что у [`find_file`]).
@@ -323,16 +324,11 @@ pub fn material_index(game_dir: &Path) -> std::sync::Arc<MaterialIndex> {
     index
 }
 
-/// Все секции одного `.mat` по порядку: имя (`Material.Name`, у шаблонов
-/// пустое) и свойства с развёрнутой цепочкой `refurl`.
+/// Локальные секции одного `.mat` по порядку: имя материала (`Material.Name`)
+/// и свойства с развёрнутой цепочкой `refurl`/`refkey`.
 pub fn parse_mat_file(game_dir: &Path, path: &Path) -> Vec<(String, MaterialInfo)> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    parse_mat_sections(&text)
-        .iter()
-        .map(|section| {
-            let keys = resolve_keys(game_dir, section, 0);
+    resolved_mat_keys(game_dir, path)
+        .map(|keys| {
             let name = key_value(&keys, "material.name")
                 .unwrap_or_default()
                 .to_string();
@@ -352,12 +348,41 @@ pub fn parse_mat_file(game_dir: &Path, path: &Path) -> Vec<(String, MaterialInfo
 /// вложенности склеивается точками, и обе записи дают один и тот же ключ.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct MatSection {
-    /// `{refurl=…}` секции — шаблон, из которого берётся неуказанное.
+    /// Имя заголовка для `refkey`, отдельно от поля `Material.Name`.
+    name: Option<String>,
     refurl: Option<String>,
+    refkey: Option<String>,
     keys: Vec<(String, String)>,
 }
 
 impl MatSection {
+    fn from_header(head: &str, tail: &str) -> Self {
+        let mut section = Self {
+            name: head
+                .trim()
+                .strip_suffix(':')
+                .map(|name| name.trim().to_owned()),
+            ..Self::default()
+        };
+        if let Some((attrs, _)) = tail
+            .trim()
+            .strip_prefix('{')
+            .and_then(|s| s.split_once('}'))
+        {
+            for part in attrs.split(';') {
+                let Some((key, value)) = part.split_once('=') else {
+                    continue;
+                };
+                match key.trim() {
+                    "refurl" => section.refurl = Some(value.trim().to_owned()),
+                    "refkey" => section.refkey = Some(value.trim().to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        section
+    }
+
     /// Непустое значение самой секции, без подстановки шаблона.
     pub(crate) fn get(&self, key: &str) -> Option<&str> {
         key_value(&self.keys, key)
@@ -379,11 +404,8 @@ pub(crate) fn parse_mat_sections(text: &str) -> Vec<MatSection> {
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
-        if line.contains("section.begin") {
-            cur = Some(MatSection {
-                refurl: section_refurl(line),
-                keys: Vec::new(),
-            });
+        if let Some((head, tail)) = line.split_once("section.begin") {
+            cur = Some(MatSection::from_header(head, tail));
             path.clear();
             continue;
         }
@@ -430,48 +452,60 @@ pub(crate) fn parse_mat_sections(text: &str) -> Vec<MatSection> {
     out
 }
 
-/// Ключи секции вместе с шаблоном: сначала развёрнутый `refurl`, потом свои
-/// строки — при повторе ключа выигрывает последний (см. [`key_value`]).
-fn resolve_keys(game_dir: &Path, section: &MatSection, depth: usize) -> Vec<(String, String)> {
-    // Цепочка в поставке двухзвенная (`pfx/pfx.mat` → `ref/refpfx.mat:1` →
-    // `ref/refbase.mat`); предел нужен только против кольца в чужих данных.
-    let mut keys = match (&section.refurl, depth < 8) {
-        (Some(url), true) => template_keys(game_dir, url, depth + 1).to_vec(),
-        _ => Vec::new(),
-    };
-    keys.extend(section.keys.iter().cloned());
-    keys
+fn read_mat_sections(path: &Path) -> Vec<MatSection> {
+    fs::read_to_string(path)
+        .map(|text| parse_mat_sections(&text))
+        .unwrap_or_default()
 }
 
-type TemplateKeys = std::sync::Arc<Vec<(String, String)>>;
-type TemplateCache = std::collections::HashMap<PathBuf, TemplateKeys>;
-static TEMPLATES: std::sync::Mutex<Option<TemplateCache>> = std::sync::Mutex::new(None);
+/// Кэшируем только разобранные документы на время одного чтения. В одном
+/// `terrain/ref/reftile.mat:120–170` два разных шаблона вертикальных граней.
+type TemplateCache = BTreeMap<PathBuf, Arc<[MatSection]>>;
 
-/// Ключи ПЕРВОЙ секции файла-шаблона (`refkey` в `.mat` игры не встречается:
-/// все 872 секции ссылаются на шаблон одним `refurl`).
-fn template_keys(game_dir: &Path, refurl: &str, depth: usize) -> TemplateKeys {
-    let path = resolve_game_path(game_dir, refurl);
-    if let Some(hit) = TEMPLATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .get(&path)
-    {
-        return hit.clone();
+fn resolved_mat_keys<'a>(
+    game_dir: &'a Path,
+    path: &Path,
+) -> impl Iterator<Item = Vec<(String, String)>> + 'a {
+    let sections = read_mat_sections(path);
+    let mut templates = TemplateCache::new();
+    (0..sections.len())
+        .map(move |index| resolve_keys(game_dir, &sections, &sections[index], &mut templates, 0))
+}
+
+/// Сначала шаблон, потом собственные строки (см. [`key_value`]). Под
+/// `data/materials` из 872 секций 861 ссылается только по `refurl`, 11 без
+/// ссылок, `refkey` нет. Кисти ссылаются по имени в своём файле
+/// (`brushes/brushes.mat:262–280`), плитки — в другом (`tiles.mat:142–149`).
+fn resolve_keys(
+    game_dir: &Path,
+    sections: &[MatSection],
+    section: &MatSection,
+    templates: &mut TemplateCache,
+    depth: usize,
+) -> Vec<(String, String)> {
+    let mut keys = Vec::new();
+    // Предел против кольца в повреждённых данных. Частичный результат
+    // остаётся только у текущего вызова.
+    if depth < 8 && (section.refurl.is_some() || section.refkey.is_some()) {
+        let external = section.refurl.as_deref().map(|url| {
+            let path = resolve_game_path(game_dir, url);
+            templates
+                .entry(path.clone())
+                .or_insert_with(|| read_mat_sections(&path).into())
+                .clone()
+        });
+        let target = external.as_deref().unwrap_or(sections);
+        // Для неоднозначных данных берём первое точное совпадение. Если
+        // запрошенного имени нет, оставляем только свои поля.
+        let parent = match section.refkey.as_deref() {
+            Some(name) => target.iter().find(|s| s.name.as_deref() == Some(name)),
+            None => target.first(),
+        };
+        if let Some(parent) = parent {
+            keys = resolve_keys(game_dir, target, parent, templates, depth + 1);
+        }
     }
-    let keys = match fs::read_to_string(&path) {
-        Ok(text) => parse_mat_sections(&text)
-            .first()
-            .map(|section| resolve_keys(game_dir, section, depth))
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    let keys: TemplateKeys = std::sync::Arc::new(keys);
-    TEMPLATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(path, keys.clone());
+    keys.extend(section.keys.iter().cloned());
     keys
 }
 
@@ -569,17 +603,6 @@ fn enum_token<T: Copy>(value: &str, table: &[(&str, T)]) -> Option<T> {
             .iter()
             .find(|(name, _)| token.eq_ignore_ascii_case(name))
             .map(|(_, v)| *v)
-    })
-}
-
-/// `refurl` из строки `section.begin {refurl=.\data\materials\ref\refunit.mat}`.
-fn section_refurl(line: &str) -> Option<String> {
-    let open = line.find('{')?;
-    let inner = line[open + 1..].trim_end_matches('}');
-    inner.split(';').find_map(|part| {
-        part.trim()
-            .strip_prefix("refurl=")
-            .map(|v| v.trim().trim_end_matches('}').to_string())
     })
 }
 
@@ -900,5 +923,307 @@ section.end
             material_from_keys(Path::new("."), &keys).blending,
             BlendingMode::Transparency
         );
+    }
+
+    #[test]
+    fn mat_named_templates_are_independent_of_order_and_cache() {
+        let game = std::env::temp_dir().join(format!("mat-names-{}", std::process::id()));
+        fs::create_dir(&game).unwrap();
+        let path = game.join("materials.mat");
+        let templates = game.join("templates.mat");
+        // brushes/brushes.mat:109–155, terrain/tiles/tiles.mat:142–149.
+        let first =
+            "first: section.begin\nMaterial.FrontProperties.Diffuse.Alpha = 0.2\nsection.end\n";
+        let second =
+            "second : section.begin\nMaterial.FrontProperties.Diffuse.Alpha = 0.5\nsection.end\n";
+        fs::write(
+            &path,
+            r"section.begin {refurl=.\templates.mat; refkey=second}
+Material.Name = a
+section.end
+section.begin {refkey = first ; refurl = .\templates.mat }
+Material.Name = b
+section.end
+section.begin {refurl=.\templates.mat; refkey=second}
+Material.Name = c
+Material.FrontProperties.Diffuse.Alpha =
+section.end",
+        )
+        .unwrap();
+        for contents in [format!("{first}{second}"), format!("{second}{first}")] {
+            fs::write(&templates, contents).unwrap();
+            let parsed = parse_mat_file(&game, &path);
+            let alphas: Vec<_> = parsed
+                .iter()
+                .map(|(name, m)| (name.as_str(), m.front.diffuse.a))
+                .collect();
+            assert_eq!(alphas, [("a", 0.5), ("b", 0.2), ("c", 0.5)]);
+        }
+        fs::remove_file(templates).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(game).unwrap();
+    }
+
+    #[test]
+    fn mat_broken_references_keep_local_fields_and_allow_retry() {
+        let game = std::env::temp_dir().join(format!("mat-broken-{}", std::process::id()));
+        fs::create_dir(&game).unwrap();
+        let path = game.join("materials.mat");
+        let templates = game.join("templates.mat");
+        fs::write(
+            &path,
+            r"base:section.begin
+Material.Name = other
+Material.BlendingMode = bmAdditive
+section.end
+base : section.begin
+Material.BlendingMode = bmTransparency
+section.end
+section.begin {refkey=base}
+Material.Name = duplicate
+section.end
+section.begin {refkey=Base}
+Material.Name = case
+section.end
+section.begin {refkey=other}
+Material.Name = missing
+section.end
+section.begin {refurl=templates.mat; refkey=base}
+Material.Name = external
+section.end
+loop1: section.begin {refkey=loop2}
+Material.Name = one
+section.end
+loop2: section.begin {refkey=loop1}
+Material.Name = two
+section.end",
+        )
+        .unwrap();
+        for contents in [
+            None,
+            Some("foreign: section.begin\nMaterial.BlendingMode = bmAdditive\nsection.end"),
+        ] {
+            if let Some(text) = contents {
+                fs::write(&templates, text).unwrap();
+            }
+            let parsed = parse_mat_file(&game, &path);
+            assert_eq!(parsed.len(), 8);
+            assert_eq!(parsed[2].1.blending, BlendingMode::Additive);
+            for (entry, name) in parsed[3..]
+                .iter()
+                .zip(["case", "missing", "external", "one", "two"])
+            {
+                assert_eq!(entry.0, name);
+                assert_eq!(entry.1.blending, BlendingMode::Opaque);
+            }
+        }
+        fs::write(
+            &templates,
+            "base: section.begin\nMaterial.BlendingMode = bmTransparency\nsection.end",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_mat_file(&game, &path)[5].1.blending,
+            BlendingMode::Transparency
+        );
+        fs::remove_file(templates).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(game).unwrap();
+    }
+
+    #[test]
+    fn mat_installed_brushes_inherit_both_faces() {
+        let Ok(game) = crate::find_game_dir(None) else {
+            return;
+        };
+        let brushes = parse_mat_file(&game, &game.join("data/brushes/brushes.mat"));
+        assert_eq!(brushes.len(), 22);
+        // brushes/brushes.mat:1–155 — четыре шаблона без имени и картинки
+        // (пустые Name и image на :3,29). На :157–260 и :262–287 — 14 + 4.
+        assert!(brushes[..4]
+            .iter()
+            .all(|(name, m)| name.is_empty() && m.texture.is_none()));
+        assert_eq!(
+            brushes
+                .iter()
+                .filter(|(name, m)| !name.is_empty() && m.texture.is_some())
+                .count(),
+            18
+        );
+        let brush = |name: &str| &brushes.iter().find(|(key, _)| key == name).unwrap().1;
+        // brushes/brushes.mat:1–107,262–287.
+        for (name, alpha) in [
+            ("stretch.brush.move.arrow", 0.6),
+            ("stretch.brush.square", 0.45),
+            ("stretch.target.attack.arrow", 0.6),
+            ("stretch.arrow", 0.175),
+        ] {
+            let m = brush(name);
+            let white = Rgba {
+                a: alpha,
+                ..Rgba::splat(1.0)
+            };
+            assert_eq!(m.front.diffuse, white, "{name}");
+            assert_eq!(m.back.diffuse, white, "{name}");
+            assert_eq!(m.blending, BlendingMode::Transparency);
+            assert_eq!(m.face_culling, FaceCulling::NoCull);
+            assert!(m.ignore_fog && m.no_lighting);
+            assert_eq!(
+                m.texture,
+                Some(game.join(format!("data/brushes/textures/stretch/{name}.dds")))
+            );
+        }
+        // brushes/brushes.mat:109–164,184–187,199–206,257–260.
+        let enemy = brush("highlight.enemy");
+        assert_eq!(
+            enemy.texture,
+            Some(game.join("data/brushes/textures/highlight.enemy.dds"))
+        );
+        assert_eq!(
+            enemy.front.diffuse,
+            Rgba {
+                r: 1.0,
+                g: 0.5647,
+                b: 0.40392,
+                a: 0.35
+            }
+        );
+        assert_eq!(
+            enemy.back.diffuse,
+            Rgba {
+                a: 0.2,
+                ..Rgba::splat(1.0)
+            }
+        );
+        assert_eq!(enemy.blending, BlendingMode::Transparency);
+        let hover = brush("highlight.enemy.hover");
+        assert_eq!(hover.texture, enemy.texture);
+        let selection = brush("selection.enemy");
+        assert_eq!(hover.blending, BlendingMode::Additive);
+        assert_eq!(selection.blending, BlendingMode::Transparency);
+        for m in [hover, selection] {
+            let white = Rgba {
+                a: 0.5,
+                ..Rgba::splat(1.0)
+            };
+            assert_eq!(m.front.diffuse, white);
+            assert_eq!(m.back.diffuse, white);
+        }
+        assert_eq!(
+            brush("selection.friend").front.diffuse,
+            Rgba {
+                r: 1.0,
+                g: 0.9451,
+                b: 0.713725,
+                a: 0.65
+            }
+        );
+    }
+
+    #[test]
+    fn mat_installed_tiles_keep_distinct_projection_keys() {
+        let Ok(game) = crate::find_game_dir(None) else {
+            return;
+        };
+        let path = game.join("data/terrain/tiles/tiles.mat");
+        // terrain/tiles/tiles.mat:2–5,142–149,218–221, terrain/ref/reftile.mat:1–49,110–170.
+        let expected = [
+            ("grass1", "alpha", "1", "tmmUser", "1", "0", "0"),
+            (
+                "rock1vf",
+                "alphavert",
+                "0.125",
+                "tmmEyeLinear",
+                "1",
+                "0",
+                "1",
+            ),
+            (
+                "rock1vs",
+                "alphavert",
+                "0.125",
+                "tmmEyeLinear",
+                "0",
+                "1",
+                "1",
+            ),
+            ("sand1s", "alpha", "1", "tmmUser", "1", "0", "0"),
+        ];
+        for _ in 0..2 {
+            let keys: Vec<_> = resolved_mat_keys(&game, &path).collect();
+            assert_eq!(keys.len(), 253);
+            for (index, (name, texture, scale, mode, sx, sy, tz)) in
+                [0, 35, 36, 54].into_iter().zip(expected)
+            {
+                let value = |key| key_value(&keys[index], key).unwrap();
+                assert_eq!(value("material.name"), name);
+                assert_eq!(value("material.texture2name"), texture, "{name}");
+                assert_eq!(value("material.texturescale.x"), scale, "{name}");
+                assert_eq!(value("material.texture.mappingmode"), mode, "{name}");
+                assert_eq!(
+                    value("material.texture.mappingscoordinates.x"),
+                    sx,
+                    "{name}"
+                );
+                assert_eq!(
+                    value("material.texture.mappingscoordinates.y"),
+                    sy,
+                    "{name}"
+                );
+                assert_eq!(
+                    value("material.texture.mappingtcoordinates.z"),
+                    tz,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mat_installed_libraries_keep_local_names_and_paths() {
+        let Ok(game) = crate::find_game_dir(None) else {
+            return;
+        };
+        let read = |path: &str| parse_mat_file(&game, &game.join(path));
+        // terrain/decals/decals.mat:1–30,79–112.
+        let decals = read("data/terrain/decals/decals.mat");
+        let field = &decals
+            .iter()
+            .find(|(name, _)| name == "envfieldd")
+            .unwrap()
+            .1;
+        assert_eq!(
+            field.texture,
+            Some(game.join("data/terrain/decals/env/envfieldd.dds"))
+        );
+        assert_eq!(field.blending, BlendingMode::Transparency);
+        assert_eq!(field.face_culling, FaceCulling::Cull);
+        assert!(field.ignore_fog);
+        assert_eq!(field.front.diffuse, Rgba::splat(0.78125));
+        // water/water.mat:1–39.
+        let water = read("data/water/water.mat");
+        assert_eq!(water.len(), 2);
+        assert_eq!(water[0].0, "DiffuseWaves0");
+        assert_eq!(water[1].0, "DiffuseWaves2");
+        assert_eq!(
+            water[1].1.texture,
+            Some(game.join("data/water/textures/diffusewaves2.bmp"))
+        );
+        assert_eq!(water[1].1.face_culling, FaceCulling::Cull);
+        // materials/env/env.mat:694–697, terrain/tiles/tiles.mat:904–907.
+        for (library, image) in [
+            (
+                "data/materials/env/env.mat",
+                "data/materials/env/desert1.dds",
+            ),
+            (
+                "data/terrain/tiles/tiles.mat",
+                "data/terrain/tiles/textures/desert1.dds",
+            ),
+        ] {
+            let mats = read(library);
+            let desert = &mats.iter().find(|(name, _)| name == "desert1").unwrap().1;
+            assert_eq!(desert.texture, Some(game.join(image)));
+        }
     }
 }
