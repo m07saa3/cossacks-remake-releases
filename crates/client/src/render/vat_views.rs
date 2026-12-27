@@ -272,7 +272,7 @@ fn spawn_naval(
                 open: i == 2,
                 opening: 0,
                 loaded: false,
-                moving: false,
+                boardable: i == 2,
             }
         } else {
             Naval::Ship {

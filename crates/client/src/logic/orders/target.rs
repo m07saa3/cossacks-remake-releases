@@ -156,12 +156,7 @@ impl<'a, V: PickVisibility> WorldPick<'a, V> {
 
     pub fn units(&mut self, height: impl Fn(f32, f32) -> f32) {
         for u in self.units {
-            if !u.alive
-                || u.birth
-                || u.hidden
-                || !u.naval.targetable()
-                || !self.fow.shows(u.owner, u.x, u.y)
-            {
+            if !u.alive || u.birth || u.hidden || !self.fow.shows(u.owner, u.x, u.y) {
                 continue;
             }
             let (ray, center) = self.ray.in_unit_frame(u);

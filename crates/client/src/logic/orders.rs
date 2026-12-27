@@ -78,13 +78,11 @@ pub fn rmb_command(
     // Точка на земле лежит в самом луче: пик юнита идёт коробкой
     // (`control.script:184`), а приказ — по точке под мышью.
     let at = (ray.ground.0, ray.ground.2);
-    if !attack_mod {
-        if let Some(target) = board_target(sel, units, side, ray, fow) {
-            return Some(Command::Board {
-                units: sel.to_vec(),
-                target,
-            });
-        }
+    if let Some(target) = board_target(sel, units, side, ray, fow) {
+        return Some(Command::Board {
+            units: sel.to_vec(),
+            target,
+        });
     }
     let enemy = select::click_pick_enemy(units, side, ray, fow)
         .and_then(|id| units.get(id.index as usize))
@@ -99,7 +97,7 @@ pub fn rmb_command(
     })
 }
 
-/// Свой паром с опущенной аппарелью. Очередь и вместимость проверяет ядро.
+/// Свой паром с доступной посадкой (naval.md §6.7). Бронь проверяет ядро.
 pub fn board_target(
     selected: &[UnitId],
     units: &[UnitView],
@@ -115,7 +113,15 @@ fn can_board(selected: &[UnitId], units: &[UnitView], side: u8, target: UnitId) 
     let Some(ferry) = units.get(target.index as usize) else {
         return false;
     };
-    if ferry.owner != side || !matches!(ferry.naval, super::naval::Naval::Ferry { open: true, .. })
+    if ferry.owner != side
+        || ferry.id != target
+        || !matches!(
+            ferry.naval,
+            super::naval::Naval::Ferry {
+                boardable: true,
+                ..
+            }
+        )
     {
         return false;
     }
@@ -566,8 +572,8 @@ pub fn rmb_world_command(
     mesh_building: Option<sim::BuildingId>,
 ) -> Option<Command> {
     let at = (ray.ground.0, ray.ground.2);
-    if sel.is_empty() || attack_mod {
-        return ground_move(sel, at, attack_mod);
+    if sel.is_empty() {
+        return None;
     }
     let mut pick = WorldPick::new(
         sel,
@@ -594,6 +600,9 @@ pub fn rmb_world_command(
         pick.node(id, 0.);
     }
     let target = pick.finish();
+    if attack_mod && !matches!(target, WorldTarget::Board(_)) {
+        return ground_move(sel, at, true);
+    }
     target
         .command(sel, buildings, side)
         .or_else(|| ground_move(sel, at, false))
@@ -718,54 +727,11 @@ pub fn queued(cmd: Command) -> Command {
     }
 }
 
-/// Геометрическая проверка для маркера: под курсором есть юнит, здание
-/// или ресурс. Для результата `-1` нужен включённый при нажатии флаг
-/// радиуса (onmousedown.inc:503–536) и смещение строго меньше радиуса
-/// (cossacks.exe:0x007a1bcc–0x007a1be2).
-///
-/// Радиус пика по объекту ресурса тот же, что у [`node_under`], но залежи и
-/// несозревшие поля здесь тоже считаются объектом.
-pub fn object_under(
-    units: &[UnitView],
-    buildings: &[BuildingView],
-    nodes: &[NodeView],
-    ray: pick::Ray,
-    fow: &impl PickVisibility,
-) -> bool {
-    let at = (ray.ground.0, ray.ground.2);
-    if select::click_pick_any(units, ray, fow).is_some() {
-        return true;
-    }
-    if building_under_ray(buildings, ray, fow).is_some() {
-        return true;
-    }
-    nodes.iter().any(|n| {
-        n.alive && fow.los(n.x, n.y) && {
-            let (dx, dy) = (n.x - at.0, n.y - at.1);
-            let r = node_pick_radius(n);
-            dx * dx + dy * dy <= r * r
-        }
-    })
-}
-
-/// Родился ли от этого ПКМ маркер `movearrow` (`onmousedown.inc:863-871`):
-/// стрелку ставит ТОЛЬКО ветка «идти на землю» и ТОЛЬКО без Shift.
-///
-/// Приказ по цели (атака, добыча, стройка, вход в здание) и Shift-очередь
-/// стрелку не порождают; attack-move по пустой земле — порождает, потому что
-/// `gbool_gui_goinattackmode` гасится в той же ветке строкой выше (`:866`).
-pub fn spawns_move_arrow(
-    cmd: &Command,
-    units: &[UnitView],
-    buildings: &[BuildingView],
-    nodes: &[NodeView],
-    ray: pick::Ray,
-    shift: bool,
-    fow: &impl PickVisibility,
-) -> bool {
-    !shift
-        && matches!(cmd, Command::Move { .. })
-        && !object_under(units, buildings, nodes, ray, fow)
+/// Маркер `movearrow` ставится при успешном размещении без Shift
+/// (onmousedown.inc:863–870). Результат кисти уже определил ветку ПКМ:
+/// недоступный для посадки паром остаётся под курсором, но даёт Move.
+pub fn spawns_move_arrow(cmd: &Command, shift: bool) -> bool {
+    !shift && matches!(cmd, Command::Move { .. })
 }
 
 /// ПКМ при выделенных СВОИХ зданиях — точка сбора (`_unit_SetRallyPoint`,
@@ -1907,15 +1873,7 @@ mod tests {
             assert!(
                 matches!(&cmd, Command::GoInside { units, target } if *target == b && units == &group)
             );
-            assert!(!spawns_move_arrow(
-                &cmd,
-                &units,
-                &buildings,
-                &[],
-                ray,
-                false,
-                &open()
-            ));
+            assert!(!spawns_move_arrow(&cmd, false));
             cmd
         };
         let mut immediate = w.clone();
@@ -3027,63 +2985,25 @@ mod tests {
     fn move_arrow_only_for_ground_move_without_shift() {
         let units = [uv(0, 0, 0.0, 0.0), uv(1, 1, 20.0, 20.0)];
         let blds = [bv(0, 1, true, 40.0, 40.0)];
-        let nodes = [nv(3, 1, 60.0, 60.0)];
+        let nodes = [nv(0, 1, 60.0, 60.0)];
         let ground = (5.0, 6.0);
 
-        let cmd = rmb(
-            &[id(0)],
-            &units,
-            &blds,
-            &nodes,
-            0,
-            pick::Ray::vertical(ground),
-            false,
-        )
-        .unwrap();
-        assert!(spawns_move_arrow(
-            &cmd,
-            &units,
-            &blds,
-            &nodes,
-            pick::Ray::vertical(ground),
-            false,
-            &open()
-        ));
-        assert!(
-            !spawns_move_arrow(
-                &cmd,
+        for attack in [false, true] {
+            let cmd = rmb(
+                &[id(0)],
                 &units,
                 &blds,
                 &nodes,
+                0,
                 pick::Ray::vertical(ground),
-                true,
-                &open()
-            ),
-            "Shift-очередь стрелки не даёт"
-        );
+                attack,
+            )
+            .unwrap();
+            assert!(spawns_move_arrow(&cmd, false));
+            assert!(!spawns_move_arrow(&cmd, true));
+        }
 
-        // Attack-move по пустой земле (A+ПКМ) — стрелка есть.
-        let cmd = rmb(
-            &[id(0)],
-            &units,
-            &blds,
-            &nodes,
-            0,
-            pick::Ray::vertical(ground),
-            true,
-        )
-        .unwrap();
-        assert!(spawns_move_arrow(
-            &cmd,
-            &units,
-            &blds,
-            &nodes,
-            pick::Ray::vertical(ground),
-            false,
-            &open()
-        ));
-
-        // ПКМ по врагу, по дереву, по зданию — стрелки нет.
+        // Приказы по цели, в том числе Attack на нажатии, не ставят стрелку.
         for at in [(20.0, 20.0), (60.0, 60.0), (40.5, 40.5)] {
             let cmd = rmb(
                 &[id(0)],
@@ -3095,34 +3015,24 @@ mod tests {
                 false,
             )
             .unwrap();
-            assert!(
-                !spawns_move_arrow(
-                    &cmd,
-                    &units,
-                    &blds,
-                    &nodes,
-                    pick::Ray::vertical(at),
-                    false,
-                    &open()
-                ),
-                "приказ по цели в {at:?} не ставит стрелку"
-            );
+            assert!(matches!(
+                cmd,
+                Command::Attack { .. } | Command::Gather { .. }
+            ));
+            assert!(!spawns_move_arrow(&cmd, false), "приказ по цели в {at:?}");
         }
-        // Свой юнит под курсором — тоже цель, а не земля.
-        assert!(!spawns_move_arrow(
-            &Command::Move {
-                units: vec![id(0)],
-                goal: to_v2((0.0, 0.0)),
-                attack: false,
-                dir: V2::ZERO,
-            },
+        // При недоступном действии кисть ставит Move, даже если луч попал в объект.
+        let cmd = rmb(
+            &[id(0)],
             &units,
             &blds,
             &nodes,
+            0,
             pick::Ray::vertical((0.0, 0.0)),
             false,
-            &open()
-        ));
+        )
+        .unwrap();
+        assert!(spawns_move_arrow(&cmd, false));
     }
 
     #[test]

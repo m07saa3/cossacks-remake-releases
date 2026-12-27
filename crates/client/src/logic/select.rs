@@ -69,16 +69,17 @@ pub fn click_pick_enemy(
     fow: &impl PickVisibility,
 ) -> Option<UnitId> {
     let id = pick_nearest(units, ray, |u| {
-        u.naval.targetable() && u.owner != side && fow.shows(u.owner, u.x, u.y)
+        u.owner != side && fow.shows(u.owner, u.x, u.y)
     })?;
     let u = units.get(id.index as usize)?;
     fow.los(u.x, u.y).then_some(id)
 }
 
-/// Клик по ЛЮБОМУ юниту, чей бы он ни был — аналог
-/// `_control_GetUnitUnderCursor` оригинала (`onmousedown.inc:683`), который
-/// не различает владельца: под курсором есть объект — значит ПКМ уходит в
-/// ветку «приказ по цели», а не «идти на землю».
+/// Выбор юнита под курсором независимо от владельца
+/// (`_control_GetUnitUnderCursor`, onmousedown.inc:683). Движущийся паром
+/// участвует в выборе на общих основаниях. Если у своего парома при нажатии
+/// ПКМ нет `bRally`, сухопутная группа при успешном размещении получает
+/// приказ движения в точку нажатия (naval.md §6.7).
 pub fn click_pick_any(
     units: &[UnitView],
     ray: pick::Ray,
@@ -109,9 +110,7 @@ pub fn ranked_unit<'a>(
     ray: pick::Ray,
     fow: &impl PickVisibility,
 ) -> Option<&'a UnitView> {
-    let id = pick_nearest(units, ray, |u| {
-        u.naval.targetable() && fow.shows(u.owner, u.x, u.y)
-    })?;
+    let id = pick_nearest(units, ray, |u| fow.shows(u.owner, u.x, u.y))?;
     units.get(id.index as usize)
 }
 

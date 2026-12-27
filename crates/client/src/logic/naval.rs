@@ -1,6 +1,9 @@
 //! Состояние корабля в снимке и выбор приказа при отпускании ПКМ.
 use super::UnitView;
-use sim::{map::Locomotion, Command, Map, Order, UnitId};
+use sim::{
+    map::{Layer, Locomotion, TAG_BUILDING},
+    Command, Map, UnitId,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Naval {
@@ -15,7 +18,8 @@ pub enum Naval {
         open: bool,
         loaded: bool,
         opening: u16,
-        moving: bool,
+        /// Проверка входа для курсора и ПКМ. Бронь учитывается при выдаче приказа.
+        boardable: bool,
     },
 }
 
@@ -34,7 +38,11 @@ impl Naval {
                 open: unit.rally.is_some(),
                 loaded: !unit.passengers.is_empty(),
                 opening: unit.trap_timer,
-                moving: matches!(unit.order, Order::Move { arrived: false, .. }),
+                boardable: unit.rally.is_some_and(|rally| {
+                    let capacity = i64::from(class.transport) + i64::from(unit.add_transport);
+                    (unit.passengers.len() as i64) < capacity
+                        && map.tag_at(rally, Layer::Buildings) < TAG_BUILDING
+                }),
             }
         } else {
             Self::Ship {
@@ -64,10 +72,6 @@ impl Naval {
                 ..
             }
         )
-    }
-
-    pub fn targetable(self) -> bool {
-        !matches!(self, Self::Ferry { moving: true, .. })
     }
 }
 

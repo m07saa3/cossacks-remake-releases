@@ -213,6 +213,7 @@ impl CursorSet {
                 (CR_DEFAULT, Icon::Default),
                 (CR_ATTACK, Icon::Crosshair),
                 (CR_GAIN_WOOD, Icon::Grab),
+                (CR_GO_INSIDE, Icon::Pointer),
                 (CR_CONSTRUCT, Icon::Cell),
                 (CR_GUARD, Icon::Pointer),
                 (CR_NOT_GUARD, Icon::NotAllowed),

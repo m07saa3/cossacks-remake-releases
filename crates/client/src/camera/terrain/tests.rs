@@ -156,26 +156,8 @@ fn slope_move_and_rally_use_the_hit_before_formation_offsets() {
     let units = view_units(&world);
     let expected = V2::new(Fx::from_num(at.0), Fx::from_num(at.1));
     let cmd = orders::release_brush(&[id], at, false, false, false, || panic!()).unwrap();
-    let mut fog = Fow::new(64., 64.);
-    fog.set_enabled(false);
-    assert!(orders::spawns_move_arrow(
-        &cmd,
-        &units,
-        &[],
-        &[],
-        press.ray,
-        false,
-        &fog
-    ));
-    assert!(!orders::spawns_move_arrow(
-        &cmd,
-        &units,
-        &[],
-        &[],
-        press.ray,
-        true,
-        &fog
-    ));
+    assert!(orders::spawns_move_arrow(&cmd, false));
+    assert!(!orders::spawns_move_arrow(&cmd, true));
     assert!(matches!(orders::rally_command(&[],at), Command::SetRally{pos,..} if pos==expected));
     let queued = press.commands(cmd.clone(), &units, &[], (8., 6.), true);
     assert!(

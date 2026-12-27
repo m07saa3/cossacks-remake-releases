@@ -4017,6 +4017,320 @@ fn delete_tick_menu_close_to_host_replay() {
     );
 }
 
+// naval.md §6.7, §13.13. ПКМ проходит через виртуальное окно. Карта и
+// транспорт задаются локально, без зависимости от импортированных ассетов.
+fn ferry_scene(owner: u8) -> (Scene, sim::World, UnitId) {
+    let mut s = los_scene();
+    let mut world = s.app.world().resource::<NetRes>().world().unwrap().clone();
+    let mut class = world.classes[0].clone();
+    class.media = sim::class::MEDIA_WATER;
+    class.material = sim::class::MATERIAL_WOOD;
+    class.transport = 1;
+    class.exit_points = vec![
+        sim::V2::ZERO,
+        sim::V2::new(sim::Fx::from_num(5.5), sim::Fx::ZERO),
+    ];
+    world.classes[0].kmask |= sim::class::mmask(class.material);
+    let index = world.classes.len() as u16;
+    world.classes.push(class);
+    for z in 44..54 {
+        for x in 60..76 {
+            world.map.set_tag_both(x, z, sim::map::TAG_WATER);
+        }
+    }
+    let ship = world.spawn(owner, index, Map::tile_center(32, 24));
+    for unit in &mut world.units {
+        unit.search_enemy = false;
+    }
+    world.step(&[Command::Move {
+        units: vec![s.a],
+        goal: Map::tile_center(23, 30),
+        attack: false,
+        dir: sim::V2::ZERO,
+    }]);
+    world.step(&[Command::Move {
+        units: vec![ship],
+        goal: Map::tile_center(36, 24),
+        attack: false,
+        dir: sim::V2::ZERO,
+    }]);
+    assert!(matches!(
+        world.unit(ship).unwrap().order,
+        sim::Order::Move { arrived: false, .. }
+    ));
+    assert!(world.unit(ship).unwrap().rally.is_none());
+    s.app.world_mut().resource_mut::<Game>().kill = client::logic::kill_table(&world);
+    update_ferry(&mut s, &world);
+    let pos = world.unit(ship).unwrap().pos;
+    let (x, z) = (pos.x.to_num(), pos.y.to_num());
+    s.cursor(x, z);
+    los_at(&mut s, x, z, true);
+    (s, world, ship)
+}
+
+fn update_ferry(s: &mut Scene, world: &sim::World) {
+    s.app.world_mut().resource_mut::<Game>().units = client::logic::view_units(world);
+    s.app.insert_resource(NetRes::for_test_world(world.clone()));
+    s.frame();
+}
+
+#[test]
+fn ferry_moving_move_arrow_and_shift_queue() {
+    use bevy::window::SystemCursorIcon as Icon;
+    for shift in [false, true] {
+        let (mut s, mut world, ship) = ferry_scene(0);
+        let pos = world.unit(ship).unwrap().pos;
+        let (x, z) = (pos.x.to_num(), pos.y.to_num());
+        let ecs = s.app.world();
+        let game = ecs.resource::<Game>();
+        let ray = client::logic::pick::Ray::vertical((x, z));
+        let fow = ecs.resource::<FowRes>();
+        assert_eq!(
+            client::logic::select::click_pick_any(&game.units, ray, fow),
+            Some(ship)
+        );
+        assert_cursor(&s, Icon::Default);
+        if shift {
+            s.key(&[ShiftLeft], Pressed);
+        }
+        s.mouse(MouseButton::Right, Pressed);
+        assert!(s.commands().is_empty());
+        assert!(s.app.world().resource::<OrderBrush>().is_active());
+        s.mouse(MouseButton::Right, Released);
+        let arrows = s.app.world().resource::<MarkerRes>().pending_arrows();
+        let commands = s.commands();
+        let old = world.unit(s.a).unwrap().order;
+        assert!(matches!(old, sim::Order::Move { .. }));
+        if shift {
+            assert!(matches!(
+                commands.as_slice(),
+                [Command::Enqueue { units, order: OrderRequest::Move { goal, attack: false, .. } }]
+                if units == &[s.a] && (goal.x.to_num::<f32>() - x).abs() < 0.001
+                    && (goal.y.to_num::<f32>() - z).abs() < 0.001
+            ));
+            assert!(arrows.is_empty());
+        } else {
+            assert!(matches!(
+                commands.as_slice(),
+                [Command::Move { units, goal, attack: false, .. }]
+                if units == &[s.a] && (goal.x.to_num::<f32>() - x).abs() < 0.001
+                    && (goal.y.to_num::<f32>() - z).abs() < 0.001
+            ));
+            assert_eq!(arrows.len(), 1);
+            assert!(Vec2::from(arrows[0]).distance(Vec2::new(x, z)) < 0.001);
+        }
+        world.step(&commands);
+        let unit = world.unit(s.a).unwrap();
+        assert_eq!(sim::orders::len(unit), if shift { 2 } else { 1 });
+        if shift {
+            assert!(matches!(
+                sim::orders::slot(unit, 1),
+                sim::Order::Move { .. }
+            ));
+        } else {
+            assert_ne!(unit.order, old);
+        }
+        assert_eq!(sim::transport::reserved(&world, ship), 0);
+    }
+}
+
+#[test]
+fn ferry_opening_between_events_keeps_move() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, mut world, ship) = ferry_scene(0);
+    let pos = world.unit(ship).unwrap().pos;
+    s.mouse(MouseButton::Right, Pressed);
+    let ferry = &mut world.units[ship.index as usize];
+    ferry.order = sim::Order::Idle;
+    ferry.rally = Some(Map::tile_center(32, 27));
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Pointer);
+    s.mouse(MouseButton::Right, Released);
+    assert_los_move(&s, pos.x.to_num(), pos.y.to_num());
+    assert_eq!(
+        s.app.world().resource::<MarkerRes>().pending_arrows().len(),
+        1
+    );
+}
+
+#[test]
+fn ferry_closing_between_events_keeps_old_order() {
+    use bevy::window::SystemCursorIcon as Icon;
+    for leave_ray in [false, true] {
+        let (mut s, mut world, ship) = ferry_scene(0);
+        let ferry = &mut world.units[ship.index as usize];
+        ferry.order = sim::Order::Idle;
+        ferry.rally = Some(Map::tile_center(32, 27));
+        update_ferry(&mut s, &world);
+        assert_cursor(&s, Icon::Pointer);
+        s.app.world_mut().resource_mut::<OrderModes>().attack = true;
+        s.mouse(MouseButton::Right, Pressed);
+        assert!(!s.app.world().resource::<OrderModes>().attack);
+        assert!(s.commands().is_empty());
+        let ferry = &mut world.units[ship.index as usize];
+        ferry.rally = None;
+        if leave_ray {
+            ferry.pos = Map::tile_center(36, 24);
+        }
+        update_ferry(&mut s, &world);
+        assert_cursor(&s, Icon::Default);
+        s.mouse(MouseButton::Right, Released);
+        assert!(s.commands().is_empty());
+        assert!(s
+            .app
+            .world()
+            .resource::<MarkerRes>()
+            .pending_arrows()
+            .is_empty());
+        assert_eq!(sim::transport::reserved(&world, ship), 0);
+        assert!(matches!(
+            world.unit(s.a).unwrap().order,
+            sim::Order::Move { .. }
+        ));
+    }
+}
+
+#[test]
+fn ferry_board_capacity_and_rally_cell() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, mut world, ship) = ferry_scene(0);
+    let ferry = &mut world.units[ship.index as usize];
+    ferry.order = sim::Order::Idle;
+    ferry.rally = Some(Map::tile_center(32, 27));
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Pointer);
+    s.mouse(MouseButton::Right, Pressed);
+    assert!(s.commands().is_empty());
+    s.mouse(MouseButton::Right, Released);
+    let commands = s.commands();
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Board { units, target }] if units == &[s.a] && *target == ship
+    ));
+    assert!(s
+        .app
+        .world()
+        .resource::<MarkerRes>()
+        .pending_arrows()
+        .is_empty());
+    world.step(&commands);
+    assert_eq!(sim::transport::reserved(&world, ship), 1);
+
+    // Бронь не меняет курсор. Приказ второму юниту отсекается в ядре.
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Pointer);
+    world.step(&[Command::Board {
+        units: vec![s.b],
+        target: ship,
+    }]);
+    assert_eq!(sim::transport::reserved(&world, ship), 1);
+    assert!(matches!(world.unit(s.b).unwrap().order, sim::Order::Idle));
+
+    let ferry = &mut world.units[ship.index as usize];
+    ferry.passengers.push(s.b);
+    world.units[s.b.index as usize].aboard = Some(ship);
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Default);
+    s.mouse(MouseButton::Right, Pressed);
+    s.mouse(MouseButton::Right, Released);
+    assert!(matches!(s.commands().as_slice(), [Command::Move { .. }]));
+    assert_eq!(
+        s.app.world().resource::<MarkerRes>().pending_arrows().len(),
+        1
+    );
+    world.units[ship.index as usize].add_transport = 1;
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Pointer);
+    world.map.set_tag_both(65, 55, sim::map::TAG_BUILDING);
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Default);
+}
+
+#[test]
+fn ferry_overlap_uses_attack_priority_and_rechecks_on_release() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, mut world, ship) = ferry_scene(0);
+    let pos = world.unit(ship).unwrap().pos;
+    let class = world.unit(ship).unwrap().class;
+    let other = world.spawn(
+        0,
+        class,
+        pos + sim::V2::new(sim::Fx::from_num(0.1), sim::Fx::ZERO),
+    );
+    world.units[other.index as usize].rally = Some(Map::tile_center(32, 27));
+    update_ferry(&mut s, &world);
+    // Ближний закрытый паром выигрывает выбор у доступного для входа.
+    assert_cursor(&s, Icon::Default);
+    s.mouse(MouseButton::Right, Pressed);
+    s.mouse(MouseButton::Right, Released);
+    assert_los_move(&s, pos.x.to_num(), pos.y.to_num());
+    assert_eq!(
+        s.app.world().resource::<MarkerRes>().pending_arrows().len(),
+        1
+    );
+    s.app.insert_resource(MarkerRes::default());
+
+    let ferry = &mut world.units[ship.index as usize];
+    ferry.order = sim::Order::Idle;
+    ferry.rally = Some(Map::tile_center(32, 27));
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Pointer);
+    s.mouse(MouseButton::Right, Pressed);
+    assert!(s.commands().is_empty());
+
+    let enemy = world.spawn(1, class, pos);
+    update_ferry(&mut s, &world);
+    assert_cursor(&s, Icon::Crosshair);
+    s.mouse(MouseButton::Right, Released);
+    assert!(matches!(
+        s.commands().as_slice(),
+        [Command::Attack { units, target: sim::Target::Unit(id) }]
+        if units == &[s.a] && *id == enemy
+    ));
+    assert!(s
+        .app
+        .world()
+        .resource::<MarkerRes>()
+        .pending_arrows()
+        .is_empty());
+    s.mouse(MouseButton::Right, Pressed);
+    assert!(matches!(
+        s.commands().as_slice(),
+        [Command::Attack { target: sim::Target::Unit(id), .. }] if *id == enemy
+    ));
+    s.mouse(MouseButton::Right, Released);
+    assert!(s.commands().is_empty());
+}
+
+#[test]
+fn ferry_enemy_attack_on_press_and_hidden_target() {
+    use bevy::window::SystemCursorIcon as Icon;
+    let (mut s, world, ship) = ferry_scene(1);
+    let pos = world.unit(ship).unwrap().pos;
+    let (x, z) = (pos.x.to_num(), pos.y.to_num());
+    assert_cursor(&s, Icon::Crosshair);
+    s.mouse(MouseButton::Right, Pressed);
+    assert!(matches!(
+        s.commands().as_slice(),
+        [Command::Attack { units, target: sim::Target::Unit(id) }]
+        if units == &[s.a] && *id == ship
+    ));
+    s.mouse(MouseButton::Right, Released);
+    assert!(s.commands().is_empty());
+    assert!(s
+        .app
+        .world()
+        .resource::<MarkerRes>()
+        .pending_arrows()
+        .is_empty());
+    los_at(&mut s, x, z, false);
+    assert_cursor(&s, Icon::Default);
+    s.mouse(MouseButton::Right, Pressed);
+    assert!(s.commands().is_empty());
+    s.mouse(MouseButton::Right, Released);
+    assert_los_move(&s, x, z);
+}
+
 #[test]
 fn naval_mouse_and_hotkeys_route_to_real_commands() {
     let mut s = Scene::new();

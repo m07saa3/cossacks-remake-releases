@@ -78,6 +78,11 @@ pub struct MarkerRes {
 
 impl MarkerRes {
     /// Поставить маркер «идти сюда» в мировой точке приказа.
+    #[cfg(test)]
+    pub(crate) fn pending_arrows(&self) -> &[(f32, f32)] {
+        &self.pending
+    }
+
     pub fn move_arrow(&mut self, at: (f32, f32)) {
         self.pending.push(at);
     }

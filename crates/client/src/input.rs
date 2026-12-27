@@ -1987,7 +1987,10 @@ pub fn orders_system(
             uisnd.play(name);
         }
         let use_stretch_radius = match target {
-            orders::WorldTarget::Board(_) => !modes.attack,
+            orders::WorldTarget::Board(_) => {
+                modes.attack = false;
+                true
+            }
             orders::WorldTarget::Work(hover) => {
                 orders::begin_peasant_gesture(&game.buildings, hover, side, &mut modes.attack)
             }
@@ -2046,21 +2049,7 @@ pub fn orders_system(
         // (onmousedown.inc:863-871). Точка — ТОЧКА НАЖАТИЯ, а не место, где
         // встанут юниты: оригинал запоминает её на `RButton` (:617-624) и
         // ставит стрелку туда же на `RButtonUp` (:869).
-        //
-        // Протяжка дальше радиуса — это ветка `res > 0` целиком, даже если под
-        // точкой нажатия был объект: приказ стал «идти на землю», значит и
-        // стрелка есть.
-        let ground = stretched
-            || orders::spawns_move_arrow(
-                &cmd,
-                &game.units,
-                &game.buildings,
-                &game.nodes,
-                press.ray,
-                shift,
-                &*fow,
-            );
-        let arrow = ground && !shift && matches!(cmd, Command::Move { .. });
+        let arrow = orders::spawns_move_arrow(&cmd, shift);
         // Shift — приказ в ХВОСТ очереди (`Command::Enqueue`, 12 слотов).
         let commands = press.commands(cmd, &game.units, &game.squads, release_at, shift);
         if commands.is_empty() {
