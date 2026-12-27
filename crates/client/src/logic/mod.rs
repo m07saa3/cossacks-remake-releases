@@ -152,6 +152,8 @@ pub struct UnitView {
     /// `unit|cancelguard` и работает вторая половина хоткея `G`
     /// ([`hotkeys::guard_press`]).
     pub guarding: bool,
+    /// Приказ на конкретную цель с уже поднятым оружием.
+    pub direct_attack: bool,
     /// `Unit::walking` (`gc_statetag_move_walk`) — юнит ИДЁТ прямо сейчас. По
     /// нему звук считает счётчики шагов ([`footsteps`], `sounds.md` §3.3).
     pub walking: bool,
@@ -345,6 +347,8 @@ pub fn view_units(world: &World) -> Vec<UnitView> {
                 birth: u.is_being_born(),
                 stance: u.stance,
                 guarding: matches!(u.order, Order::Guard { .. }),
+                direct_attack: matches!(u.order, Order::Attack { lock: true, .. })
+                    && u.weapon_ready,
                 walking: u.walking,
                 carry: u.carry,
                 weapon_slot: u.weapon_slot,
@@ -1054,6 +1058,7 @@ pub mod tests_support {
             birth: false,
             stance: sim::Stance::Normal,
             guarding: false,
+            direct_attack: false,
             walking: false,
             carry: sim::Carry::NONE,
             weapon_slot: 0,
@@ -1223,6 +1228,7 @@ mod tests {
             birth: false,
             stance: sim::Stance::Normal,
             guarding: false,
+            direct_attack: false,
             walking: false,
             carry: sim::Carry::NONE,
             weapon_slot: 0,

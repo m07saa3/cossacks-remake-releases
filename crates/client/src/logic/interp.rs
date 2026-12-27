@@ -615,6 +615,7 @@ mod tests {
             birth: false,
             stance: sim::Stance::Normal,
             guarding: false,
+            direct_attack: false,
             walking: false,
             carry: sim::Carry::NONE,
             weapon_slot: 0,

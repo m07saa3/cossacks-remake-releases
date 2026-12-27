@@ -63,6 +63,7 @@ impl Blend {
         active: Option<Self>,
         now: f32,
         frame_secs: f32,
+        target_loops: bool,
     ) -> Option<Self> {
         // При быстрой повторной смене сохраняется уже захваченный источник,
         // а новая пара границ может лишь укоротить окно (0x0056a168).
@@ -78,9 +79,13 @@ impl Blend {
         if cursor == new.start + local {
             return None;
         }
-        let left = new.len.saturating_sub(local + 1);
-        if left > 0 {
-            end = end.min(cursor + left);
+        // Конец одноразового клипа ограничивает окно. У боевой ходьбы
+        // наступает следующий шаг, даже если приказ пришёл на предпоследнем кадре.
+        if !target_loops {
+            let left = new.len.saturating_sub(local + 1);
+            if left > 0 {
+                end = end.min(cursor + left);
+            }
         }
         Some(Self {
             start,
@@ -113,7 +118,7 @@ impl Animator {
         )
     }
 
-    pub(super) fn next_blend(&self, old: &Slot, next: &Slot) -> Option<Blend> {
+    pub(super) fn next_blend(&self, old: &Slot, next: &Slot, direct_attack: bool) -> Option<Blend> {
         // ontagstates.inc:294–358,479–514. У обычного покоя и атаки
         // окно сброшено явно. Work означает работу у ресурса или постройки.
         if matches!(next.mode, Mode::Idle | Mode::Attack { .. }) {
@@ -143,7 +148,11 @@ impl Animator {
             )
             .recip(),
         };
-        Blend::switch(from, to, active, self.clock, dt)
+        let armed_walk = direct_attack
+            && matches!(next.mode, Mode::Walk)
+            && next.state.is_some()
+            && self.states(next.class)?.approach(next.weapon_slot) == next.state;
+        Blend::switch(from, to, active, self.clock, dt, armed_walk)
     }
 
     pub fn pose(&self, i: usize, class: u16) -> Option<Pose> {
@@ -190,6 +199,7 @@ impl Animator {
             slot.blend,
             self.clock,
             self.death_frame_secs(slot.class, cc, corpse.seed),
+            false,
         )
         .map(|b| Blend { since: 0.0, ..b });
     }
@@ -234,18 +244,36 @@ mod tests {
     #[test]
     fn blend_retargets_the_existing_source_and_checks_absolute_indices() {
         let old = clip(100, 20, 4.0);
-        let capture = |to| Blend::switch(old, to, None, 0., 1.);
+        let capture = |to| Blend::switch(old, to, None, 0., 1., false);
         assert!(capture(clip(102, 20, 2.)).is_none());
         let start = capture(clip(200, 20, 4.)).unwrap();
         assert_eq!(start.rows(0., 0.), Some((104, 105, 1.)));
         assert_eq!(start.rows(3.5, 0.5), Some((107, 108, 0.5625)));
         assert_eq!(start.rows(8., 0.), None);
-        let shorter =
-            Blend::switch(clip(200, 20, 7.), clip(300, 4, 1.), Some(start), 3., 1.).unwrap();
+        let shorter = Blend::switch(
+            clip(200, 20, 7.),
+            clip(300, 4, 1.),
+            Some(start),
+            3.,
+            1.,
+            false,
+        )
+        .unwrap();
         assert_eq!(shorter.rows(4., 0.), Some((108, 109, 0.2)));
         assert_eq!(shorter.rows(5., 0.), None);
         // Положительный остаток укорачивает, нулевой не отменяет окно.
         assert_eq!(capture(clip(200, 2, 1.)).unwrap().end, 112);
+    }
+
+    #[test]
+    fn armed_walk_blends_across_the_stride_boundary() {
+        let old = clip(153, 50, 17.4);
+        let walk = clip(26, 24, 22.4);
+        let blend = Blend::switch(old, walk, None, 0., 1., true).unwrap();
+        let (a, b, weight) = blend.rows(2., 0.4).unwrap();
+        assert_eq!((a, b), (172, 173));
+        assert!((weight - 0.7).abs() < 1e-6);
+        assert!(blend.rows(8., 0.4).is_none());
     }
 
     #[test]
@@ -260,7 +288,7 @@ mod tests {
             phase01: 0.,
         };
         for dt in [0.033_f32, 0.026] {
-            let b = Blend::switch(clip(100, 20, 4.), clip(0, 20, 0.), None, 0., dt).unwrap();
+            let b = Blend::switch(clip(100, 20, 4.), clip(0, 20, 0.), None, 0., dt, false).unwrap();
             for i in [1, 5, 7, 8] {
                 let elapsed = i as f32 * dt;
                 let phase = cs.sample(&cur, elapsed, dt).unwrap().phase;
@@ -283,8 +311,15 @@ mod tests {
     #[test]
     fn blend_samples_at_actor_rate_between_ticks() {
         for (old_phase, span) in [(4., 8.), (12., 7.), (13., 6.)] {
-            let b =
-                Blend::switch(clip(0, 20, old_phase), clip(100, 20, 0.), None, 0., 0.033).unwrap();
+            let b = Blend::switch(
+                clip(0, 20, old_phase),
+                clip(100, 20, 0.),
+                None,
+                0.,
+                0.033,
+                false,
+            )
+            .unwrap();
             let last = b.rows((span - 0.5) * 0.033, 0.5).unwrap();
             assert_eq!(last.1, b.end);
             assert!((last.2 - 0.5 / span).abs() < 1e-6);

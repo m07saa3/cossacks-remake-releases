@@ -1063,6 +1063,25 @@ impl Animator {
                     mode = if moving { Mode::Walk } else { Mode::Idle };
                 }
             }
+            // Stop и потеря цели снимают приказ, но оставляют тег оружия.
+            // После отменённого подхода держим походный покой до нового приказа.
+            let cancelled = c.idle
+                && c.weapon_ready
+                && !strike
+                && matches!(mode, Mode::Idle)
+                && carried.is_some_and(|s| {
+                    p.is_some_and(|p| p.direct_attack || (p.idle && p.weapon_ready && !s.ready))
+                });
+            let relaxed;
+            let c = if cancelled {
+                relaxed = UnitView {
+                    weapon_ready: false,
+                    ..*c
+                };
+                &relaxed
+            } else {
+                c
+            };
             // ACL-переход подготовки, кадр события либо хвост состоявшейся атаки.
             let factor = self.mode_factor(c.class, mode);
             let mut volley = Volley::None;
@@ -1126,7 +1145,7 @@ impl Animator {
             {
                 None
             } else {
-                carried.and_then(|old| self.next_blend(old, &next))
+                carried.and_then(|old| self.next_blend(old, &next, c.direct_attack))
             };
             self.slots[i] = Some(next);
             if strike {
@@ -1342,8 +1361,15 @@ impl Animator {
             return (None, None, Volley::None);
         };
         let tag = state_tag(c, mode);
+        let approach = if c.direct_attack && matches!(mode, Mode::Walk) && tag.resource.is_none() {
+            cs.approach(c.weapon_slot)
+        } else {
+            None
+        };
         let mut raise = false;
-        let want = if matches!(mode, Mode::Idle)
+        let want = if approach.is_some() {
+            approach
+        } else if matches!(mode, Mode::Idle)
             && c.weapon_ready
             && tag.resource.is_none()
             && carried.is_some_and(|s| s.carried.is_none())
@@ -1352,14 +1378,14 @@ impl Animator {
             raise = matches!(old.mode, Mode::Idle)
                 && !old.ready
                 && c.ranged
-                && previous.is_some_and(|p| p.facing != c.facing)
+                && (c.direct_attack || previous.is_some_and(|p| p.facing != c.facing))
                 && self.class(c.class).is_some_and(|cc| {
                     cc.musket_clip
                         .is_some_and(|(slot, _)| slot == c.weapon_slot)
                 });
-            if raise {
-                // Поворот на месте может опередить вход в атаку. При появлении
-                // оружия выбираем idle→idleN, пока виден походный idle.
+            if raise || (c.direct_attack && !matches!(old.mode, Mode::Attack { .. })) {
+                // Прямой приказ поднимает оружие и без доворота. При выходе
+                // из удара сохраняем выбор покоя по реально видимому клипу.
                 cs.resolve_locomotion(&tag)
             } else if matches!(old.mode, Mode::Idle)
                 && old.ready
@@ -1430,7 +1456,10 @@ impl Animator {
             && self
                 .class(c.class)
                 .is_some_and(|cc| cc.idle_ready.is_none() && cc.walk_ready.is_none());
-        let Some(trans) = (if resume_without_armed_walk || idle_without_stance {
+        // Переход idle→walk0 у пехоты содержит неподвижный prepare0.
+        // При реальном смещении сразу шагаем, сохраняя смешивание поз.
+        let Some(trans) = (if approach.is_some() || resume_without_armed_walk || idle_without_stance
+        {
             cs.loop_of(to)
         } else {
             cs.enter(was, to)
@@ -1954,6 +1983,7 @@ mod tests {
             clip_after_strike: false,
             prev_weapon_tag: None,
             weapon_ready: false,
+            direct_attack: false,
             hidden: false,
             birth: false,
             stance: sim::Stance::Normal,
@@ -2498,6 +2528,60 @@ mod tests {
     }
 
     #[test]
+    fn direct_approach_tracks_the_active_order_without_restarting_the_stride() {
+        use sim::{Command, OrderRequest, Target, V2};
+
+        let mut world = sim::World::new(1, sim::Map::open(64, 64), sim::scenario::m1_classes());
+        let unit = world.spawn(0, 0, V2::from_int(8, 8));
+        let enemy = world.spawn(1, 0, V2::from_int(40, 8));
+        let target = Target::Unit(enemy);
+        let attack = Command::Attack {
+            units: vec![unit],
+            target,
+        };
+        let mut a = animator_with(pikeman_ready(), 312);
+        let mut prev = crate::logic::view_units(&world);
+        let mut step = |world: &mut sim::World, command: &[Command]| {
+            world.step(command);
+            let curr = crate::logic::view_units(world);
+            a.advance(TICK_SECS);
+            a.on_tick_with_world(&prev, &curr, Some(world));
+            assert!(a.take_hits().is_empty());
+            prev = curr;
+            a.sample(0, 0).unwrap()
+        };
+        let walk = Command::Move {
+            units: vec![unit],
+            goal: V2::from_int(16, 8),
+            attack: false,
+            dir: V2::ZERO,
+        };
+        step(&mut world, std::slice::from_ref(&walk));
+        let queued = Command::Enqueue {
+            units: vec![unit],
+            order: OrderRequest::Attack { target },
+        };
+        assert_eq!(step(&mut world, &[queued]).start, 1);
+        assert_eq!(world.units[0].queue.len(), 1);
+        let first = step(&mut world, std::slice::from_ref(&attack));
+        assert_eq!(first.start, 26);
+        let repeat = step(&mut world, std::slice::from_ref(&attack));
+        assert_eq!(repeat.start, 26);
+        assert!(repeat.phase > first.phase);
+        assert_eq!(
+            step(&mut world, &[Command::Stop { units: vec![unit] }]).start,
+            209
+        );
+        assert_eq!(step(&mut world, &[]).start, 209);
+        assert_eq!(step(&mut world, std::slice::from_ref(&attack)).start, 26);
+        assert_eq!(step(&mut world, &[walk]).start, 1);
+        assert_eq!(step(&mut world, std::slice::from_ref(&attack)).start, 26);
+        world.kill(enemy);
+        assert_eq!(step(&mut world, &[]).start, 209);
+        assert_eq!(step(&mut world, &[attack]).start, 209);
+    }
+
+    #[test]
     fn legacy_single_weapon_uses_unique_numbered_attack_and_sim_timing() {
         use importer::acl::{AclAction, AclEntry, AclOptions, ObjectAnim};
         let cycles = vec![
@@ -2505,8 +2589,11 @@ mod tests {
             cyc("prepare0", 10, 19),
             cyc("prepare1", 20, 29),
             cyc("attack1", 30, 39),
+            cyc("walk", 40, 49),
+            cyc("walk0", 50, 59),
+            cyc("idle1", 60, 69),
         ];
-        let (resolved, _) = resolve_cycles("fixture", &cycles, 40, 30);
+        let (resolved, _) = resolve_cycles("fixture", &cycles, 70, 30);
         assert_eq!(resolved.single_attack_slot, Some(1));
         let animation = |clip: &str| AclAction::Animation {
             clip: clip.into(),
@@ -2530,6 +2617,10 @@ mod tests {
             cycles,
             entries: vec![
                 entry("idle", "idle", vec![animation("idle")]),
+                entry("idle1", "idle1", vec![animation("idle1")]),
+                entry("walk", "walk", vec![animation("walk")]),
+                entry("walk0", "walk0", vec![animation("walk0")]),
+                entry("walk1", "walk1", vec![animation("walk1")]),
                 entry("idle", "attack0", vec![animation("prepare0")]),
                 entry("attack0", "attack0", vec![animation("prepare0")]),
                 entry("idle", "attack1", vec![animation("prepare1")]),
@@ -2572,6 +2663,27 @@ mod tests {
                 world.classes[class as usize].weapons = vec![wp];
             }
             animator.resync(&[idle]);
+            let mut approach = idle;
+            approach.direct_attack = true;
+            approach.weapon_ready = true;
+            animator.on_tick_with_world(&[idle], &[approach], Some(&world));
+            assert_eq!(
+                animator.sample(0, class).unwrap().start,
+                if legacy || bound_musket { 60 } else { 0 }
+            );
+            let mut moving = approach;
+            moving.x += 1.;
+            animator.on_tick_with_world(&[approach], &[moving], Some(&world));
+            assert_eq!(animator.sample(0, class).unwrap().start, 50);
+            assert!(animator.take_hits().is_empty());
+            if legacy || bound_musket {
+                moving.direct_attack = false;
+                let mut next = moving;
+                next.x += 1.;
+                animator.on_tick_with_world(&[moving], &[next], Some(&world));
+                assert_eq!(animator.sample(0, class).unwrap().start, 40);
+            }
+            animator.resync(&[idle]);
             animator.on_tick_with_world(&[idle], &[prep], Some(&world));
             assert_eq!(
                 animator.sample(0, class).unwrap().start,
@@ -2593,13 +2705,13 @@ mod tests {
         let mut mixed = anim.cycles.clone();
         mixed.push(cyc("attack0", 10, 19));
         assert_eq!(
-            resolve_cycles("mixed", &mixed, 40, 30).0.single_attack_slot,
+            resolve_cycles("mixed", &mixed, 70, 30).0.single_attack_slot,
             None
         );
         mixed.pop();
         mixed.push(cyc("attack0before", 10, 19));
         assert_eq!(
-            resolve_cycles("mixed-split", &mixed, 40, 30)
+            resolve_cycles("mixed-split", &mixed, 70, 30)
                 .0
                 .single_attack_slot,
             None

@@ -328,6 +328,8 @@ pub struct ClassStates {
     /// Предсчёт «номер тега ([`StateTag::key`]) → состояние»: склейка имени и
     /// деградация по дырам делаются ОДИН раз на класс, а не на юнита в тик.
     by_tag: Vec<Option<u16>>,
+    /// Петли ходьбы для прямой атаки по слотам оружия.
+    approach: [Option<u16>; 3],
     // AAF ranges of clips which retain a numbered idle pose.
     ready_clips: Vec<(u32, u32, u32, u8)>,
 }
@@ -422,7 +424,18 @@ impl ClassStates {
             .iter()
             .map(|t| out.pick(&t.names()))
             .collect();
+        let armed = ["walk0", "walk1", "walk2"].map(|name| {
+            out.state(name)
+                .filter(|&state| out.loop_of(state).is_some())
+        });
+        out.approach = armed.map(|state| state.or(armed[0]));
         (out, warns)
+    }
+
+    /// У мушкетёра есть attack1 и walk0, но нет петли walk1.
+    /// Используем доступную боевую ходьбу только для прямого приказа.
+    pub(super) fn approach(&self, weapon: u8) -> Option<u16> {
+        self.approach.get(weapon as usize).copied().flatten()
     }
 
     /// Состояние по тегу — тот же ответ, что у `pick(tag.names())`, но из

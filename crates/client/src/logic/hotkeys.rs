@@ -2064,6 +2064,7 @@ mod tests {
             birth: false,
             stance,
             guarding: matches!(stance, sim::Stance::Guard),
+            direct_attack: false,
             walking: false,
             carry: sim::Carry::NONE,
             weapon_slot: 0,
