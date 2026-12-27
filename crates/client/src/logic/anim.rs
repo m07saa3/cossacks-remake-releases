@@ -578,6 +578,18 @@ struct Slot {
     strike_seq: u16,
     strike_offset: f32,
     preparation: Option<Preparation>,
+    volley: Volley,
+}
+
+/// Вариация привязана к переходу и номеру залпа. Выбирается на тике,
+/// чтобы при выборке позы не искать заново класс и клип.
+#[derive(Clone, Copy)]
+enum Volley {
+    None,
+    Raise { duration: f32, offset: f32 },
+    Prepare(f32),
+    Recoil(f32),
+    Musketeer(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -811,6 +823,20 @@ fn phase_offset(id: UnitId) -> f32 {
     (h >> 16) as f32 / 65536.0
 }
 
+// Смещаем только середину движения. На обоих концах поправка равна
+// нулю, скорость остаётся положительной, а в новом залпе меняется разброс.
+fn volley_offset(id: UnitId, strike_seq: u16) -> f32 {
+    (phase_offset(id) + f32::from(strike_seq) * 0.618_034).fract() - 0.5
+}
+
+fn volley_phase(offset: f32, phase: f32, first: f32, last: f32) -> f32 {
+    if phase <= first || phase >= last {
+        return phase;
+    }
+    let progress = (phase - first) / (last - first);
+    phase + (phase - first) * (1. - progress) * offset * 0.75
+}
+
 impl Animator {
     pub fn new() -> Self {
         Animator::default()
@@ -846,8 +872,12 @@ impl Animator {
     /// unit.script:771–775: у 13 стрелков единственный SHOTMUSKET имеет
     /// номер 1. classgen::convert уплотняет список, поэтому сим хранит 0.
     /// Номер клипа берём из привязки фактического меша (vat::attach_musket).
-    fn visual_slot(&self, class: u16, world: Option<&sim::World>) -> Option<u8> {
-        let cycles = self.class(class)?;
+    fn visual_slot(
+        cycles: Option<&ClassCycles>,
+        class: u16,
+        world: Option<&sim::World>,
+    ) -> Option<u8> {
+        let cycles = cycles?;
         let world = world?;
         let class = world.classes.get(class as usize)?;
         let slot = match class.weapons.as_slice() {
@@ -893,6 +923,7 @@ impl Animator {
                     strike_seq: c.strike_seq,
                     strike_offset: 0.0,
                     preparation: None,
+                    volley: Volley::None,
                 })
             })
             .collect();
@@ -934,24 +965,22 @@ impl Animator {
             // неравенство, а не «больше»: поле оборачивается.
             let sim_weapon_slot = c.weapon_slot;
             let sim_attack_state = c.attack_state;
-            let visual_slot = self.visual_slot(c.class, world);
+            let cycles = self.class(c.class);
+            let states = self.states(c.class);
+            let visual_slot = Self::visual_slot(cycles, c.class, world);
             let visual_c = visual_slot.map(|slot| with_visual_weapon(*c, slot));
             let visual_p = visual_slot.and_then(|slot| p.map(|p| with_visual_weapon(*p, slot)));
             let c = visual_c.as_ref().unwrap_or(c);
             let p = visual_p.as_ref().or(p);
-            let carried = self.slots[i].filter(|s| s.id == c.id && s.class == c.class);
+            let carried = self.slots[i]
+                .as_ref()
+                .filter(|s| s.id == c.id && s.class == c.class);
             let strike = p.is_some_and(|p| c.strike_seq != p.strike_seq)
                 && carried.is_none_or(|s| s.strike_seq != c.strike_seq);
-            let has_attack = self.class(c.class).is_some_and(|cc| cc.attack.is_some())
-                || self
-                    .states(c.class)
-                    .is_some_and(|cs| cs.resolve_tag(&attack_tag(c)).is_some());
-            let work_cycle = self.class(c.class).and_then(|cc| cc.work_cycle(c.work));
-            let natural = self
-                .class(c.class)
-                .zip(work_cycle)
-                .map(|(cc, r)| r.len.max(1) as f32 / cc.fps)
-                .unwrap_or(1.0);
+            let has_attack = strike
+                && (cycles.is_some_and(|cc| cc.attack.is_some())
+                    || states.is_some_and(|cs| cs.resolve_tag(&attack_tag(c)).is_some()));
+            let work_cycle = cycles.and_then(|cc| cc.work_cycle(c.work));
 
             let entry =
                 if strike || moving || c.walking || c.clip_after_strike || work_cycle.is_some() {
@@ -961,7 +990,8 @@ impl Animator {
                 };
             let preparation = entry.map(|(prep, _)| prep);
             let mut mode = carried.map(|s| s.mode).unwrap_or(Mode::Idle);
-            if work_cycle.is_some() {
+            if let Some(work_cycle) = work_cycle {
+                let natural = work_cycle.len.max(1) as f32 / cycles.unwrap().fps;
                 // Работа старше боя и ходьбы: крестьянин на точке не идёт и
                 // оружием не машет. Удар — рост счётчика работы при том же её
                 // виде (тот же сигнал, что у звука, `logic::work_sound_events`).
@@ -1006,31 +1036,39 @@ impl Animator {
                     // поправленный на [`ATTACK_FACTOR`]), иначе по циклу
                     // `.aaf` ([`ClassCycles::attack_fps`]). Иначе режим пережил
                     // бы анимацию и юнит замирал на последнем кадре.
-                    Mode::Attack { since } => match self.attack_secs(c.class, carried) {
-                        Some(dur) => {
-                            carried.is_some_and(|s| s.preparation.is_none())
-                                && self.clock
-                                    - carried
-                                        .and_then(|s| s.cursor)
-                                        .map_or(since, |cur| cur.since)
-                                    + carried.map_or(0.0, |s| s.strike_offset)
-                                    < dur
-                        }
-                        None => false,
-                    },
+                    Mode::Attack { since } => carried.is_some_and(|old| {
+                        old.preparation.is_none()
+                            && self
+                                .attack_secs(cycles, states, old)
+                                .is_some_and(|duration| {
+                                    self.clock - old.cursor.map_or(since, |cur| cur.since)
+                                        + old.strike_offset
+                                        < duration
+                                })
+                    }),
                     _ => false,
                 };
+                if !moving && attack_running && !strike {
+                    // Хвост атаки уже содержит курсор, интервал и поправку.
+                    // При прежнем оружии и счётчике меняются только теги.
+                    let old = carried.unwrap();
+                    if old.weapon_slot == c.weapon_slot && old.strike_seq == c.strike_seq {
+                        let slot = self.slots[i].as_mut().unwrap();
+                        slot.ready = c.weapon_ready;
+                        slot.carried = carried_res(c);
+                        continue;
+                    }
+                }
                 if moving || !attack_running {
                     mode = if moving { Mode::Walk } else { Mode::Idle };
                 }
             }
             // ACL-переход подготовки, кадр события либо хвост состоявшейся атаки.
             let factor = self.mode_factor(c.class, mode);
+            let mut volley = Volley::None;
             let (state, cursor) = if let Some((_, cur)) = entry {
                 (
-                    self.states(c.class)
-                        .and_then(|cs| cs.transition(cur.trans))
-                        .map(|t| t.to),
+                    states.and_then(|cs| cs.transition(cur.trans)).map(|t| t.to),
                     Some(cur),
                 )
             } else if strike && has_attack {
@@ -1038,10 +1076,26 @@ impl Animator {
             } else if matches!(mode, Mode::Attack { .. }) {
                 carried.map_or((None, None), |s| (s.state, s.cursor))
             } else {
-                let (state, cursor, _) = self.plan(c, mode, carried, p);
+                let (state, cursor, raise) = self.plan(c, mode, carried, p);
+                volley = raise;
                 (state, cursor)
             };
-            let next = Slot {
+            if matches!(mode, Mode::Attack { .. }) {
+                volley = if !strike
+                    && carried.is_some_and(|s| {
+                        s.mode == mode
+                            && s.weapon_slot == c.weapon_slot
+                            && s.strike_seq == c.strike_seq
+                            && s.preparation.is_some() == preparation.is_some()
+                            && s.cursor.map(|cur| cur.trans) == cursor.map(|cur| cur.trans)
+                    }) {
+                    carried.unwrap().volley
+                } else {
+                    Self::attack_volley(c, cycles, states, cursor, preparation.is_some())
+                };
+            }
+            let acl_frame_secs = states.map_or(0.0, |cs| cs.frame_secs(factor));
+            let mut next = Slot {
                 weapon_slot: c.weapon_slot,
                 id: c.id,
                 class: c.class,
@@ -1051,14 +1105,11 @@ impl Animator {
                 ready: c.weapon_ready,
                 state,
                 cursor,
-                acl_frame_secs: self.states(c.class).map_or(0.0, |cs| cs.frame_secs(factor)),
+                acl_frame_secs,
                 strike_seq: c.strike_seq,
                 strike_offset: if strike {
                     cursor
-                        .and_then(|cur| {
-                            let cs = self.states(c.class)?;
-                            cs.hit_secs(cur.trans, cs.frame_secs(factor))
-                        })
+                        .and_then(|cur| states?.hit_secs(cur.trans, acl_frame_secs))
                         .unwrap_or(0.)
                 } else if preparation.is_none() && matches!(mode, Mode::Attack { .. }) {
                     carried.map_or(0., |s| s.strike_offset)
@@ -1066,17 +1117,18 @@ impl Animator {
                     0.
                 },
                 preparation,
+                volley,
             };
-            let blend = if strike
+            next.blend = if strike
                 || preparation.is_some()
                 || (matches!(mode, Mode::Work { .. })
                     && world.is_some_and(|w| w.classes[c.class as usize].is_water()))
             {
                 None
             } else {
-                carried.as_ref().and_then(|old| self.next_blend(old, &next))
+                carried.and_then(|old| self.next_blend(old, &next))
             };
-            self.slots[i] = Some(Slot { blend, ..next });
+            self.slots[i] = Some(next);
             if strike {
                 let muzzle_local = self
                     .class(c.class)
@@ -1095,6 +1147,37 @@ impl Animator {
                     muzzle_local,
                 });
             }
+        }
+    }
+
+    fn attack_volley(
+        c: &UnitView,
+        cycles: Option<&ClassCycles>,
+        states: Option<&aclplay::ClassStates>,
+        cursor: Option<aclplay::Cursor>,
+        preparing: bool,
+    ) -> Volley {
+        let Some((weapon, clip)) = cycles.and_then(|cc| cc.musket_clip) else {
+            return Volley::None;
+        };
+        let Some(cs) = states else {
+            return Volley::None;
+        };
+        let Some(t) = cursor.and_then(|cur| cs.transition(cur.trans)) else {
+            return Volley::None;
+        };
+        if weapon != c.weapon_slot || t.steps.len() != 1 || t.steps[0].cycles != 1 {
+            return Volley::None;
+        }
+        let offset = volley_offset(c.id, c.strike_seq);
+        if preparing {
+            Volley::Prepare(offset)
+        } else if t.steps[0].start != clip.start || t.steps[0].len != clip.len {
+            Volley::None
+        } else if clip.start == 99 && clip.len == 26 && cs.sid == "musketeer" {
+            Volley::Musketeer(offset)
+        } else {
+            Volley::Recoil(offset)
         }
     }
 
@@ -1123,7 +1206,7 @@ impl Animator {
         &self,
         c: &UnitView,
         p: Option<&UnitView>,
-        carried: Option<Slot>,
+        carried: Option<&Slot>,
         world: Option<&sim::World>,
         sim_slot: Option<u8>,
     ) -> Option<(Preparation, aclplay::Cursor)> {
@@ -1199,7 +1282,7 @@ impl Animator {
         &self,
         c: &UnitView,
         p: Option<&UnitView>,
-        carried: Option<Slot>,
+        carried: Option<&Slot>,
     ) -> Option<(Option<u16>, Option<aclplay::Cursor>)> {
         let cs = self.states(c.class)?;
         let slot = c.attack_state.unwrap_or(c.weapon_slot);
@@ -1227,17 +1310,19 @@ impl Animator {
 
     /// Длительность идущего замаха, секунд: по ACL-переходу, если он есть, и
     /// по циклу `.aaf` иначе.
-    fn attack_secs(&self, class: u16, carried: Option<Slot>) -> Option<f32> {
-        let acl = self
-            .states(class)
-            .zip(carried.and_then(|s| s.cursor))
-            .and_then(|(cs, cur)| {
-                let t = cs.transition(cur.trans)?;
-                (t.frames > 0).then(|| t.frames as f32 * cs.frame_secs(ATTACK_FACTOR))
-            });
+    fn attack_secs(
+        &self,
+        cycles: Option<&ClassCycles>,
+        states: Option<&aclplay::ClassStates>,
+        carried: &Slot,
+    ) -> Option<f32> {
+        let acl = states.zip(carried.cursor).and_then(|(cs, cur)| {
+            let t = cs.transition(cur.trans)?;
+            (t.frames > 0).then_some(t.frames as f32 * carried.acl_frame_secs)
+        });
         acl.or_else(|| {
-            let cc = self.class(class)?;
-            cc.attack_for(carried?.weapon_slot)
+            let cc = cycles?;
+            cc.attack_for(carried.weapon_slot)
                 .map(|a| (a.len.max(1) - 1) as f32 / cc.attack_fps())
         })
     }
@@ -1248,23 +1333,35 @@ impl Animator {
         &self,
         c: &UnitView,
         mode: Mode,
-        carried: Option<Slot>,
+        carried: Option<&Slot>,
         previous: Option<&UnitView>,
-    ) -> (Option<u16>, Option<aclplay::Cursor>, f32) {
-        let factor = self.mode_factor(c.class, mode);
+    ) -> (Option<u16>, Option<aclplay::Cursor>, Volley) {
         let Some(cs) = self.states(c.class) else {
             // Класса нет в ACL — состояние держать не на чем, играет
             // прямой выбор цикла по имени ([`Animator::sample`]).
-            return (None, None, factor);
+            return (None, None, Volley::None);
         };
         let tag = state_tag(c, mode);
+        let mut raise = false;
         let want = if matches!(mode, Mode::Idle)
             && c.weapon_ready
             && tag.resource.is_none()
             && carried.is_some_and(|s| s.carried.is_none())
         {
-            let old = carried.as_ref().unwrap();
-            if matches!(old.mode, Mode::Idle)
+            let old = carried.unwrap();
+            raise = matches!(old.mode, Mode::Idle)
+                && !old.ready
+                && c.ranged
+                && previous.is_some_and(|p| p.facing != c.facing)
+                && self.class(c.class).is_some_and(|cc| {
+                    cc.musket_clip
+                        .is_some_and(|(slot, _)| slot == c.weapon_slot)
+                });
+            if raise {
+                // Поворот на месте может опередить вход в атаку. При появлении
+                // оружия выбираем idle→idleN, пока виден походный idle.
+                cs.resolve_locomotion(&tag)
+            } else if matches!(old.mode, Mode::Idle)
                 && old.ready
                 && previous.is_some_and(|p| p.weapon_slot == c.weapon_slot)
             {
@@ -1290,16 +1387,25 @@ impl Animator {
             _ => false,
         };
         if want == was && !restart && carried.is_some_and(|s| s.cursor.is_some()) {
-            return (was, carried.and_then(|s| s.cursor), factor);
+            let old = carried.unwrap();
+            if let Volley::Raise { duration, .. } = old.volley {
+                let mut cursor = old.cursor.unwrap();
+                if self.clock - cursor.since >= duration {
+                    cursor.since += duration;
+                    cursor.trans = cs.loop_of(was.unwrap()).unwrap();
+                    return (was, Some(cursor), Volley::None);
+                }
+            }
+            return (was, old.cursor, old.volley);
         }
         let Some(to) = want else {
             // Ни одно имя тега у объекта не играется (сплошь дыры, спека §6
             // п.1): состояние в оригинале недостижимо — держим прежнее и
             // деградируем на цикл `.aaf`.
             return if matches!(mode, Mode::Walk | Mode::Idle) {
-                (None, None, factor)
+                (None, None, Volley::None)
             } else {
-                (was, carried.and_then(|s| s.cursor), factor)
+                (was, carried.and_then(|s| s.cursor), Volley::None)
             };
         };
         // Dragoon и dragoon18 используют hardhorse.acl: idle0→walk и
@@ -1329,7 +1435,7 @@ impl Animator {
         } else {
             cs.enter(was, to)
         }) else {
-            return (Some(to), None, factor);
+            return (Some(to), None, Volley::None);
         };
         let cursor = aclplay::Cursor {
             trans,
@@ -1345,7 +1451,36 @@ impl Animator {
                 Mode::Attack { .. } | Mode::Work { .. } => 0.0,
             },
         };
-        (Some(to), Some(cursor), factor)
+        let duration = if raise {
+            // Без clip_ticks используем длительность окна смены позы актёра.
+            // Активировать его можно только у одиночного подготовительного
+            // клипа, который действительно ведёт к петле выбранного оружия.
+            cs.transition(trans)
+                .filter(|t| {
+                    !t.is_loop()
+                        && t.hit.is_none()
+                        && t.steps.len() == 1
+                        && t.steps[0].cycles == 1
+                        && cs.name_of(t.from) == Some("idle")
+                        && cs.idle_after_clip(trans, t.steps[0].start, t.steps[0].len) == Some(t.to)
+                        && cs.loop_of(t.to).is_some()
+                })
+                .map_or(0., |t| {
+                    let native = t.frames as f32 * cs.frame_secs(WALK_FACTOR_DEFAULT);
+                    native.min(aclplay::BLEND_MAX_FRAMES as f32 * cs.frame_secs(ATTACK_FACTOR))
+                })
+        } else {
+            0.
+        };
+        let volley = if duration > 0. {
+            Volley::Raise {
+                duration,
+                offset: volley_offset(c.id, c.strike_seq),
+            }
+        } else {
+            Volley::None
+        };
+        (Some(to), Some(cursor), volley)
     }
 
     /// Множитель интервала кадра для режима: `walkintervalfactor` у ходьбы,
@@ -1488,9 +1623,46 @@ impl Animator {
             } else {
                 self.clock - cur.since + slot.strike_offset
             };
-            cs.sample_once(&cur, elapsed, slot.acl_frame_secs)
+            let mut sample = cs.sample_once(&cur, elapsed, slot.acl_frame_secs)?;
+            let end = sample.len.saturating_sub(1) as f32;
+            match slot.volley {
+                Volley::Prepare(offset) => {
+                    sample.phase = volley_phase(offset, sample.phase, 0., end)
+                }
+                Volley::Recoil(offset) | Volley::Musketeer(offset) => {
+                    // Защищаем первые три кадра выстрела и последнюю позу.
+                    sample.phase = volley_phase(offset, sample.phase, 3., end);
+                    // У musketeer.oss растягиваем возврат за счёт части
+                    // неподвижной выдержки на кадрах 117…124.
+                    if matches!(slot.volley, Volley::Musketeer(_))
+                        && sample.phase > 7.
+                        && sample.phase < end
+                    {
+                        let delay = (sample.phase - 7.) * (4. / 15.);
+                        sample.phase -= delay.min((end - sample.phase) * (4. / 3.));
+                    }
+                }
+                _ => {}
+            }
+            Some(sample)
         } else {
-            cs.sample(&cur, self.clock - cur.since, slot.acl_frame_secs)
+            let elapsed = self.clock - cur.since;
+            if let Volley::Raise {
+                duration: raise_secs,
+                offset,
+            } = slot.volley
+            {
+                let t = cs.transition(cur.trans)?;
+                let duration = t.frames as f32 * slot.acl_frame_secs;
+                if elapsed < raise_secs {
+                    let mut sample =
+                        cs.sample_once(&cur, elapsed * duration / raise_secs, slot.acl_frame_secs)?;
+                    sample.phase = volley_phase(offset, sample.phase, 0., (sample.len - 1) as f32);
+                    return Some(sample);
+                }
+                return cs.sample(&cur, elapsed - raise_secs + duration, slot.acl_frame_secs);
+            }
+            cs.sample(&cur, elapsed, slot.acl_frame_secs)
         }
     }
 
@@ -1680,6 +1852,9 @@ fn hit_period(v: &UnitView, prev: f32, measured: f32, natural: f32) -> f32 {
 fn beat_period(beat_16: u16) -> f32 {
     beat_16 as f32 / 16.0 * TICK_SECS
 }
+
+#[cfg(test)]
+mod volley;
 
 #[cfg(test)]
 mod tests {

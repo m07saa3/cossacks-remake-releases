@@ -92,7 +92,12 @@ fn volley_fixture() {
             sim::snapshot::state_hash(&world)
         );
         assert_eq!(peak.1, 1200);
-        assert_eq!(peak.0, if archer { 402 } else { 422 });
+        // С 447d5e9 доворот обязателен и для пехоты (combat/fire.rs,
+        // aim_at). Старт −Y, цель +X. Восемь шагов по 11,125° на
+        // тиках 400–407 оставляют 1° при допуске 10°. За это время
+        // latch_state_tags уже запомнил оружие: enter_attack не добавляет
+        // ни 2 тика лука, ни 22 тика мушкета. Классы заданы в scenario::battle.
+        assert_eq!(peak.0, 408);
     }
 }
 
