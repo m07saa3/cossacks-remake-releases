@@ -250,6 +250,8 @@ fn check_effects(dof: bool) {
                 .iter()
                 .all(|id| cache.get_render_pipeline(*id).is_some())
                 && selection.ready == expected
+                // Финальные варианты могут опередить отрисовку сцены и HUD.
+                && cache.waiting_pipelines().next().is_none()
                 && start.elapsed() > Duration::from_millis(350)
             {
                 break;
