@@ -942,6 +942,52 @@ mod tests {
     }
 
     #[test]
+    fn water_move_requests_run_on_both_ticks_with_or_without_land() {
+        use crate::class::MEDIA_WATER;
+        use crate::scenario::{m1_classes, CLASS_PIKEMAN};
+        use crate::{Command, World};
+
+        // N-K105. Фиксируем наблюдаемую работу кэшей за тик мира.
+        // Выбор пакета progress/progress.inc/nothing.inc:117–129 идёт
+        // по отдельному счётчику в 20 мс (objects.lib:63).
+        let mut map = Map::open(64, 64);
+        for z in 0..map.half_height() {
+            for x in 0..64 {
+                map.set_tag_both(x, z, TAG_WATER);
+            }
+        }
+        let mut classes = m1_classes();
+        let mut boat = classes[CLASS_PIKEMAN as usize].clone();
+        boat.media = MEDIA_WATER;
+        let ship = classes.len() as u16;
+        classes.push(boat);
+        for tick in 0..=1 {
+            for with_land in [false, true] {
+                let mut world = World::new(7, map.clone(), classes.clone());
+                for _ in 0..tick {
+                    world.step(&[]);
+                }
+                let mut commands = Vec::new();
+                for (class, x) in [(CLASS_PIKEMAN, 48), (ship, 8), (ship, 16)] {
+                    if class == CLASS_PIKEMAN && !with_land {
+                        continue;
+                    }
+                    let id = world.spawn(0, class, Map::tile_center(x, 4));
+                    commands.push(Command::Move {
+                        units: vec![id],
+                        goal: Map::tile_center(x, 52),
+                        dir: V2::from_int(0, 1),
+                        attack: false,
+                    });
+                }
+                world.step(&commands);
+                assert_eq!(world.scratch.flow.cached(), usize::from(with_land));
+                assert_eq!(world.scratch.flow_water.cached(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn shared_water_requests_spend_one_field_per_tick() {
         let mut map = Map::open(40, 40);
         for y in 0..map.half_height() {
