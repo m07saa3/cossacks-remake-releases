@@ -274,6 +274,56 @@ fn shift_queues_the_repair_order() {
     );
 }
 
+/// M4-worker-stop. Shift меняет текущую работу, сохраняя ношу.
+/// После конечного приказа рабочий остаётся на месте.
+#[test]
+fn shift_repair_or_move_replaces_active_gathering_without_returning() {
+    for repair in [false, true] {
+        let mut w = world();
+        let id = damaged(&mut w, 4_980);
+        let node = w.spawn_resource_node(sim::economy::RES_WOOD, Map::tile_center(14, 20), 1000);
+        let p = w.spawn(0, PEASANT, Map::tile_center(14, 20));
+        w.step(&[Command::Gather {
+            units: vec![p],
+            node,
+        }]);
+        for _ in 0..25 {
+            w.step(&[]);
+        }
+        let carry = w.unit(p).unwrap().carry;
+        assert!(carry.amount > 0 && !carry.full());
+        let order = if repair {
+            sim::OrderRequest::Repair { target: id }
+        } else {
+            sim::OrderRequest::Move {
+                goal: Map::tile_center(10, 20),
+                attack: false,
+                dir: V2::ZERO,
+            }
+        };
+        w.step(&[Command::Enqueue {
+            units: vec![p],
+            order,
+        }]);
+        let u = w.unit(p).unwrap();
+        assert!(u.queue.is_empty() && !matches!(u.order, Order::Gather { .. }));
+        let hits = w.node(node).unwrap().hits;
+        for _ in 0..500 {
+            w.step(&[]);
+        }
+        let u = w.unit(p).unwrap();
+        assert_eq!(u.carry, carry);
+        assert_eq!(w.node(node).unwrap().hits, hits);
+        assert!(u.queue.is_empty() && !u.walking);
+        if repair {
+            assert_eq!(u.order, Order::Idle);
+            assert_eq!(w.building(id).unwrap().hp, 5_000);
+        } else {
+            assert!(matches!(u.order, Order::Move { arrived: true, .. }));
+        }
+    }
+}
+
 /// ПКМ по зданию БЕЗ Shift по-прежнему стирает очередь.
 #[test]
 fn plain_repair_wipes_the_queue() {
