@@ -3,12 +3,14 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, RawHandleWrapper, WindowMode},
 };
+#[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Access {
     #[default]
     Denied,
+    #[cfg(any(windows, test))]
     Unknown,
     Covered,
     Clear,
@@ -92,6 +94,7 @@ impl PointerAvailability {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScreenRect {
     left: i32,
@@ -100,6 +103,7 @@ struct ScreenRect {
     bottom: i32,
 }
 
+#[cfg(any(windows, test))]
 impl ScreenRect {
     fn valid(self) -> bool {
         self.left < self.right && self.top < self.bottom
@@ -124,6 +128,7 @@ impl ScreenRect {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowSnapshot {
     Ignored,
@@ -131,8 +136,10 @@ enum WindowSnapshot {
     Unknown,
 }
 
+#[cfg(any(windows, test))]
 const MAX_ABOVE: usize = 256;
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Occlusion {
     covers: Vec<ScreenRect>,
@@ -140,6 +147,7 @@ struct Occlusion {
 }
 
 /// Проверяется только цепочка окон выше нашего top-level HWND.
+#[cfg(any(windows, test))]
 fn scan_above(
     primary: usize,
     client: ScreenRect,
@@ -177,6 +185,7 @@ fn scan_above(
     result
 }
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, PartialEq)]
 struct CacheKey {
     hwnd: usize,
@@ -185,12 +194,14 @@ struct CacheKey {
     mode: WindowMode,
 }
 
+#[cfg(any(windows, test))]
 struct OverlapCache {
     key: CacheKey,
     until: Instant,
     occlusion: Occlusion,
 }
 
+#[cfg(any(windows, test))]
 fn cached_overlap(
     cache: &mut Option<OverlapCache>,
     key: CacheKey,
@@ -210,6 +221,7 @@ fn cached_overlap(
     &cache.as_ref().unwrap().occlusion
 }
 
+#[cfg(any(windows, test))]
 fn assess_point(
     window: &Window,
     client: ScreenRect,
@@ -689,7 +701,10 @@ mod tests {
             PointerAvailability {
                 access,
                 physical,
-                ..default()
+                #[cfg(windows)]
+                awaiting_motion: false,
+                #[cfg(windows)]
+                cache: None,
             }
         };
         let last =
