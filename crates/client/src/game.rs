@@ -834,8 +834,8 @@ pub fn pump(
         strikes.extend(game.anim.take_hits());
         if let Some(w) = net.world() {
             game.projs
-                .confirm_cannon_births(&mut t.projs, &strikes[final_strikes..], w);
-            crate::particles::suppress_cannon_emissions(
+                .confirm_artillery_births(&mut t.projs, &strikes[final_strikes..], w);
+            crate::particles::suppress_artillery_emissions(
                 &mut t.particles,
                 &strikes[final_strikes..],
                 w,

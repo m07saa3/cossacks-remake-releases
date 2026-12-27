@@ -12,7 +12,11 @@ use crate::{fow::FowRes, game::Game, projectiles::ProjRes, scene::ReliefRes};
 use batch::{Batch, Frame, ShotLayer};
 pub(crate) use batch::{RibbonMaterial, Scene};
 use bevy::prelude::*;
-use client::logic::{anim::StrikeHit, projectiles::ProjObject, worldfx::FxRng};
+use client::logic::{
+    anim::StrikeHit,
+    projectiles::{Artillery, ProjObject},
+    worldfx::FxRng,
+};
 pub(crate) use death_flash::DeathFlash;
 use trails::Source;
 
@@ -162,7 +166,7 @@ pub struct Emission {
     heading: Vec2,
     // Fixed world-space muzzle for confirmed shots, including building ports.
     muzzle: Option<Vec3>,
-    cannon_slot: Option<u8>,
+    artillery: Option<Artillery>,
 }
 
 // weapon.script:1089–1133. Each port carries its own absolute XYZ and
@@ -175,7 +179,7 @@ fn port_emission(kind: Kind, start: sim::V2, height: sim::Fx, dest: sim::V2) -> 
         origin,
         heading: Vec2::new(delta.x.to_num(), delta.y.to_num()).normalize_or_zero(),
         muzzle: Some(Vec3::new(origin.x, height.to_num(), origin.y)),
-        cannon_slot: None,
+        artillery: None,
     }
 }
 
@@ -246,9 +250,12 @@ pub fn snapshot(w: &sim::World) -> Vec<Emission> {
             origin,
             heading,
             muzzle: None,
-            cannon_slot: match w.weapons.get(event.weapon as usize)?.sid.as_str() {
-                "SHOTCANNON" => Some(0),
-                "SHOTCANNISTER" => Some(1),
+            artillery: match sid {
+                "SHOTCANNON" => Some(Artillery::Cannon(0)),
+                "SHOTCANNISTER" => Some(Artillery::Cannon(1)),
+                "SHOTHOWITZER" => Some(Artillery::Howitzer),
+                "SHOTMORTAR" => Some(Artillery::Mortar),
+                "SHOTMULTICANNON" => Some(Artillery::Multicannon),
                 _ => None,
             },
         })
@@ -256,23 +263,23 @@ pub fn snapshot(w: &sim::World) -> Vec<Emission> {
     ports.chain(towers).chain(impacts).take(LIMIT).collect()
 }
 
-pub fn suppress_cannon_emissions(
+pub fn suppress_artillery_emissions(
     events: &mut Vec<Emission>,
     hits: &[StrikeHit],
     world: &sim::World,
 ) {
     let mut counts = std::collections::HashMap::new();
     for h in hits {
-        if let Some(slot) = client::logic::projectiles::cannon_slot(world, h) {
+        if let Some(gun) = Artillery::for_hit(world, h) {
             *counts
-                .entry((slot, h.x.to_bits(), h.y.to_bits()))
+                .entry((gun, h.x.to_bits(), h.y.to_bits()))
                 .or_insert(0usize) += 1;
         }
     }
     events.retain(|e| {
         if let Some(count) = e
-            .cannon_slot
-            .and_then(|slot| counts.get_mut(&(slot, e.origin.x.to_bits(), e.origin.y.to_bits())))
+            .artillery
+            .and_then(|gun| counts.get_mut(&(gun, e.origin.x.to_bits(), e.origin.y.to_bits())))
         {
             if *count > 0 {
                 *count -= 1;
@@ -491,7 +498,7 @@ impl Timeline {
             origin: center + Vec2::new((i % 8) as f32 - 3.5, (i / 8) as f32 - 3.5) * 2.,
             heading: Vec2::X,
             muzzle: None,
-            cannon_slot: None,
+            artillery: None,
         }));
     }
 
@@ -524,16 +531,27 @@ impl Timeline {
             root = pos;
             yaw = interp.facing.get(h.slot).copied().unwrap_or(yaw);
         }
-        if client::logic::projectiles::cannon_slot(w, h).is_some() {
-            let direction = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+        if let Some(gun) = Artillery::for_hit(w, h) {
+            let rotation = Quat::from_rotation_y(yaw);
+            let direction = rotation * Vec3::NEG_Z;
+            let kind = match gun {
+                Artillery::Cannon(_) => Kind::Cannon,
+                Artillery::Howitzer => Kind::Howitzer,
+                Artillery::Mortar => Kind::Mortar,
+                Artillery::Multicannon => Kind::Rifle,
+            };
+            // weapon.script:495-535. Only the standard cannon path stores
+            // the ballistic muzzle. Other layers begin at the displayed root.
+            let muzzle = matches!(gun, Artillery::Cannon(_)).then(|| {
+                Vec3::new(root.0, ground(root.0, root.1), root.1)
+                    + rotation * Vec3::from_array(gun.local())
+            });
             self.emit_all([Emission {
-                kind: Kind::Cannon,
-                origin: Vec2::new(h.x, h.y),
-                heading: Vec2::new(direction.x, direction.z),
-                muzzle: Some(
-                    Vec3::new(root.0, ground(root.0, root.1) + 0.5625, root.1) + direction * 0.4,
-                ),
-                cannon_slot: None,
+                kind,
+                origin: Vec2::new(root.0, root.1),
+                heading: direction.xz(),
+                muzzle,
+                artillery: None,
             }]);
             return;
         }
@@ -565,7 +583,7 @@ impl Timeline {
                 origin: Vec2::new(h.x, h.y),
                 heading: Vec2::new(dir.x, dir.z),
                 muzzle: Some(muzzle),
-                cannon_slot: None,
+                artillery: None,
             }]);
         }
     }
@@ -897,7 +915,7 @@ pub(crate) fn sync(
                         origin: pos.xz(),
                         heading: Vec2::X,
                         muzzle: None,
-                        cannon_slot: None,
+                        artillery: None,
                     },
                     age,
                     seed,

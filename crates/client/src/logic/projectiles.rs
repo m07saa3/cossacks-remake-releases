@@ -318,14 +318,59 @@ pub struct ProjectileView {
     pub release: Option<ArrowRelease>,
 }
 
-/// Confirm the two standard cannon roots, using the class catalog.
+/// unit.script:1703–1714,1739–1745,1772–1778,1800–1805.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Artillery {
+    Cannon(u8),
+    Howitzer,
+    Mortar,
+    Multicannon,
+}
+
+impl Artillery {
+    pub fn for_hit(world: &World, hit: &super::anim::StrikeHit) -> Option<Self> {
+        let class = world.classes.get(hit.class as usize)?;
+        let slot = class.slot(hit.weapon_slot)?;
+        let sid = world.weapons.get(slot.weapon_type as usize)?.sid.as_str();
+        match (class.sid.as_str(), hit.weapon_slot, sid) {
+            ("cannon", 0, "PPOINTT") | ("cannon", 1, "PSMPOINTTPUS") => {
+                Some(Self::Cannon(hit.weapon_slot))
+            }
+            ("howitzer", 0, "DIMMORT1") => Some(Self::Howitzer),
+            ("mortar", 0, "DIMMORT2NEW") => Some(Self::Mortar),
+            ("multicannon", 0, "PSMPOINTT") => Some(Self::Multicannon),
+            _ => None,
+        }
+    }
+
+    // weapon.script:508,512–520. Later canister children inherit the burst.
+    fn for_child(class: &str, weapon: &str) -> Option<Self> {
+        match (class, weapon) {
+            ("cannon", "NUCL2P") => Some(Self::Cannon(0)),
+            ("cannon", "PUSSTRELAPUS" | "PUSSTRELA1PUS" | "PUSSTRELA2PUS") => Some(Self::Cannon(1)),
+            ("howitzer", "NUCL3M") => Some(Self::Howitzer),
+            ("mortar", "NUCL3MONONEW") => Some(Self::Mortar),
+            ("multicannon", "PUSSTRELA" | "PUSSTRELA1" | "PUSSTRELA2") => Some(Self::Multicannon),
+            _ => None,
+        }
+    }
+
+    /// objcustom.cfg:26135–26176. The model faces -Z.
+    pub fn local(self) -> [f32; 3] {
+        match self {
+            Self::Cannon(_) => [0., 0.5625, -0.4],
+            Self::Howitzer => [0., 0.7125, -0.018],
+            Self::Mortar => [0., 0.4375, -0.095],
+            Self::Multicannon => [0., 0.8, -0.425],
+        }
+    }
+}
+
 pub fn cannon_slot(world: &World, hit: &super::anim::StrikeHit) -> Option<u8> {
-    let class = world.classes.get(hit.class as usize)?;
-    let slot = class.slot(hit.weapon_slot)?;
-    let sid = world.weapons.get(slot.weapon_type as usize)?.sid.as_str();
-    (class.sid == "cannon"
-        && matches!((hit.weapon_slot, sid), (0, "PPOINTT") | (1, "PSMPOINTTPUS")))
-    .then_some(hit.weapon_slot)
+    match Artillery::for_hit(world, hit)? {
+        Artillery::Cannon(slot) => Some(slot),
+        _ => None,
+    }
 }
 
 /// Birth snapshot, retained only for this projectile generation.
@@ -340,7 +385,7 @@ pub struct ArrowRelease {
     start_y: f32,
     slope: f32,
     offset: Option<[f32; 3]>,
-    cannon: Option<(u8, f32)>,
+    artillery: Option<(Artillery, f32)>,
 }
 
 // Project-authored pivot estimates, tile units; forward is -Z.
@@ -389,7 +434,7 @@ impl ProjectileView {
         let mut pos = base;
         let mut velocity = [hx, lerp(prev.slope, self.slope), hz];
         if let Some(d) = self.release.and_then(|r| r.offset) {
-            let remaining = if let Some((_, join)) = self.release.and_then(|r| r.cannon) {
+            let remaining = if let Some((_, join)) = self.release.and_then(|r| r.artillery) {
                 if join > 0.0 {
                     (1.0 - s / join).clamp(0.0, 1.0)
                 } else {
@@ -398,7 +443,7 @@ impl ProjectileView {
             } else {
                 1.0 - s
             };
-            let factor = if self.release.is_some_and(|r| r.cannon.is_some()) {
+            let factor = if self.release.is_some_and(|r| r.artillery.is_some()) {
                 remaining
             } else {
                 remaining * remaining
@@ -543,7 +588,7 @@ fn build(w: &World, p: &Projectile) -> ProjectileView {
                     start_y: p.start_y.to_num(),
                     slope: slope_at(0.),
                     offset: None,
-                    cannon: None,
+                    artillery: None,
                 }),
             _ => None,
         }
@@ -552,26 +597,24 @@ fn build(w: &World, p: &Projectile) -> ProjectileView {
     };
     if flown <= 1 {
         if let Some(sim::Target::Unit(owner)) = p.owner {
-            if let Some(u) = w.units.get(owner.index as usize).filter(|u| {
-                u.generation == owner.generation && w.classes[u.class as usize].sid == "cannon"
-            }) {
-                let slot = match wt.sid.as_str() {
-                    "NUCL2P" => Some(0),
-                    "PUSSTRELAPUS" | "PUSSTRELA1PUS" | "PUSSTRELA2PUS" => Some(1),
-                    _ => None,
-                };
-                if let Some(slot) = slot {
+            if let Some(u) = w
+                .units
+                .get(owner.index as usize)
+                .filter(|u| u.generation == owner.generation)
+            {
+                let class = &w.classes[u.class as usize];
+                if let Some(gun) = Artillery::for_child(&class.sid, &wt.sid) {
                     release = Some(ArrowRelease {
                         owner,
                         class: u.class,
                         facing: (u.facing.x.to_num(), u.facing.y.to_num()),
                         strike_seq: u.strike_seq,
                         root: None,
-                        local: [0., 0.5625, -0.4],
+                        local: gun.local(),
                         start_y: p.start_y.to_num(),
                         slope: 0.,
                         offset: None,
-                        cannon: Some((slot, p.progress(total).to_num())),
+                        artillery: Some((gun, progress.to_num())),
                     });
                 }
             }
@@ -710,12 +753,16 @@ impl ProjInterp {
             if !born {
                 c.release = self.prev[i].release;
                 if let Some(r) = c.release.as_mut() {
-                    if let Some((slot, 0.0)) = r.cannon {
-                        r.cannon = Some((slot, c.progress));
+                    if let Some((slot, 0.0)) = r.artillery {
+                        r.artillery = Some((slot, c.progress));
                     }
                 }
             }
-            if born && c.tower_start_y.is_none() && !c.release.is_some_and(|r| r.cannon.is_some()) {
+            // Only standard cannons already request their sound from the strike.
+            let cannon_sound = c
+                .release
+                .is_some_and(|r| matches!(r.artillery, Some((Artillery::Cannon(_), _))));
+            if born && c.tower_start_y.is_none() && !cannon_sound {
                 self.births.push(ProjBirth {
                     x: c.start[0],
                     y: c.start[1],
@@ -726,7 +773,7 @@ impl ProjInterp {
     }
 
     /// Match candidate births against confirmed shots of this displayed tick.
-    pub fn confirm_cannon_births(
+    pub fn confirm_artillery_births(
         &self,
         snap: &mut [ProjectileView],
         hits: &[super::anim::StrikeHit],
@@ -735,14 +782,15 @@ impl ProjInterp {
         use std::collections::HashMap;
         let shots: HashMap<_, _> = hits
             .iter()
-            .filter(|h| cannon_slot(world, h).is_some())
-            .map(|h| (h.id, h))
+            .filter_map(|h| Some((h.id, (Artillery::for_hit(world, h)?, h))))
             .collect();
         for (i, p) in snap.iter_mut().enumerate() {
             let Some(r) = p.release.as_mut() else {
                 continue;
             };
-            let Some((slot, _)) = r.cannon else { continue };
+            let Some((gun, _)) = r.artillery else {
+                continue;
+            };
             if self
                 .curr
                 .get(i)
@@ -750,9 +798,9 @@ impl ProjInterp {
             {
                 continue;
             }
-            if let Some(h) = shots
+            if let Some((_, h)) = shots
                 .get(&r.owner)
-                .filter(|h| h.weapon_slot == slot && h.class == r.class)
+                .filter(|(kind, h)| *kind == gun && h.class == r.class)
             {
                 r.facing = h.facing;
                 r.strike_seq = h.strike_seq;
@@ -777,7 +825,7 @@ impl ProjInterp {
             };
             let mut root = r.root.unwrap_or((p.start[0], p.start[1]));
             let mut yaw = super::interp::spawn_yaw(r.facing);
-            if r.cannon.is_some() || r.local != [0.0, MUZZLE_UNIT, 0.0] {
+            if r.artillery.is_some() || r.local != [0.0, MUZZLE_UNIT, 0.0] {
                 let i = r.owner.index as usize;
                 if let Some(pos) = displayed_alpha
                     .filter(|_| {
@@ -1267,9 +1315,68 @@ mod tests {
                 start_y: MUZZLE_UNIT,
                 slope: 5.0,
                 offset: None,
-                cannon: None,
+                artillery: None,
             }),
             ..proj(0.05, true, generation)
+        }
+    }
+
+    #[test]
+    fn artillery_launches_use_their_own_rotated_points_and_keep_the_trajectory() {
+        use super::super::{anim::StrikeHit, interp::Interp};
+        use sim::weapon::*;
+        for (sid, root, child, height, forward) in [
+            ("howitzer", W_DIMMORT1, W_NUCL3M, 0.7125, 0.018),
+            ("mortar", W_DIMMORT2NEW, W_NUCL3MONONEW, 0.4375, 0.095),
+            ("multicannon", W_PSMPOINTT, W_PUSSTRELA, 0.8, 0.425),
+            ("multicannon", W_PSMPOINTT, W_PUSSTRELA1, 0.8, 0.425),
+            ("multicannon", W_PSMPOINTT, W_PUSSTRELA2, 0.8, 0.425),
+        ] {
+            let mut gun = sim::scenario::m1_classes().remove(1);
+            gun.sid = sid.into();
+            gun.weapon.as_mut().unwrap().weapon_type = root;
+            let from = V2::from_int(8, 8);
+            let mut w = world_with(
+                child,
+                sim::class::KIND_CANNONBALL,
+                from,
+                V2::from_int(26, 8),
+            );
+            w.classes.push(gun);
+            let owner = w.spawn(0, 0, from);
+            w.projectiles[0].owner = Some(Target::Unit(owner));
+            w.projectiles[0].fuse -= 1;
+            let mut hit = StrikeHit {
+                id: owner,
+                slot: 0,
+                class: 0,
+                x: 8.,
+                y: 8.,
+                at: 0.,
+                muzzle_local: None,
+                weapon_slot: 0,
+                strike_seq: 1,
+                facing: (1., 0.),
+            };
+            for facing in [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)] {
+                hit.facing = facing;
+                let mut shots = view(&w);
+                let expected = shots[0].sample(&shots[0], 1.).pos;
+                let mut interp = ProjInterp::new();
+                interp.confirm_artillery_births(&mut shots, &[hit], &w);
+                interp.push(shots, &[]);
+                interp.anchor_births(&Interp::new(), None, |_, _| 3.);
+                let start = interp.sample(0, 0.).unwrap().pos;
+                let target = [
+                    8. + forward * facing.0,
+                    3. + height,
+                    8. + forward * facing.1,
+                ];
+                for (v, t) in start.into_iter().zip(target) {
+                    assert!((v - t).abs() < 1e-5, "{sid} {child} {facing:?} {start:?}");
+                }
+                assert_eq!(interp.sample(0, 1.).unwrap().pos, expected);
+            }
         }
     }
 
@@ -1277,7 +1384,7 @@ mod tests {
     fn cannon_birth_joins_trajectory_after_one_interval() {
         let mut born = launched(7, (0.0, -1.0));
         born.release.as_mut().unwrap().local = [0., 0.5625, -0.4];
-        born.release.as_mut().unwrap().cannon = Some((0, born.progress));
+        born.release.as_mut().unwrap().artillery = Some((Artillery::Cannon(0), born.progress));
         let expected = born.sample(&born, 1.0).pos;
         let mut interp = ProjInterp::new();
         interp.push(vec![born], &[]);
@@ -1315,7 +1422,7 @@ mod tests {
         release.strike_seq = 1;
         release.root = Some((4.0, 1.0));
         release.local = [0.0, 0.5625, -0.4];
-        release.cannon = Some((0, born.progress));
+        release.artillery = Some((Artillery::Cannon(0), born.progress));
 
         // Interp::pos показывает точную позицию тика удара без lerp.
         // При чужом strike_seq остаются корень и направление самого выстрела.

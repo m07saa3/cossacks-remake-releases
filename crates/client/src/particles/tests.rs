@@ -177,7 +177,7 @@ fn shot(kind: Kind, origin: Vec2) -> Emission {
         origin,
         heading: Vec2::X,
         muzzle: None,
-        cannon_slot: None,
+        artillery: None,
     }
 }
 
@@ -349,12 +349,12 @@ fn confirmed_cannon_replaces_only_its_matching_emission() {
         };
         let mut events = vec![
             Emission {
-                cannon_slot: Some(slot),
+                artillery: Some(Artillery::Cannon(slot)),
                 ..shot(Kind::Cannon, Vec2::new(hit.x, hit.y))
             };
             2
         ];
-        suppress_cannon_emissions(&mut events, &[hit], &world);
+        suppress_artillery_emissions(&mut events, &[hit], &world);
         assert_eq!(events.len(), 1);
         let mut timeline = Timeline::default();
         timeline.strike(
@@ -374,6 +374,53 @@ fn confirmed_cannon_replaces_only_its_matching_emission() {
         assert!(smoke.distance(Vec3::new(3.3, 0.575, 1.)) < 1e-6);
         assert!(flash.distance(Vec3::new(2.7, 0.575, 1.)) < 1e-6);
         assert!(sparks.distance(Vec3::new(2.8, 0.575, 1.)) < 1e-6);
+    }
+}
+
+#[test]
+fn artillery_replaces_only_its_own_child_at_a_shared_root() {
+    for (sid, weapon, kind) in [
+        ("howitzer", W_DIMMORT1, Kind::Howitzer),
+        ("mortar", W_DIMMORT2NEW, Kind::Mortar),
+        ("multicannon", W_PSMPOINTT, Kind::Rifle),
+    ] {
+        let mut classes = sim::scenario::m1_classes();
+        classes[1].sid = sid.into();
+        classes[1].weapon.as_mut().unwrap().weapon_type = weapon;
+        let mut w = sim::World::new(1, Map::open(8, 8), classes);
+        for weapon in [W_SHOTHOWITZER, W_SHOTMORTAR, W_SHOTMULTICANNON] {
+            w.projectile_impacts.push(ProjectileImpact {
+                source: None,
+                at: V2::from_int(2, 1),
+                weapon,
+                media: sim::class::EXPLMEDIA_GRASS,
+                collision_tag: sim::map::TAG_NONE,
+            });
+        }
+        let h = hit(1);
+        let mut events = snapshot(&w);
+        assert_eq!(events.len(), 3);
+        suppress_artillery_emissions(&mut events, &[h], &w);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.kind != kind));
+        let mut timeline = Timeline::default();
+        timeline.strike(
+            &w,
+            &h,
+            &client::logic::interp::Interp::new(),
+            None,
+            |_, _| 3.,
+        );
+        assert_eq!(timeline.live.len(), 1);
+        let e = &timeline.live[0];
+        assert_eq!(e.event.kind, kind);
+        assert!(e.event.heading.distance(Vec2::X) < 1e-6);
+        if kind == Kind::Rifle {
+            let mut batch = Batch::new(&Transform::IDENTITY);
+            timeline.advance(0.02);
+            timeline.live[0].paint(&mut batch, Vec3::new(2., 3., 1.));
+            assert_eq!(batch.counts(), [2, 3]);
+        }
     }
 }
 
@@ -784,7 +831,11 @@ fn tower_uses_one_immediate_child_and_two_separate_point_slots() {
     for (i, p) in w.projectiles.iter().enumerate().filter(|(_, p)| p.alive) {
         assert_eq!(
             projs.sample(i, 0.).unwrap().pos,
-            [p.start.x.to_num::<f32>(), p.start_y.to_num(), p.start.y.to_num()]
+            [
+                p.start.x.to_num::<f32>(),
+                p.start_y.to_num(),
+                p.start.y.to_num()
+            ]
         );
     }
     projs.resync(view(&w));
