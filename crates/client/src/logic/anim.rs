@@ -714,7 +714,7 @@ pub struct Animator {
 /// Золото/железо/уголь своего тега не имеют (`case restype of` знает только
 /// три ветки, `:126-128`) — с ними носильщик обычный.
 ///
-/// СЛОТ ОРУЖИЯ — `Unit::weapon_slot`, тот самый индекс, который оригинал
+/// СЛОТ ОРУЖИЯ — номер ствола из скрипта, который оригинал
 /// кладёт в тег в `_unit_TryAttack` (`unit.script:7918-7922`) и вынимает
 /// обратно кадром удара (`onaclanimationreachedattack.inc:16-21`): у мушкетёра
 /// штык слот 0 → `attack0`, мушкет слот 1 → `attack1`, у гренадёра граната
@@ -843,15 +843,21 @@ impl Animator {
         self.states.get(class as usize)?.as_ref()
     }
 
-    /// Legacy classes store one weapon at compact sim index zero, while
-    /// animation clips can still use a different authored weapon number.
-    fn legacy_visual_slot(&self, class: u16, world: Option<&sim::World>) -> Option<u8> {
-        let slot = self
-            .class(class)?
-            .single_attack_slot
-            .filter(|&slot| slot != 0)?;
-        let class = world?.classes.get(class as usize)?;
-        (class.weapons.is_empty() && class.weapon.is_some()).then_some(slot)
+    /// unit.script:771–775: у 13 стрелков единственный SHOTMUSKET имеет
+    /// номер 1. classgen::convert уплотняет список, поэтому сим хранит 0.
+    /// Номер клипа берём из привязки фактического меша (vat::attach_musket).
+    fn visual_slot(&self, class: u16, world: Option<&sim::World>) -> Option<u8> {
+        let cycles = self.class(class)?;
+        let world = world?;
+        let class = world.classes.get(class as usize)?;
+        let slot = match class.weapons.as_slice() {
+            [] if class.weapon.is_some() => cycles.single_attack_slot,
+            [weapon] if world.weapons.get(weapon.weapon_type as usize)?.sid == "SHOTMUSKET" => {
+                cycles.musket_clip.map(|(slot, _)| slot)
+            }
+            _ => None,
+        };
+        slot.filter(|&slot| slot != 0)
     }
 
     /// Кадровое время рендера.
@@ -928,7 +934,7 @@ impl Animator {
             // неравенство, а не «больше»: поле оборачивается.
             let sim_weapon_slot = c.weapon_slot;
             let sim_attack_state = c.attack_state;
-            let visual_slot = self.legacy_visual_slot(c.class, world);
+            let visual_slot = self.visual_slot(c.class, world);
             let visual_c = visual_slot.map(|slot| with_visual_weapon(*c, slot));
             let visual_p = visual_slot.and_then(|slot| p.map(|p| with_visual_weapon(*p, slot)));
             let c = visual_c.as_ref().unwrap_or(c);
@@ -2375,9 +2381,16 @@ mod tests {
         let mut strike = prep;
         strike.strike_seq = 1;
         strike.clip_after_strike = true;
-        for legacy in [true, false] {
+        for (legacy, bound_musket) in [(true, false), (false, false), (false, true)] {
             let mut animator = Animator::new();
-            animator.install_class(class, resolved.clone());
+            let mut cycles = resolved.clone();
+            if bound_musket {
+                // unit.script:771–775: SHOTMUSKET в единственном плотном
+                // слоте 0 играет prepare1 и attack1 из фактической модели.
+                cycles.musket_clip = Some((1, CycleRange { start: 30, len: 10 }));
+                cycles.muzzle_track = Some((0..40).map(|row| [row as f32, 0., 0.]).collect());
+            }
+            animator.install_class(class, cycles);
             animator.install_states(class, states.clone());
             if !legacy {
                 let wp = world.classes[class as usize].weapon.clone().unwrap();
@@ -2387,17 +2400,20 @@ mod tests {
             animator.on_tick_with_world(&[idle], &[prep], Some(&world));
             assert_eq!(
                 animator.sample(0, class).unwrap().start,
-                if legacy { 20 } else { 10 }
+                if legacy || bound_musket { 20 } else { 10 }
             );
             assert!(animator.take_hits().is_empty());
             animator.on_tick_with_world(&[prep], &[strike], Some(&world));
             assert_eq!(
                 animator.sample(0, class).unwrap().start,
-                if legacy { 30 } else { 10 }
+                if legacy || bound_musket { 30 } else { 10 }
             );
             let hits = animator.take_hits();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].weapon_slot, 0, "sim weapon index is unchanged");
+            if bound_musket {
+                assert_eq!(hits[0].muzzle_local, Some([30., 0., 0.]));
+            }
         }
         let mut mixed = anim.cycles.clone();
         mixed.push(cyc("attack0", 10, 19));
