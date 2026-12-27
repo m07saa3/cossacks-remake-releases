@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$SourceRoot,
-    [Parameter(Mandatory)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$')][string]$Version
+    [Parameter(Mandatory)][ValidatePattern('^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$')][string]$Version
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $SourceRoot).Path

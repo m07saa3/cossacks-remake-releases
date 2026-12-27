@@ -1,7 +1,7 @@
 ﻿[CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Archive,
-    [Parameter(Mandatory)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$')][string]$Version
+    [Parameter(Mandatory)][ValidatePattern('^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$')][string]$Version
 )
 $ErrorActionPreference = 'Stop'
 $repository = 'm07saa3/cossacks-remake-releases'
@@ -52,6 +52,8 @@ if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'The release checkout must be clean.
 $commit = git -C $PSScriptRoot rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve release commit.' }
 if ($PSCmdlet.ShouldProcess("$repository $Version", 'Upload private draft for manual review')) {
-    gh release create $Version $path "$path.sha256" --repo $repository --target $commit --draft --title "Cossacks Remake $Version" --notes-file (Join-Path $PSScriptRoot 'CHANGELOG.md')
+    $flags = @()
+    if ($Version -like 'v0.1.*') { $flags += '--prerelease' }
+    gh release create $Version $path "$path.sha256" --repo $repository --target $commit --draft @flags --title "Cossacks Remake $Version" --notes-file (Join-Path $PSScriptRoot 'CHANGELOG.md')
     if ($LASTEXITCODE -ne 0) { throw 'GitHub draft creation failed.' }
 }

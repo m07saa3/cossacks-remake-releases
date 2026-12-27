@@ -8,12 +8,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.0-preview.6/Cossacks-Remake-Windows-x64-v0.1.0-preview.6.zip"><img src="download.svg" width="340" alt="Скачать для Windows x64 (ZIP)"></a>
+  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.6/Cossacks-Remake-Windows-x64-v0.1.0-preview.6.zip"><img src="download.svg" width="340" alt="Скачать для Windows x64 (ZIP)"></a>
 </p>
 
 <p align="center">
-  <strong>v0.1.0-preview.6</strong> · Тестовая сборка ·
-  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.0-preview.6/Cossacks-Remake-Windows-x64-v0.1.0-preview.6.zip.sha256">SHA-256</a> ·
+  <strong>v0.1.6</strong> · Тестовая сборка ·
+  <a href="https://github.com/m07saa3/cossacks-remake-releases/releases/download/v0.1.6/Cossacks-Remake-Windows-x64-v0.1.0-preview.6.zip.sha256">SHA-256</a> ·
   <a href="https://github.com/m07saa3/cossacks-remake-releases/releases">Все версии</a>
 </p>
 
@@ -44,6 +44,8 @@ Get-FileHash .\Cossacks-Remake-Windows-x64-v0.1.0-preview.6.zip -Algorithm SHA25
 ```
 
 </details>
+
+Сборка `v0.1.6` сохранила имя `v0.1.0-preview.6` в архиве и файле SHA-256.
 
 > [!WARNING]
 > Не запускайте копии `preview.1`. Microsoft Defender обнаружил угрозу в хосте этой сборки, и она не выпускалась. Если защита предупреждает об угрозе в другой версии, не запускайте файл и [сообщите об этом](https://github.com/m07saa3/cossacks-remake-releases/issues/new).
@@ -76,7 +78,7 @@ Get-FileHash .\Cossacks-Remake-Windows-x64-v0.1.0-preview.6.zip -Algorithm SHA25
 
 - **Экономика и бой.** Стройте поселения, добывайте ресурсы, торгуйте, исследуйте улучшения и командуйте армией и флотом. Можно играть против компьютера.
 - **Сетевая симуляция.** Хост ведёт матч без графики. Участники выполняют команды в одинаковом порядке, сверяют состояние мира и при расхождении восстанавливают его из снимка. Если подготовлен преемник, игру можно продолжить после смены хоста. Для возвращения по сети нужен доступный адрес нового хоста. [Условия возврата](PLAY.md#если-сменился-хост).
-- **Повторы.** В `preview.6` используется формат `156`. Сохранения и повторы разных версий могут быть несовместимы.
+- **Повторы.** В `v0.1.6` используется формат `156`. Сохранения и повторы разных версий могут быть несовместимы.
 
 Оригинальный клиент Cossacks 3 к матчам Remake подключиться не может. Проект ориентирован на случайные карты. Поддержка оригинальных кампаний не заявлена.
 
