@@ -490,6 +490,45 @@ fn artillery_replaces_only_its_own_child_at_a_shared_root() {
 }
 
 #[test]
+fn arrow_contact_uses_water_surface_and_falls_back_to_terrain() {
+    let mut map = Map::open(32, 32);
+    let mut blue = vec![0; 32 * 32];
+    for z in 8..24 {
+        blue[z * 32 + 8..z * 32 + 24].fill(255);
+    }
+    map.generate_terrain(&sim::map::HeightMask::new(32, 32, blue));
+    let mut w = sim::World::new(1, map, vec![]);
+    let relief = ReliefRes(Some(std::sync::Arc::new(
+        crate::render::water::HeightField::from_map(&w.map),
+    )));
+    let lake = V2::from_int(16, 16);
+    let dry = V2::from_int(3, 3);
+    let level = w.map.water_surface_at(lake).unwrap().to_num::<f32>();
+    assert!(relief.y(16., 16.) < level);
+    assert!(w.map.water_surface_at(dry).is_none());
+    for weapon in [W_STRELA, W_OSTRELA] {
+        for (at, media, expected) in [
+            (lake, sim::class::EXPLMEDIA_WATER, level),
+            (dry, sim::class::EXPLMEDIA_WATER, relief.y(3., 3.)),
+            (dry, sim::class::EXPLMEDIA_GRASS, relief.y(3., 3.)),
+        ] {
+            w.projectile_impacts.clear();
+            w.projectile_impacts.push(ProjectileImpact {
+                source: Some((0, 1)),
+                weapon,
+                at,
+                media,
+                collision_tag: sim::map::TAG_NONE,
+            });
+            let events = snapshot(&w);
+            assert_eq!(events.len(), 1);
+            let base = events[0].base(&relief);
+            assert_eq!(base, Vec3::new(at.x.to_num(), expected, at.y.to_num()));
+        }
+    }
+}
+
+#[test]
 fn immediate_children_only_once_at_actual_impact() {
     let mut w = sim::World::new(1, Map::open(8, 8), vec![]);
     for weapon in [

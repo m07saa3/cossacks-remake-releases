@@ -48,7 +48,7 @@ enum Kind {
     Fragment,
     ArrowImpact,
     FireArrowImpact,
-    WaterArrowImpact,
+    WaterArrowImpact { surface: Option<f32> },
 }
 
 impl Kind {
@@ -130,7 +130,7 @@ impl Kind {
             Self::Spray => Layers::new(2.048, 0.0, 0.0, 2.133, 1.6, 0.0),
             Self::Splash => Layers::new(1.024, 0.0, 0.0, 2.133, 1.0, 0.0),
             Self::Chip | Self::Fragment => Layers::new(0.24, 0.0, 0.0, 0.0, 0.05, 0.0),
-            Self::ArrowImpact | Self::FireArrowImpact | Self::WaterArrowImpact => {
+            Self::ArrowImpact | Self::FireArrowImpact | Self::WaterArrowImpact { .. } => {
                 Layers::new(0.24, 0.0, 0.0, 0.14, 0.10, 0.0)
             }
         }
@@ -167,6 +167,17 @@ pub struct Emission {
     // Fixed world-space muzzle for confirmed shots, including building ports.
     muzzle: Option<Vec3>,
     artillery: Option<Artillery>,
+}
+
+impl Emission {
+    fn base(self, relief: &ReliefRes) -> Vec3 {
+        let at = self.origin;
+        let height = match self.kind {
+            Kind::WaterArrowImpact { surface: Some(y) } => y,
+            _ => relief.y(at.x, at.y),
+        };
+        Vec3::new(at.x, height, at.y)
+    }
 }
 
 // weapon.script:1089–1133. Each port carries its own absolute XYZ and
@@ -213,7 +224,11 @@ pub fn snapshot(w: &sim::World) -> Vec<Emission> {
                 return None;
             }
             if event.media == sim::class::EXPLMEDIA_WATER {
-                Kind::WaterArrowImpact
+                // doexplode.inc:19–27: контакт с водой поднимается к глади.
+                // M4-arrow-visual §6.2: подъём частиц задаёт сам эффект.
+                Kind::WaterArrowImpact {
+                    surface: w.map.water_surface_at(event.at).map(|y| y.to_num()),
+                }
             } else if sid == "OSTRELA" {
                 Kind::FireArrowImpact
             } else {
@@ -691,7 +706,7 @@ impl Emitter {
         let arrow_tint = match self.event.kind {
             Kind::ArrowImpact => Some(([0.68, 0.60, 0.49], 0.60)),
             Kind::FireArrowImpact => Some(([0.92, 0.52, 0.19], 0.65)),
-            Kind::WaterArrowImpact => Some(([0.58, 0.73, 0.80], 0.55)),
+            Kind::WaterArrowImpact { .. } => Some(([0.58, 0.73, 0.80], 0.55)),
             _ => None,
         };
         if let Some((tint, alpha)) = arrow_tint {
@@ -948,8 +963,7 @@ pub(crate) fn sync(
     let measured = std::time::Instant::now();
     let paint_span = crate::perfprobe::span("particles paint");
     for e in &game.particles.live {
-        let at = e.event.origin;
-        let base = Vec3::new(at.x, relief.y(at.x, at.y), at.y);
+        let base = e.event.base(&relief);
         if e.event.kind == Kind::Fragment {
             let pos = e.fragment_position(base);
             let key = Source::Decoration(e.seed);
