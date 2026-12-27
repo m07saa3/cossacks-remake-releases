@@ -515,7 +515,7 @@ impl HostSession {
 
     /// Вызывает только транспорт после проверки локальной пары сокет/peer.
     pub(crate) fn register_peer(&mut self, peer: PeerId, local: bool) {
-        if self.reserved_side.is_some() && local && self.local_peer != Some(peer) {
+        if local && self.local_peer != Some(peer) {
             // Реконнект может опередить таймаут старого UDP-соединения.
             if let Some(old) = self.local_peer.take() {
                 self.drop_peer(old);
@@ -856,7 +856,7 @@ impl HostSession {
         name: &str,
         side_hint: Option<u8>,
     ) -> Result<u8, String> {
-        let side_hint = if self.local_peer == Some(peer) {
+        let side_hint = if self.reserved_side.is_some() && self.local_peer == Some(peer) {
             if self.local_observer {
                 return Ok(SIDE_OBSERVER);
             }

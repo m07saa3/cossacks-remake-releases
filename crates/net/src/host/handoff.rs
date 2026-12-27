@@ -542,7 +542,7 @@ impl HostSession {
     /// The caller has stopped stepping. Once committed, this branch is final
     /// even when the last acknowledgement is lost.
     pub fn transfer_on_exit(&mut self, transport: &mut UdpServerTransport) -> bool {
-        if !self.can_transfer() {
+        if transport.connected_guests(self).next().is_none() || !self.can_transfer() {
             self.cancel_handoff();
             return false;
         }

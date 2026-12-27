@@ -98,7 +98,7 @@ pub struct PendingSession {
 }
 
 /// Переживает только переход Game → Menu. Перезапуск происходит после того,
-/// как старый хост завершил запись и game_exit освободил транспорт.
+/// как старый хост передал запись и game_exit освободил транспорт.
 #[derive(Resource)]
 pub struct Restart {
     pub finished: Result<(), String>,
@@ -109,6 +109,7 @@ pub struct Restart {
 
 /// На томах без жёстких ссылок резервируем имя до копирования. При ошибке
 /// удаляем только созданный нами неполный файл.
+#[cfg(test)]
 fn copy_replay(path: &Path, archive: &Path) -> std::io::Result<()> {
     let mut source = std::fs::File::open(path)?;
     let mut dest = std::fs::File::create_new(archive)?;
@@ -122,6 +123,7 @@ fn copy_replay(path: &Path, archive: &Path) -> std::io::Result<()> {
 
 /// Сид не меняется. Хост заменяет свой файл через tmp + rename, поэтому
 /// отдельное имя прежней записи сохранит её и после следующего матча.
+#[cfg(test)]
 fn archive_replay(args: &server::HostArgs) -> std::io::Result<()> {
     use std::io::ErrorKind::AlreadyExists;
     let path = server::record_path(args);
@@ -148,11 +150,14 @@ pub fn restart(mut commands: Commands, pending: Option<Res<Restart>>, mut menu: 
         menu.error = Some(format!("Перезапуск отменён. Ошибка записи повтора: {err}"));
         return;
     }
-    if let Err(err) = archive_replay(&pending.args) {
-        menu.error = Some(format!(
-            "Перезапуск отменён. Не удалось сохранить повтор: {err}"
-        ));
-        return;
+    #[cfg(test)]
+    if !crate::replay_writer::active() {
+        if let Err(err) = archive_replay(&pending.args) {
+            menu.error = Some(format!(
+                "Перезапуск отменён. Не удалось сохранить повтор: {err}"
+            ));
+            return;
+        }
     }
     spawn_host(
         &mut commands,

@@ -396,16 +396,26 @@ impl UdpServerTransport {
         host.set_session_id(self.session);
     }
 
+    /// Принят в матч и ещё подключён к транспорту. Занятый слот лобби,
+    /// бот и локальный клиент получателями закрытия не являются.
+    pub fn connected_guests<'a>(
+        &'a self,
+        host: &'a crate::HostSession,
+    ) -> impl Iterator<Item = PeerId> + 'a {
+        host.guests().filter(|&peer| self.server.is_connected(peer))
+    }
+
     /// Сроки отсчитываются от начала закрытия, независимо от числа Resync.
     /// Блок повтора в полёте только один на гостя; исходный буфер общий.
     pub fn close_match(&mut self, host: &mut crate::HostSession) {
         use crate::{replay_transfer::Upload, ClientMsg, HostMsg};
-        let mut waiting = std::collections::BTreeMap::new();
-        let mut upload = Upload::default();
-        if host.guests().next().is_none() {
+        let guests: Vec<_> = self.connected_guests(host).collect();
+        if guests.is_empty() {
             self.disconnect_all();
             return;
         }
+        let mut waiting = std::collections::BTreeMap::new();
+        let mut upload = Upload::default();
         let replay = host.world().match_over();
         let first = replay.then(|| upload.start(0, 0, &host.replay()).encode().unwrap());
         let closing = HostMsg::Closing {
@@ -427,7 +437,7 @@ impl UdpServerTransport {
                 deadline,
             )
         };
-        for peer in host.guests() {
+        for peer in guests {
             let deadline = if host.syncing(peer) {
                 self.send(peer, pending.clone());
                 syncing

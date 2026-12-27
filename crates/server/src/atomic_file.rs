@@ -68,6 +68,38 @@ impl Pending {
         self.temp = None;
         Ok(())
     }
+
+    /// Первая публикация партии. Занятое имя пропускаем, даже если его
+    /// успели занять между записью временного файла и этой операцией.
+    pub(super) fn publish_replay(mut self, seed: u64) -> anyhow::Result<PathBuf> {
+        let temp = self.temp.as_ref().unwrap();
+        for index in 0u64.. {
+            let path = if index == 0 {
+                self.target.clone()
+            } else {
+                self.target
+                    .with_file_name(format!("match-{seed}-{index}.replay"))
+            };
+            #[cfg(windows)]
+            let result = crate::room_archive::publish(temp, &path);
+            #[cfg(not(windows))]
+            let result = fs::hard_link(temp, &path);
+            match result {
+                Ok(()) => {
+                    #[cfg(windows)]
+                    {
+                        self.temp = None;
+                    }
+                    return Ok(path);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("публикация {}", path.display()))
+                }
+            }
+        }
+        unreachable!()
+    }
 }
 
 impl Drop for Pending {

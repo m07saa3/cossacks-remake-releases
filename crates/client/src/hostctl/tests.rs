@@ -23,7 +23,7 @@ fn pending_stop_keeps_window_and_host_until_final_write() {
             );
         let window = app.world_mut().spawn_empty().id();
         let (release, wait) = std::sync::mpsc::channel();
-        let host = HostHandle::spawn_migrated_thread(move |stop, _, _, _| {
+        let host = HostHandle::spawn_migrated_thread(move |stop, _, _, _, _| {
             wait.recv_timeout(Duration::from_secs(5))?;
             assert!(stop.load(Ordering::Relaxed));
             if fail {
@@ -62,6 +62,20 @@ fn pending_stop_keeps_window_and_host_until_final_write() {
             .single(app.world())
             .unwrap()
             .contains("Завершение матча"));
+        assert!(!text
+            .single(app.world())
+            .unwrap()
+            .contains("передача гостям"));
+        app.world()
+            .resource::<HostGuard>()
+            .0
+            .guests
+            .store(true, Ordering::Relaxed);
+        app.update();
+        assert!(text
+            .single(app.world())
+            .unwrap()
+            .contains("передача гостям"));
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.world().contains_resource::<HostGuard>() {
@@ -161,6 +175,7 @@ fn resume_from_file(test: &str, ticks: u64) {
     let Some(profile) = crate::replay_menu::cycle::isolated_profile(test) else {
         return;
     };
+    crate::replay_writer::test_start();
     // Без классов крестьян обе стороны проиграют до окна автосейва.
     data::SpecDb::load(std::path::Path::new("extracted/units.ron")).unwrap();
     data::BuildingDb::load(std::path::Path::new("extracted/buildings.ron")).unwrap();
@@ -200,6 +215,7 @@ fn resume_from_file(test: &str, ticks: u64) {
     };
     result.unwrap();
     drop(host);
+    crate::replay_writer::wait_for_record(&file);
     let replay = sim::Replay::decode(&std::fs::read(&file).unwrap()).unwrap();
     let saves = SaveDir::new(root.join("saves"));
     if ticks < PERIOD_TICKS {
@@ -276,6 +292,7 @@ pub(crate) fn install_events(
     let pause = Arc::new(AtomicBool::new(false));
     app.insert_resource(HostGuard(HostHandle {
         stop: Arc::default(),
+        guests: Arc::default(),
         mode,
         restart: None,
         manual_pause: false,
@@ -542,7 +559,7 @@ fn menu_and_outcome_pause_only_solo() {
     }
 }
 
-fn connect(addr: SocketAddr, side: u8) -> App {
+fn connect(addr: SocketAddr, side: u8, link: Option<net::udp::LocalHostLink>) -> App {
     let mut app = client();
     app.init_resource::<Time>()
         .init_resource::<perfprobe::FrameProbe>()
@@ -552,7 +569,7 @@ fn connect(addr: SocketAddr, side: u8) -> App {
             addr.to_string(),
             format!("p{side}"),
             Some(side),
-            None,
+            link,
             None,
         ))
         .add_systems(Update, game::pump.before(pause::toggle));
@@ -561,6 +578,113 @@ fn connect(addr: SocketAddr, side: u8) -> App {
 
 fn tick(app: &App) -> u64 {
     app.world().resource::<game::Game>().tick.unwrap_or(0)
+}
+
+#[test]
+#[ignore = "UDP loopback и дочерний процесс записи в отдельном профиле"]
+fn background_replay() {
+    use crate::replay_writer;
+    use std::fs;
+    let Some(dir) =
+        crate::replay_menu::cycle::isolated_profile("hostctl::tests::background_replay")
+    else {
+        return;
+    };
+    replay_writer::test_start();
+    let bytes = Arc::new(
+        fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../replays/golden/battle_small.replay"
+        ))
+        .unwrap(),
+    );
+    let mut manual = replay_writer::save_manual("barrier", bytes.clone()).unwrap();
+    let args = HostArgs {
+        port: 0,
+        per_side: 8,
+        seed: 77,
+        ..default()
+    };
+    let path = server::record_path(&args);
+    let start = |mode| {
+        let host = HostHandle::spawn(args.clone(), mode);
+        let addr = host.wait_listening(Duration::from_secs(10)).unwrap();
+        assert!(addr.ip().is_loopback());
+        let mut app = connect(addr, 0, host.local_host.clone());
+        app.insert_resource(HostGuard(host));
+        drive(&mut [&mut app], |a| tick(a[0]) >= 3);
+        assert!(!app
+            .world()
+            .resource::<HostGuard>()
+            .0
+            .guests
+            .load(Ordering::Relaxed));
+        (app, addr)
+    };
+    let (mut local, _) = start(HostMode::Solo);
+    local
+        .add_message::<WindowCloseRequested>()
+        .add_message::<AppExit>()
+        .insert_resource(crate::ui::UiFont(default()))
+        .init_resource::<NextState<crate::AppState>>()
+        .add_systems(
+            First,
+            (
+                close_window,
+                poll_stop.run_if(resource_exists::<PendingStop>),
+            )
+                .chain(),
+        );
+    let window = local.world_mut().spawn_empty().id();
+    local
+        .world_mut()
+        .write_message(WindowCloseRequested { window });
+    drive(&mut [&mut local], |a| a[0].should_exit().is_some());
+    assert!(!local.world().contains_resource::<HostGuard>());
+    drop(local);
+    let (mut local, addr) = start(HostMode::Multiplayer);
+    if std::env::var_os("CR_REPLAY_EXE").is_none() {
+        assert!(!path.exists());
+        assert!(manual.poll().is_none());
+        fs::write(dir.join("barrier.release"), b"").unwrap();
+    }
+    let mut remote = connect(addr, 1, None);
+    drive(&mut [&mut local, &mut remote], |a| tick(a[1]) >= 3);
+    assert!(local
+        .world()
+        .resource::<HostGuard>()
+        .0
+        .guests
+        .load(Ordering::Relaxed));
+    drop(remote);
+    // Даже при выходе runner без команды остановки Drop хоста ставит итог в очередь.
+    local.set_runner(|_| AppExit::Success);
+    assert_eq!(local.run(), AppExit::Success);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(result) = manual.poll() {
+            result.unwrap();
+            break;
+        }
+        assert!(Instant::now() < deadline, "таймаут ручной записи");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read(dir.join("barrier.replay")).unwrap(), *bytes);
+    let conflict = replay_writer::save_manual("barrier", bytes).unwrap();
+    drop(conflict);
+    let err = replay_writer::shutdown().unwrap_err().to_string();
+    assert!(err.contains("Такой повтор уже есть"), "{err}");
+    for file in [path.clone(), path.with_file_name("match-77-1.replay")] {
+        let replay = sim::Replay::decode(&fs::read(&file).unwrap()).unwrap();
+        assert!(replay.ticks >= 3);
+        assert_eq!(replay.final_hash(), replay.expected_hash);
+        println!(
+            "{} tick={} hash={:016x}",
+            file.display(),
+            replay.ticks,
+            replay.expected_hash
+        );
+    }
 }
 
 /// Прокручиваем кадры, давая клиентам с запасом снять все доступные батчи.
@@ -626,7 +750,7 @@ fn udp_manual_pause() {
     let host = HostHandle::spawn(args, mode);
     let addr = host.wait_listening(Duration::from_secs(30)).unwrap();
     assert!(addr.ip().is_loopback());
-    let mut local = connect(addr, 0);
+    let mut local = connect(addr, 0, host.local_host.clone());
     local.insert_resource(HostGuard(host));
     drive(&mut [&mut local], |a| tick(a[0]) >= 3);
     // Реальные батчи хоста на нескольких интервалах одного матча.
@@ -727,7 +851,7 @@ fn udp_pause() {
         let host = HostHandle::spawn(args, custom_mode(guest));
         let addr = host.wait_listening(Duration::from_secs(10)).unwrap();
         assert!(addr.ip().is_loopback());
-        let mut local = connect(addr, 0);
+        let mut local = connect(addr, 0, host.local_host.clone());
         local.insert_resource(HostGuard(host));
         drive(&mut [&mut local], |a| tick(a[0]) >= 3);
         assert_eq!(local.world().resource::<game::NetRes>().side(), Some(0));
@@ -735,7 +859,7 @@ fn udp_pause() {
         let start = tick(&local);
         if guest {
             drive(&mut [&mut local], |a| tick(a[0]) >= start + 3);
-            let mut remote = connect(addr, 1);
+            let mut remote = connect(addr, 1, None);
             drive(&mut [&mut local, &mut remote], |a| tick(a[1]) >= start + 4);
             assert_eq!(remote.world().resource::<game::NetRes>().side(), Some(1));
             escape(&mut remote, true);

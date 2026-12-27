@@ -10,7 +10,7 @@ pub(crate) fn directory() -> PathBuf {
     crate::settings::settings_path().with_file_name("replays")
 }
 
-pub(super) fn filename(input: &str) -> Result<String, String> {
+pub(crate) fn filename(input: &str) -> Result<String, String> {
     let stem = match input.rsplit_once('.') {
         Some((s, ext)) if ext.eq_ignore_ascii_case("replay") => s,
         _ => input,
@@ -98,7 +98,7 @@ pub(crate) fn list(dir: &Path) -> io::Result<Vec<Entry>> {
 
 pub(super) const CONFLICT: &str = "Такой повтор уже есть. Укажите другое имя";
 
-pub(super) fn save(dir: &Path, input: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn save(dir: &Path, input: &str, bytes: &[u8]) -> Result<(), String> {
     let name = filename(input)?;
     let replay = sim::Replay::decode(bytes).map_err(|_| "Не удалось прочитать повтор хоста")?;
     // decode допускает остаток после последнего поля. Хост пишет канонический bincode.

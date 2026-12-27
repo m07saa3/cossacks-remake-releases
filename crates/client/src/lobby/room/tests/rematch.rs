@@ -51,6 +51,11 @@ fn client_builder() -> App {
         .init_resource::<crate::settings::SettingsScreen>()
         .init_resource::<crate::minimap::MinimapRes>()
         .init_resource::<crate::resbar::UiHover>()
+        .add_message::<AppExit>()
+        .add_systems(
+            First,
+            crate::hostctl::poll_stop.run_if(resource_exists::<crate::hostctl::PendingStop>),
+        )
         .add_systems(PreUpdate, input::shortcuts)
         .add_systems(
             OnEnter(AppState::Menu),
@@ -301,6 +306,12 @@ fn statistics_pages(app: &mut App, side: u8, entry: KeyCode) {
 }
 
 fn check_menu(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while *app.world().resource::<State<AppState>>().get() != AppState::Menu {
+        assert!(Instant::now() < deadline, "таймаут выхода в меню");
+        app.update();
+        std::thread::sleep(Duration::from_millis(3));
+    }
     let w = app.world_mut();
     assert_eq!(*w.resource::<State<AppState>>().get(), AppState::Menu);
     assert_eq!(w.resource::<MenuState>().screen, Screen::Main);
@@ -330,17 +341,20 @@ fn replay(path: &Path, seed: u64, outcome: [sim::Victory; 2]) -> (u64, u64) {
     (world.tick, replay.expected_hash)
 }
 
-fn save(guest: &mut App) {
-    click(guest, StatsAction::SaveReplay);
-    guest
-        .world_mut()
-        .write_message(save_replay::tests::text("Итог"));
-    guest.update();
-    guest.world_mut().write_message(KeyboardInput {
+fn request_save(app: &mut App, name: &str) {
+    click(app, StatsAction::SaveReplay);
+    app.world_mut()
+        .write_message(save_replay::tests::text(name));
+    app.update();
+    app.world_mut().write_message(KeyboardInput {
         key_code: KeyCode::Enter,
         logical_key: Key::Enter,
         ..save_replay::tests::text("")
     });
+}
+
+fn save(guest: &mut App) {
+    request_save(guest, "Итог");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         guest.update();
@@ -404,6 +418,7 @@ fn run(dir: &Path) {
         exported.parent().unwrap().parent()
     );
     data::SpecDb::load(Path::new("extracted/units.ron")).unwrap();
+    crate::replay_writer::test_start();
     let (mut host, mut guest) = (client(), client());
     let addr = create(&mut host, 0, 77);
     join_and_play(&mut host, &mut guest, addr, "guest");
@@ -420,15 +435,17 @@ fn run(dir: &Path) {
     let exit = Instant::now();
     click(&mut host, StatsAction::Exit);
     check_menu(&mut host);
+    let elapsed = exit.elapsed();
+    assert_eq!(create(&mut host, addr.port(), 77), addr);
+    crate::replay_writer::wait_for_record(&record.join("match-77.replay"));
     println!(
         "104 хозяина за {:?}, повтор {} байт",
-        exit.elapsed(),
+        elapsed,
         record.join("match-77.replay").metadata().unwrap().len()
     );
     let first = replay(&record.join("match-77.replay"), 77, [Win, Lose]);
     let occupied = record.join("match-77-1.replay");
     fs::write(&occupied, b"existing archive").unwrap();
-    assert_eq!(create(&mut host, addr.port(), 77), addr);
     // Оставляем новую комнату на старом адресе дольше RECONNECT_EVERY.
     let until = Instant::now() + Duration::from_millis(2300);
     drive(
@@ -456,10 +473,11 @@ fn run(dir: &Path) {
     join_and_play(&mut host, &mut guest, addr, "rematch");
     confirm(&mut host, PauseButton::Leave);
     check_menu(&mut host);
-    let second = replay(&record.join("match-77.replay"), 77, [None, None]);
+    crate::replay_writer::shutdown().unwrap();
+    let second = replay(&record.join("match-77-2.replay"), 77, [None, None]);
     assert_eq!(fs::read(occupied).unwrap(), b"existing archive");
     assert_eq!(
-        replay(&record.join("match-77-2.replay"), 77, [Win, Lose]),
+        replay(&record.join("match-77.replay"), 77, [Win, Lose]),
         first
     );
     guest.update();
@@ -666,11 +684,12 @@ fn solo_lobby_escape_pause() {
 #[test]
 #[ignore = "M4: imported classes, solo host and isolated profile"]
 fn solo_statistics_restart() {
-    let Some(_profile) = crate::replay_menu::cycle::isolated_profile(
+    let Some(dir) = crate::replay_menu::cycle::isolated_profile(
         "lobby::room::tests::rematch::solo_statistics_restart",
     ) else {
         return;
     };
+    crate::replay_writer::test_start();
     let mut app = client();
     click(&mut app, MenuButton::OpenCustom);
     start(&mut app);
@@ -705,6 +724,16 @@ fn solo_statistics_restart() {
     statistics_pages(&mut app, 0, KeyCode::Escape);
     let world = app.world().resource::<NetRes>().world().unwrap();
     let result = (world.tick, sim::snapshot::state_hash(world));
+    // Только тестовый процесс поддерживает остановку посреди ручной записи.
+    let blocked = env::var_os("CR_REPLAY_EXE").is_none();
+    if blocked {
+        request_save(&mut app, "barrier");
+        advance(&mut app, "manual writer started", &|_| {
+            dir.join("barrier.started").exists()
+        });
+        click(&mut app, save_replay::Action::Close);
+        assert!(!app.world().resource::<StatsFlow>().save_open);
+    }
     click(&mut app, StatsAction::Restart);
     advance(&mut app, "restarted match", &running);
     let w = app.world_mut();
@@ -719,17 +748,6 @@ fn solo_statistics_restart() {
         w.resource::<HostGuard>().0.restart_args().unwrap().seed,
         args.seed
     );
-    let archived = path.with_file_name(format!("match-{}-1.replay", args.seed));
-    let archived_bytes = fs::read(&archived).unwrap();
-    let first = sim::Replay::decode(&archived_bytes).unwrap();
-    let first_world = first.run_with(|_, _| {});
-    assert_eq!(first_world.victory(0), sim::Victory::Lose);
-    assert_eq!(
-        (first_world.tick, sim::snapshot::state_hash(&first_world)),
-        result
-    );
-    assert_eq!(first.expected_hash, result.1);
-
     advance(&mut app, "second match advances beyond first", &|w| {
         w.resource::<Game>().tick.unwrap_or(0) > result.0
     });
@@ -741,9 +759,45 @@ fn solo_statistics_restart() {
     let world = app.world().resource::<NetRes>().world().unwrap();
     let second_result = (world.tick, sim::snapshot::state_hash(world));
     assert!(second_result.0 > result.0);
+    if blocked {
+        request_save(&mut app, "second");
+        advance(&mut app, "second manual save queued", &|w| {
+            w.resource::<StatsFlow>().save_status == "Проверка и запись файла…"
+        });
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::Escape,
+            logical_key: Key::Escape,
+            ..save_replay::tests::text("")
+        });
+        app.update();
+        assert!(!app.world().resource::<StatsFlow>().save_open);
+    }
     click(&mut app, StatsAction::Exit);
     check_menu(&mut app);
-    let second = sim::Replay::decode(&fs::read(&path).unwrap()).unwrap();
+    if blocked {
+        assert!(!dir.join("barrier.replay").exists());
+        assert!(!dir.join("second.replay").exists());
+        assert!(!path.exists());
+        fs::write(dir.join("barrier.release"), b"").unwrap();
+    }
+    crate::replay_writer::shutdown().unwrap();
+    if blocked {
+        for (name, expected) in [("barrier", result), ("second", second_result)] {
+            let saved = sim::Replay::decode(&fs::read(dir.join(format!("{name}.replay"))).unwrap())
+                .unwrap();
+            assert_eq!((saved.ticks, saved.final_hash()), expected);
+        }
+    }
+    let first = sim::Replay::decode(&fs::read(&path).unwrap()).unwrap();
+    let first_world = first.run_with(|_, _| {});
+    assert_eq!(first_world.victory(0), sim::Victory::Lose);
+    assert_eq!(
+        (first_world.tick, sim::snapshot::state_hash(&first_world)),
+        result
+    );
+    assert_eq!(first.expected_hash, result.1);
+    let continued = path.with_file_name(format!("match-{}-1.replay", args.seed));
+    let second = sim::Replay::decode(&fs::read(&continued).unwrap()).unwrap();
     let second_world = second.run_with(|_, _| {});
     assert_eq!(second_world.victory(0), sim::Victory::Lose);
     assert_eq!(
@@ -751,7 +805,6 @@ fn solo_statistics_restart() {
         second_result
     );
     assert_eq!(second.expected_hash, second_result.1);
-    assert_eq!(fs::read(&archived).unwrap(), archived_bytes);
     println!(
         "M4_SOLO_STATS_RESTART_OK seed={} tick={} hash={:016x} second_tick={} second_hash={:016x}",
         args.seed, result.0, result.1, second_result.0, second_result.1

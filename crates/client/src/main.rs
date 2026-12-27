@@ -91,6 +91,7 @@ mod paperwin;
 mod pause;
 mod perfprobe;
 mod replay_menu;
+mod replay_writer;
 // Видимость перемирия: столбы `ptborder` и строки под миникартой —
 // `docs/spec/match-options.md` §2.6.
 mod peacetime;
@@ -297,9 +298,14 @@ fn game_modal_input_gate() -> ScheduleConfigs<ScheduleSystem> {
 }
 
 fn main() -> anyhow::Result<()> {
+    if replay_writer::worker()? {
+        return Ok(());
+    }
     let args = parse_args(std::env::args().skip(1))?;
+    replay_writer::start(server::ReplayWriter::new()?)?;
     client_app(args, DefaultPlugins.build())?.run();
-    Ok(())
+    // После возврата из runner уничтожены и HostGuard, и поток симуляции.
+    replay_writer::shutdown()
 }
 
 fn client_app(args: Args, defaults: bevy::app::PluginGroupBuilder) -> anyhow::Result<App> {
@@ -494,6 +500,7 @@ fn client_app(args: Args, defaults: bevy::app::PluginGroupBuilder) -> anyhow::Re
             .chain(),
     )
     .add_systems(Last, perfprobe::end.run_if(in_state(AppState::Game)))
+    .add_systems(Last, replay_writer::report_errors)
     .add_systems(
         OnExit(AppState::Game),
         (

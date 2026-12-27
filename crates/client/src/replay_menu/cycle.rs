@@ -288,9 +288,10 @@ pub(crate) fn continue_solo(args: &server::HostArgs, mut baseline: sim::World) {
         .0
         .stop()
         .unwrap();
-    let archived = path.with_file_name(format!("match-{}-1.replay", args.seed));
-    assert_eq!(previous, fs::read(archived).unwrap());
-    let replay = Replay::decode(&fs::read(path).unwrap()).unwrap();
+    crate::replay_writer::shutdown().unwrap();
+    assert_eq!(previous, fs::read(&path).unwrap());
+    let continued = path.with_file_name(format!("match-{}-1.replay", args.seed));
+    let replay = Replay::decode(&fs::read(continued).unwrap()).unwrap();
     assert!(replay.commands.starts_with(&old.commands));
     let [(at, Command::Surrender { owner: 0 })] = &replay.commands[old.commands.len()..] else {
         panic!("ожидался приказ завершения после загрузки")

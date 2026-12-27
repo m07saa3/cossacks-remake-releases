@@ -8,6 +8,8 @@
 //! лечит клиентов снапшотами и пишет полный реплей матча.
 
 mod atomic_file;
+mod background;
+pub use background::{replay_writer_main, ReplayWriter};
 mod checkpoint;
 mod mapgen;
 mod resume;
@@ -230,7 +232,7 @@ pub struct HostArgs {
     /// Влить ВСЕ скриптованные команды сценария (вкл. атаки Move). Без него
     /// Move отфильтрованы — бой запускают игроки; спавны и FormSquad остаются.
     pub auto: bool,
-    /// Каталог реплеев: `DIR/match-<seed>.replay` переписывается атомарно.
+    /// Каталог реплеев. Фоновый клиент выбирает свободное имя для партии.
     pub record: PathBuf,
     /// Слушать 0.0.0.0 (иначе только 127.0.0.1).
     pub lan: bool,
@@ -327,6 +329,8 @@ pub fn check_map_type(v: u8) -> anyhow::Result<u8> {
 pub enum HostStatus {
     /// Порт открыт, хост готов принимать клиентов.
     Listening { addr: SocketAddr },
+    /// Есть хотя бы один принятый участник кроме локального клиента.
+    Guests(bool),
     /// Сводка раз в ~10 с: тик головы и число представившихся клиентов.
     Summary { tick: u64, clients: usize },
 }
@@ -886,6 +890,27 @@ enum ResumeHistory {
     Migration(Box<net::MigrationRecovery>),
 }
 
+enum Recording {
+    Sync(checkpoint::Writer),
+    Background(background::Recording),
+}
+
+impl Recording {
+    fn submit(&self, checkpoint: net::host::ReplayCheckpoint) {
+        match self {
+            Self::Sync(writer) => writer.submit(checkpoint),
+            Self::Background(writer) => writer.submit(checkpoint),
+        }
+    }
+
+    fn finish(self, host: HostSession) -> anyhow::Result<()> {
+        match self {
+            Self::Sync(writer) => writer.finish(&host),
+            Self::Background(writer) => writer.finish(host),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Транспорт, история и управление часами независимы.
 fn run(
     mut args: HostArgs,
@@ -897,7 +922,7 @@ fn run(
     speed: Option<Arc<AtomicU8>>,
     mut status: impl FnMut(HostStatus),
 ) -> anyhow::Result<()> {
-    let local = local.filter(|_| args.lan);
+    let background = background::current();
     // Listening ещё можно отменить из меню. До выдачи стороны 0
     // обслуживаем сеть, не начиная матч и не трогая файлы.
     let mut waiting_for_solo = matches!(&history, Some(ResumeHistory::Solo(_)));
@@ -928,18 +953,23 @@ fn run(
     if migrated_rate.is_none() && args.lan && !solo && args.scenario != Scenario::Sandbox {
         host.enable_lan_migration(sim::TICK_RATE * args.speed_factor() / 10, args.ticks);
     }
-    if local.is_some() {
+    // Локальный сокет нужен и офлайн. Только LAN резервирует сторону 0.
+    if args.lan && local.is_some() {
         host = host.with_local_host();
     }
     let mut transport = match (room, reserve) {
         (_, Some(transport)) => {
-            archive_room_replay(&record_path, args.seed)
-                .with_context(|| format!("архивация {}", record_path.display()))?;
+            if background.is_none() {
+                archive_room_replay(&record_path, args.seed)
+                    .with_context(|| format!("архивация {}", record_path.display()))?;
+            }
             transport
         }
         (Some(room), None) => {
-            archive_room_replay(&record_path, args.seed)
-                .with_context(|| format!("архивация {}", record_path.display()))?;
+            if background.is_none() {
+                archive_room_replay(&record_path, args.seed)
+                    .with_context(|| format!("архивация {}", record_path.display()))?;
+            }
             room.attach(&mut host)?
         }
         (None, None) => {
@@ -955,7 +985,7 @@ fn run(
                     }
                 })
                 .with_context(|| format!("не удалось открыть UDP-порт {}", args.port))?;
-            if migrated_rate.is_some() {
+            if migrated_rate.is_some() && background.is_none() {
                 archive_room_replay(&record_path, args.seed)
                     .with_context(|| format!("архивация {}", record_path.display()))?;
             }
@@ -966,10 +996,15 @@ fn run(
     if let Some(link) = local.as_ref() {
         transport.authorize_local(link);
     }
-    let writer = checkpoint::Writer::start(record_path.clone())?;
+    let writer = match background {
+        Some(writer) => Recording::Background(writer.record(record_path.clone())),
+        None => Recording::Sync(checkpoint::Writer::start(record_path.clone())?),
+    };
     status(HostStatus::Listening {
         addr: transport.local_addr(),
     });
+    let mut guests = transport.connected_guests(&host).next().is_some();
+    status(HostStatus::Guests(guests));
 
     let mut factor =
         migrated_rate.map_or_else(|| args.speed_factor(), |rate| rate * 10 / sim::TICK_RATE);
@@ -1023,11 +1058,7 @@ fn run(
             if waiting_for_solo {
                 break;
             }
-            writer.finish(&host)?;
-            println!(
-                "[net-host] стоп-флаг: реплей дописан → {}",
-                record_path.display()
-            );
+            writer.finish(host)?;
             break;
         }
 
@@ -1107,10 +1138,13 @@ fn run(
             match &msg {
                 HostMsg::Welcome { side, .. } => {
                     if waiting_for_solo && *side == 0 {
-                        if let Err(err) = archive_room_replay(&record_path, args.seed) {
-                            refuse_solo_archive(&mut transport, peer, &stop, &err)?;
-                            return Err(err)
-                                .with_context(|| format!("архивация {}", record_path.display()));
+                        if matches!(writer, Recording::Sync(_)) {
+                            if let Err(err) = archive_room_replay(&record_path, args.seed) {
+                                refuse_solo_archive(&mut transport, peer, &stop, &err)?;
+                                return Err(err).with_context(|| {
+                                    format!("архивация {}", record_path.display())
+                                });
+                            }
                         }
                         waiting_for_solo = false;
                     }
@@ -1131,6 +1165,11 @@ fn run(
             }
         }
         transport.flush();
+        let present = transport.connected_guests(&host).next().is_some();
+        if present != guests {
+            guests = present;
+            status(HostStatus::Guests(guests));
+        }
         if waiting_for_solo {
             std::thread::sleep(Duration::from_millis(MS_PER_TICK));
             next = Instant::now();
@@ -1200,12 +1239,8 @@ fn run(
         if args.ticks > 0 && head >= args.ticks {
             host.finish_handoff();
             transport.close_match(&mut host);
-            writer.finish(&host)?;
-            println!(
-                "[net-host] лимит {} тиков достигнут: реплей дописан → {}",
-                args.ticks,
-                record_path.display()
-            );
+            writer.finish(host)?;
+            println!("[net-host] лимит {} тиков достигнут", args.ticks);
             break;
         }
 

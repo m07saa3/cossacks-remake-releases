@@ -31,7 +31,7 @@ pub(crate) enum Action {
 
 enum Pending {
     Download(Mutex<mpsc::Receiver<ReplayResult>>),
-    Write(Task<Result<(), String>>),
+    Write(Mutex<crate::replay_writer::Manual>),
 }
 
 #[derive(Resource, Default)]
@@ -61,10 +61,7 @@ impl Form {
         if let Some(load) = &self.load {
             return [load.selected.is_some() && !load.busy, true];
         }
-        [
-            self.pending.is_none(),
-            !matches!(self.pending, Some(Pending::Write(_))),
-        ]
+        [self.pending.is_none(), true]
     }
 
     fn refresh(&mut self) {
@@ -131,24 +128,22 @@ impl Form {
         let result = match &mut self.pending {
             None => return false,
             Some(Pending::Download(rx)) => match rx.get_mut().unwrap().try_recv() {
-                Ok(Ok(bytes)) => {
-                    let name = self.name.clone();
-                    self.pending = Some(Pending::Write(IoTaskPool::get().spawn(async move {
-                        storage::save(&storage::directory(), &name, &bytes)
-                    })));
-                    *status = "Проверка и запись файла…".into();
-                    return true;
-                }
+                Ok(Ok(bytes)) => match crate::replay_writer::save_manual(&self.name, bytes) {
+                    Ok(rx) => {
+                        self.pending = Some(Pending::Write(Mutex::new(rx)));
+                        *status = "Проверка и запись файла…".into();
+                        return true;
+                    }
+                    Err(e) => Err(e),
+                },
                 Ok(Err(e)) => Err(e),
                 Err(mpsc::TryRecvError::Empty) if !disconnected => return false,
                 Err(_) => Err("Связь с хостом прервана".into()),
             },
-            Some(Pending::Write(task)) => {
-                let Some(result) = block_on(poll_once(task)) else {
-                    return false;
-                };
-                result
-            }
+            Some(Pending::Write(rx)) => match rx.get_mut().unwrap().poll() {
+                Some(result) => result,
+                None => return false,
+            },
         };
         self.pending = None;
         self.error = result.is_err();
@@ -209,7 +204,7 @@ pub(crate) fn update(
         }
     }
     match action {
-        Some(Action::Close) if !matches!(form.pending, Some(Pending::Write(_))) => {
+        Some(Action::Close) => {
             for (root, _) in &roots {
                 commands.entity(root).despawn();
             }

@@ -98,7 +98,7 @@ fn migration_bind_failure_rolls_back_real_simthread_and_reconnects() {
         assert_eq!(recovery.name(), "guest");
         let recovered = recovery.into_host().replay();
         let attempt = attempt_tx.clone();
-        crate::hostctl::HostHandle::spawn_migrated_thread(move |_, _, _, _| {
+        crate::hostctl::HostHandle::spawn_migrated_thread(move |_, _, _, _, _| {
             // Real OS bind failure on the original occupied local port. The
             // production runner retries AddrInUse with port 0, so the test
             // injects terminal failure at the same async host-thread boundary.

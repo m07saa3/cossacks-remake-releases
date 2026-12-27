@@ -6,7 +6,7 @@ fn handoff_promotion_retires_the_guest_right_on_exit() {
     let addr = SocketAddr::from(([127, 0, 0, 1], 7777));
     let mut c = Connection::new(addr, addr.to_string(), "guest".into(), None, None, None);
     let mut handoff = Handoff::init(addr);
-    let host = HostHandle::spawn_migrated_thread(move |stop, _, link, tx| {
+    let host = HostHandle::spawn_migrated_thread(move |stop, _, link, tx, _| {
         tx.send(HostEvent::Listening(addr))?;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(IDLE_STEP);
@@ -76,7 +76,7 @@ fn handoff_failed_secure_host_never_rejoins_dead_branch() {
     let mut c = Connection::new(addr, addr.to_string(), "guest".into(), None, None, None);
     let mut handoff = Handoff::init(addr);
     let host =
-        HostHandle::spawn_migrated_thread(|_, _, _, _| anyhow::bail!("Нет резерва")).unwrap();
+        HostHandle::spawn_migrated_thread(|_, _, _, _, _| anyhow::bail!("Нет резерва")).unwrap();
     handoff.pending = Some(PendingHost {
         host,
         name: "guest".into(),

@@ -48,6 +48,7 @@ impl HostMode {
 
 pub struct HostHandle {
     stop: Arc<AtomicBool>,
+    guests: Arc<AtomicBool>,
     mode: HostMode,
     restart: Option<HostArgs>,
     // Живёт ровно один матч, как и сам HostHandle. Для LAN всегда false.
@@ -61,6 +62,19 @@ pub struct HostHandle {
     /// `mpsc::Receiver` сам по себе только Send.
     rx: Mutex<Receiver<HostEvent>>,
     pub local_host: Option<net::udp::LocalHostLink>,
+}
+
+fn report_status(
+    tx: std::sync::mpsc::Sender<HostEvent>,
+    guests: Arc<AtomicBool>,
+) -> impl FnMut(HostStatus) {
+    move |status| match status {
+        HostStatus::Listening { addr } => {
+            let _ = tx.send(HostEvent::Listening(addr));
+        }
+        HostStatus::Guests(present) => guests.store(present, Ordering::Relaxed),
+        HostStatus::Summary { .. } => {}
+    }
 }
 
 impl HostHandle {
@@ -95,7 +109,7 @@ impl HostHandle {
     }
 
     pub fn spawn_migrated(port: u16, recovery: net::MigrationRecovery) -> Result<Self, String> {
-        Self::spawn_migrated_thread(move |stop, pause, link, tx| {
+        Self::spawn_migrated_thread(move |stop, pause, link, tx, guests| {
             server::run_migrated_host(
                 HostArgs {
                     port,
@@ -106,11 +120,7 @@ impl HostHandle {
                 stop,
                 pause,
                 link,
-                move |status| {
-                    if let HostStatus::Listening { addr } = status {
-                        let _ = tx.send(HostEvent::Listening(addr));
-                    }
-                },
+                report_status(tx, guests),
             )
         })
     }
@@ -121,6 +131,7 @@ impl HostHandle {
                 Arc<AtomicBool>,
                 net::udp::LocalHostLink,
                 std::sync::mpsc::Sender<HostEvent>,
+                Arc<AtomicBool>,
             ) -> anyhow::Result<()>
             + Send
             + 'static,
@@ -132,15 +143,20 @@ impl HostHandle {
         let server_link = local_host.clone();
         let stop_thread = stop.clone();
         let pause_thread = pause.clone();
+        let guests = Arc::new(AtomicBool::new(false));
+        let remote = guests.clone();
         let thread = std::thread::Builder::new()
             .name("migrated-host".into())
             .spawn(move || {
-                let result = run(stop_thread, pause_thread, server_link, tx.clone());
+                let result = crate::replay_writer::run_host(|| {
+                    run(stop_thread, pause_thread, server_link, tx.clone(), remote)
+                });
                 let _ = tx.send(HostEvent::Finished(result.map_err(|e| format!("{e:#}"))));
             })
             .map_err(|e| format!("Не удалось запустить поток хоста: {e}"))?;
         Ok(Self {
             stop,
+            guests,
             mode: HostMode::Multiplayer,
             restart: None,
             manual_pause: false,
@@ -166,53 +182,54 @@ impl HostHandle {
         let speed = Arc::new(AtomicU8::new(args.game_speed.min(2)));
         let speed_thread = speed.clone();
         let adjustable = restart.is_some();
-        let local_host = args.lan.then(net::udp::LocalHostLink::default);
+        let local_host =
+            (args.lan || crate::replay_writer::active()).then(net::udp::LocalHostLink::default);
         let server_link = local_host.clone();
         let stop_thread = stop.clone();
         let pause_thread = pause.clone();
+        let guests = Arc::new(AtomicBool::new(false));
+        let remote = guests.clone();
         let thread = std::thread::Builder::new()
             .name("net-host".into())
             .spawn(move || {
-                let tx_status = tx.clone();
-                let notify = move |st| {
-                    if let HostStatus::Listening { addr } = st {
-                        let _ = tx_status.send(HostEvent::Listening(addr));
+                let notify = report_status(tx.clone(), remote);
+                let res = crate::replay_writer::run_host(|| {
+                    if adjustable {
+                        server::run_solo_host(
+                            args,
+                            resume,
+                            stop_thread,
+                            pause_thread,
+                            speed_thread,
+                            server_link,
+                            notify,
+                        )
+                    } else if let Some((room, game_dir)) = room {
+                        crate::lobby::prepare_match(&game_dir);
+                        server::run_room_host(
+                            args,
+                            stop_thread,
+                            pause_thread,
+                            server_link.expect("LAN room"),
+                            room,
+                            notify,
+                        )
+                    } else {
+                        server::run_host_with_local(
+                            args,
+                            stop_thread,
+                            pause_thread,
+                            server_link,
+                            notify,
+                        )
                     }
-                };
-                let res = if adjustable {
-                    server::run_solo_host(
-                        args,
-                        resume,
-                        stop_thread,
-                        pause_thread,
-                        speed_thread,
-                        server_link,
-                        notify,
-                    )
-                } else if let Some((room, game_dir)) = room {
-                    crate::lobby::prepare_match(&game_dir);
-                    server::run_room_host(
-                        args,
-                        stop_thread,
-                        pause_thread,
-                        server_link.expect("LAN room"),
-                        room,
-                        notify,
-                    )
-                } else {
-                    server::run_host_with_local(
-                        args,
-                        stop_thread,
-                        pause_thread,
-                        server_link,
-                        notify,
-                    )
-                };
+                });
                 let _ = tx.send(HostEvent::Finished(res.map_err(|e| format!("{e:#}"))));
             })
             .expect("поток хоста не запустился");
         HostHandle {
             stop,
+            guests,
             mode,
             restart,
             manual_pause: false,
@@ -285,15 +302,15 @@ impl HostHandle {
     }
 
     /// Взвести стоп-флаг и дождаться конца цикла (вежливый disconnect
-    /// клиентам или передачу преемнику и дозапись реплея делает сам цикл).
+    /// клиентам или передачу преемнику и постановку повтора в очередь делает сам цикл).
     pub fn stop(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             t.join()
                 .map_err(|_| "Поток хоста аварийно завершился".to_string())?;
         }
-        // join подтверждает только завершение потока. Ошибка write_replay
-        // приходит через Finished, даже если по старому пути уже есть файл.
+        // Finished подтверждает, что хост передал последнюю запись.
+        // Публикация и её ошибки живут дольше матча.
         self.rx
             .get_mut()
             .map_err(|_| "Недоступен ответ хоста".to_string())?
@@ -341,7 +358,7 @@ impl Drop for HostHandle {
 #[derive(Resource)]
 pub struct HostGuard(pub HostHandle);
 
-/// Пока сервер дописывает повтор и закрывает соединения, HostGuard остаётся
+/// Пока сервер передаёт повтор и закрывает соединения, HostGuard остаётся
 /// владельцем потока и порта. Переход выполняется только после Finished.
 #[derive(Resource)]
 pub struct PendingStop {
@@ -416,8 +433,13 @@ pub fn poll_stop(
             "в меню"
         };
         format!("Ошибка завершения матча. {err}\nEnter — {action}")
-    } else {
+    } else if host
+        .as_ref()
+        .is_some_and(|h| h.0.guests.load(Ordering::Relaxed))
+    {
         "Завершение матча. Сохранение повтора и передача гостям…".to_owned()
+    } else {
+        "Завершение матча. Сохранение повтора…".to_owned()
     };
     if let Ok((_, mut text)) = notice.single_mut() {
         if text.0 != message {

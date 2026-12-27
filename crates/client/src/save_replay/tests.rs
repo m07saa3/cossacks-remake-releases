@@ -187,6 +187,7 @@ fn udp_save_replay_paused() {
         return;
     };
     let profile = std::path::PathBuf::from(profile);
+    crate::replay_writer::test_start();
     assert_eq!(profile.parent(), Some(std::env::temp_dir().as_path()));
     let client_dir = profile.join("cossacks-remake").join("replays");
     assert_eq!(storage::directory(), client_dir);
@@ -225,7 +226,7 @@ fn udp_save_replay_paused() {
             addr.to_string(),
             "p0".into(),
             Some(0),
-            None,
+            host.local_host.clone(),
             None,
         ))
         .add_systems(Update, (crate::game::pump, update).chain());
@@ -302,6 +303,7 @@ fn udp_save_replay_paused() {
     assert_eq!(replay.ticks, frozen);
     assert_eq!(replay.final_hash(), replay.expected_hash);
     host.stop().unwrap();
+    crate::replay_writer::shutdown().unwrap();
     assert_eq!(bytes, fs::read(&host_file).unwrap());
     println!("UDP save tick={frozen} hash={:016x}", replay.expected_hash);
     drop(app);
