@@ -68,6 +68,7 @@ use bevy::render::render_resource::{CachedPipelineState, PipelineCache};
 use bevy::render::{Render, RenderApp};
 
 mod bench;
+mod edge;
 
 /// Переменная окружения с порогом спайка в миллисекундах.
 const ENV: &str = "CR_FRAME_SPIKES";
@@ -825,6 +826,7 @@ pub fn install(app: &mut App) {
         app.insert_resource(video);
     }
     app.init_resource::<FrameProbe>();
+    edge::install(app);
     if let Ok(scene) = std::env::var("CR_PERF_SCENE") {
         if std::env::var("CR_LOOPBACK_ONLY").as_deref() == Ok("1")
             && crate::parse_args(std::env::args().skip(1)).is_ok_and(|a| a.host && !a.editor)

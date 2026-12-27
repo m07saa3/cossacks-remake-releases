@@ -109,6 +109,10 @@ impl ScreenRect {
         self.left < self.right && self.top < self.bottom
     }
 
+    fn inverted(self) -> bool {
+        self.left > self.right || self.top > self.bottom
+    }
+
     fn overlaps(self, other: Self) -> bool {
         self.left < other.right
             && other.left < self.right
@@ -357,9 +361,18 @@ mod native {
         if style & WS_EX_LAYERED != 0 && (style & WS_EX_TRANSPARENT != 0 || alpha == Some(0)) {
             return WindowSnapshot::Ignored;
         }
-        dwm()
-            .or_else(fallback)
-            .map_or(WindowSnapshot::Unknown, WindowSnapshot::Visible)
+        // DWM может успешно вернуть пустую рамку для видимого HWND.
+        // Только GetWindowRect подтверждает, что окно не занимает пикселей.
+        match dwm() {
+            Some(bounds) if bounds.valid() => return WindowSnapshot::Visible(bounds),
+            Some(bounds) if bounds.inverted() => return WindowSnapshot::Unknown,
+            _ => {}
+        }
+        match fallback() {
+            Some(bounds) if bounds.valid() => WindowSnapshot::Visible(bounds),
+            Some(bounds) if !bounds.inverted() => WindowSnapshot::Ignored,
+            _ => WindowSnapshot::Unknown,
+        }
     }
 
     unsafe fn snapshot(hwnd: HWND) -> WindowSnapshot {
@@ -435,6 +448,98 @@ mod native {
             WindowSnapshot::Visible(rect)
         );
         assert_eq!(frame(0, None, || None, || None), WindowSnapshot::Unknown);
+    }
+
+    #[test]
+    fn pointer_occlusion_empty_dwm_requires_confirmed_window_bounds() {
+        let empty = screen_rect(RECT::default());
+        let client = ScreenRect {
+            left: -5120,
+            top: 100,
+            right: 0,
+            bottom: 1540,
+        };
+        let cover = ScreenRect {
+            right: -5100,
+            bottom: 120,
+            ..client
+        };
+        let inverted = ScreenRect {
+            right: client.left - 1,
+            ..client
+        };
+        let scan = |fallback| {
+            scan_above(
+                1,
+                client,
+                |id| Ok((id == 1).then_some(2)),
+                |_| frame(0, None, || Some(empty), || fallback),
+            )
+        };
+        let clear = scan(Some(empty));
+        assert!(clear.complete && clear.covers.is_empty());
+        let blocked = scan(Some(cover));
+        assert!(blocked.complete);
+        assert_eq!(blocked.covers, [cover]);
+        assert!(!scan(None).complete);
+        assert!(!scan(Some(inverted)).complete);
+        assert_eq!(
+            frame(0, None, || Some(inverted), || Some(cover)),
+            WindowSnapshot::Unknown
+        );
+        for zero in [
+            ScreenRect {
+                right: cover.left,
+                ..cover
+            },
+            ScreenRect {
+                bottom: cover.top,
+                ..cover
+            },
+        ] {
+            assert_eq!(
+                frame(0, None, || Some(zero), || Some(cover)),
+                WindowSnapshot::Visible(cover)
+            );
+            assert_eq!(
+                frame(0, None, || Some(empty), || Some(zero)),
+                WindowSnapshot::Ignored
+            );
+        }
+        let mut window = Window {
+            resolution: (5120, 1440).into(),
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::ZERO));
+        for mode in [
+            WindowMode::Windowed,
+            WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Current),
+        ] {
+            window.mode = mode;
+            for point in [IVec2::new(-5120, 100), IVec2::new(-1, 100)] {
+                let (access, physical) = assess_point(&window, client, point, true, &clear);
+                let pointer = PointerAvailability {
+                    access,
+                    physical,
+                    ..default()
+                };
+                assert!(pointer.confinement_allowed());
+                assert_eq!(
+                    pointer.edge_position(&window),
+                    Some(Vec2::new((point.x - client.left) as f32, 0.))
+                );
+                assert!(
+                    assess_point(&window, client, point, true, &scan(None)).0 == Access::Unknown
+                );
+                window.focused = false;
+                assert!(assess_point(&window, client, point, true, &clear).0 == Access::Denied);
+                window.focused = true;
+            }
+            assert!(
+                assess_point(&window, client, IVec2::new(-5120, 100), true, &blocked).0
+                    == Access::Denied
+            );
+        }
     }
 
     pub(super) fn availability(
