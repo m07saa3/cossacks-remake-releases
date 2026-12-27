@@ -319,6 +319,13 @@ struct Shot {
 }
 
 impl Shot {
+    // cossacks.exe:0x4a6a5c–0x4a6a69,0x7f5741–0x7f577b. The selected
+    // animation stores an integer millisecond interval, rounded to nearest
+    // even under the default x87 mode (M4-shot-timing §4).
+    fn duration(frames: f32, fps: f32) -> f32 {
+        frames * (1000. / fps).round_ties_even() / 1000.
+    }
+
     fn sample(kind: Kind, layers: &mut Layers, rolls: [[f32; 8]; 5]) -> Option<Self> {
         let [smoke, flash, sparks, upper_smoke, upper_flash] = rolls;
         let [_, speed, size, stretch, ..] = smoke;
@@ -330,7 +337,7 @@ impl Shot {
             _ => return None,
         };
         let size = 2. * size - 1.;
-        layers.life = 128. / (fps + spread * (2. * speed - 1.));
+        layers.life = Self::duration(128., fps + spread * (2. * speed - 1.));
         Some(Self {
             smoke_size: Vec2::new(256. * width, 128. * (1. + 0.05 * stretch))
                 / (ratio + (variation * size).round()),
@@ -340,11 +347,13 @@ impl Shot {
                 0.
             },
             upper_smoke: (
-                64. / (100. + 50. * upper_smoke[1]),
+                // source.pfx:261–294, fx.tree:37–48, cossacks.exe:0x7f4757–0x7f4795.
+                // The selected animation starts at 20 ms (50 FPS).
+                Self::duration(64., 50. + 50. * upper_smoke[1]),
                 256. / (600. + (50. * upper_smoke[2]).round()),
             ),
             upper_flash: (
-                1. / (4. + 50. * upper_flash[3]),
+                Self::duration(1., 4. + 50. * upper_flash[3]),
                 128. / (800. + (50. * upper_flash[4]).round()),
             ),
             // U в локальной системе PFX направлена против выстрела.

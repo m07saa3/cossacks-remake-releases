@@ -660,6 +660,41 @@ fn rifle_lifetimes_are_render_time_not_tick_counts() {
 }
 
 #[test]
+fn long_frame_keeps_original_timeline_without_replaying_flash() {
+    let mut timeline = Timeline::default();
+    timeline.emit_all([shot(Kind::Musket, Vec2::ZERO), shot(Kind::Musket, Vec2::Y)]);
+    for event in &mut timeline.live {
+        let mut rolls = [[0.; 8]; 5];
+        rolls[4][3] = 1.; // Upper flash expired by 39 ms.
+        event.shot = Shot::sample(event.event.kind, &mut event.layers, rolls);
+    }
+    let mut previous = 0.;
+    for (age, glow) in [
+        (0., 2),
+        (0.1, 4),
+        (0.119, 4),
+        (0.12, 2),
+        (0.125, 2),
+        (0.2, 2),
+        (0.3, 0),
+    ] {
+        timeline.advance(age - previous);
+        previous = age;
+        for dt in [0., 0.] {
+            timeline.advance(dt);
+            let mut batch = Batch::new(&Transform::IDENTITY);
+            for e in &timeline.live {
+                assert_eq!(e.age, age);
+                e.paint(&mut batch, Vec3::ZERO);
+            }
+            assert_eq!(batch.counts(), [4, glow], "{age}");
+        }
+    }
+    timeline.resync();
+    assert!(timeline.live.is_empty());
+}
+
+#[test]
 fn rifle_projects_along_the_barrel_and_keeps_the_origin() {
     let camera = Transform::from_xyz(1., 3., 4.).looking_at(Vec3::ZERO, Vec3::Y);
     for heading in [
@@ -724,7 +759,7 @@ fn rifle_atlas_frames_and_full_sizes_follow_each_layer() {
     assert_eq!(b.shot_uv(ShotLayer::Sparks), [850.5 / 2048., 383.5 / 512.]);
     assert_eq!(
         b.shot_uv(ShotLayer::UpperSmoke),
-        [767.5 / 2048., 256.5 / 2048.]
+        [1535.5 / 2048., 0.5 / 2048.]
     );
     assert_eq!(b.shot_uv(ShotLayer::Smoke), [0.5 / 2048., 128.5 / 2048.]);
     event.age = 0.4;
@@ -747,7 +782,9 @@ fn sublayers_expire_on_their_own_clock() {
         (0.12, [2, 2]),
         (0.24, [2, 1]),
         (0.27, [2, 0]),
-        (0.64, [1, 0]),
+        (0.64, [2, 0]),
+        (1.279, [2, 0]),
+        (1.28, [1, 0]),
     ] {
         let e = &mut t.live[0];
         e.age = age;
@@ -760,22 +797,61 @@ fn sublayers_expire_on_their_own_clock() {
 }
 
 #[test]
+fn smoke_uses_integer_ms_per_selected_animation() {
+    for (kind, slow, fast) in [
+        (Kind::Musket, 1.536, 1.024),
+        (Kind::Blockhouse, 1.536, 1.024),
+        (Kind::Cannon, 1.664, 1.024),
+        (Kind::Tower, 1.664, 1.024),
+        (Kind::Howitzer, 0.768, 0.512),
+        (Kind::Mortar, 0.768, 0.512),
+    ] {
+        let mut layers = kind.layers();
+        Shot::sample(kind, &mut layers, [[0.; 8]; 5]);
+        assert_eq!(layers.life, slow, "{kind:?}");
+        Shot::sample(kind, &mut layers, [[1.; 8]; 5]);
+        assert_eq!(layers.life, fast, "{kind:?}");
+    }
+    let mut t = Timeline::default();
+    t.emit_all([shot(Kind::Musket, Vec2::ZERO)]);
+    let e = &mut t.live[0];
+    let mut rolls = [[0.; 8]; 5];
+    rolls[3][1] = 1.;
+    rolls[4][3] = 1.;
+    e.shot = Shot::sample(e.event.kind, &mut e.layers, rolls);
+    for (age, expected) in [
+        (0.038, [2, 3]),
+        (0.039, [2, 2]),
+        (0.639, [2, 0]),
+        (0.640, [1, 0]),
+        (1.535, [1, 0]),
+    ] {
+        e.age = age;
+        let mut batch = Batch::new(&Transform::IDENTITY);
+        e.paint(&mut batch, Vec3::ZERO);
+        assert_eq!(batch.counts(), expected, "{age}");
+    }
+    t.advance(0.001);
+    assert!(t.live.is_empty());
+}
+
+#[test]
 fn shot_layers_have_independent_ranges_and_anchors() {
     let mut layers = Kind::Rifle.layers();
     let slow = Shot::sample(Kind::Rifle, &mut layers, [[0.; 8]; 5]).unwrap();
-    assert_eq!(layers.life, 128. / 80.);
-    assert_eq!(slow.upper_smoke, (0.64, 256. / 600.));
+    assert_eq!(layers.life, 1.536);
+    assert_eq!(slow.upper_smoke, (1.28, 256. / 600.));
     assert_eq!(slow.upper_flash, (0.25, 128. / 800.));
     let fast = Shot::sample(Kind::Rifle, &mut layers, [[1.; 8]; 5]).unwrap();
-    assert_eq!(layers.life, 128. / 120.);
-    assert_eq!(fast.upper_smoke, (64. / 150., 256. / 650.));
-    assert_eq!(fast.upper_flash, (1. / 54., 128. / 850.));
+    assert_eq!(layers.life, 1.024);
+    assert_eq!(fast.upper_smoke, (0.64, 256. / 650.));
+    assert_eq!(fast.upper_flash, (0.019, 128. / 850.));
     let mut rolls = [[0.5; 8]; 5];
     rolls[3][1] = 0.;
     rolls[4][3] = 1.;
     let sampled = Shot::sample(Kind::Rifle, &mut layers, rolls).unwrap();
-    assert_eq!(sampled.upper_smoke.0, 0.64);
-    assert_eq!(sampled.upper_flash.0, 1. / 54.);
+    assert_eq!(sampled.upper_smoke.0, 1.28);
+    assert_eq!(sampled.upper_flash.0, 0.019);
     let check = |event: Emission, expected: &[Vec3]| {
         let actual = sampled.positions(event, Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
         for (p, target) in actual.iter().zip(expected) {
@@ -844,7 +920,7 @@ fn clocks_survive_multiple_ticks_and_end_at_last_frame() {
     assert!(t
         .live
         .iter()
-        .all(|e| (128. / 125. ..=128. / 75.).contains(&e.layers.life)));
+        .all(|e| (1.024..=1.664).contains(&e.layers.life)));
 }
 
 #[test]
