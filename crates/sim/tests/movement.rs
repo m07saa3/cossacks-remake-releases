@@ -370,6 +370,78 @@ fn loose_group_uses_personal_slots_before_contact() {
     }
 }
 
+/// M4-army37. Проверяем и свободную изолированную клетку, и занятую
+/// точку, которую обычная проекция переносит в такой карман.
+#[test]
+fn isolated_loose_slot_changes_only_its_own_destination() {
+    use sim::map::{half_cell_of, TAG_TERRAIN};
+    for attack in [false, true] {
+        let mut open = World::new(19, Map::open(80, 64), scenario::m1_classes());
+        let units = (0..2)
+            .map(|i| open.spawn(0, scenario::CLASS_REITER, Map::tile_center(8 + i, 32)))
+            .collect::<Vec<_>>();
+        let cmd = Command::Move {
+            units,
+            goal: V2::new(Fx::lit("64.5"), Fx::lit("32.8125")),
+            dir: V2::from_int(1, 0),
+            attack,
+        };
+        let mut control = open.clone();
+        control.step(std::slice::from_ref(&cmd));
+        let Order::Move { goal, field, .. } = control.units[0].order else {
+            panic!("нет личной цели");
+        };
+        let (x, y) = half_cell_of(goal);
+        for projected in [false, true] {
+            let mut w = open.clone();
+            let pocket = if projected { (x + 1, y + 1) } else { (x, y) };
+            let (px, py) = pocket;
+            for (hx, hy) in [(px - 1, py), (px + 1, py), (px, py - 1), (px, py + 1)] {
+                w.map.set_tag_both(hx, hy, TAG_TERRAIN);
+            }
+            if projected {
+                w.map.set_tag_both(x, y, TAG_TERRAIN);
+                w.map.set_tag_both(x - 1, y, TAG_TERRAIN);
+                w.map.set_tag_both(x, y - 1, TAG_TERRAIN);
+                w.map.set_tag_both(x + 1, y - 1, TAG_TERRAIN);
+            }
+            assert_eq!(half_cell_of(w.map.nearest_free(goal, 16).unwrap()), pocket);
+            w.step(std::slice::from_ref(&cmd));
+            let mut restored = load(&save(&w).unwrap()).unwrap();
+            for _ in 0..8 {
+                w.step(&[]);
+                restored.step(&[]);
+            }
+            assert_eq!(state_hash(&w), state_hash(&restored));
+            let Order::Move {
+                goal: free,
+                field: anchor,
+                attack: search,
+                ..
+            } = w.units[0].order
+            else {
+                panic!("приказ потерян");
+            };
+            assert_eq!((anchor, search), (field, attack), "{goal:?} {projected}");
+            assert_ne!(half_cell_of(free), pocket);
+            assert!(!w.map.blocked_at(free));
+            assert_eq!(w.units[1].order, control.units[1].order);
+            let Order::Move { goal: other, .. } = w.units[1].order else {
+                unreachable!()
+            };
+            assert_ne!(half_cell_of(other), half_cell_of(free));
+            for _ in 0..1800 {
+                w.step(&[]);
+                assert!(!w.map.blocked_at(w.units[0].pos));
+                if w.units[0].pos == free {
+                    break;
+                }
+            }
+            assert_eq!(w.units[0].pos, free);
+        }
+    }
+}
+
 /// Происхождение цели принадлежит отдельному приказу, в том числе в хвосте
 /// очереди. Наличие смещения у одиночного юнита не делает его группой.
 #[test]

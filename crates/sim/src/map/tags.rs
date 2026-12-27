@@ -224,7 +224,7 @@ impl Map {
         p: V2,
         max_r: i32,
         loco: Locomotion,
-        allowed: impl Fn(V2) -> bool,
+        mut allowed: impl FnMut(V2) -> bool,
     ) -> Option<V2> {
         let (px, pz) = half_cell_of(p);
         if self.half_idx(px, pz).is_some() && !self.blocked_half_loco(px, pz, loco) && allowed(p) {

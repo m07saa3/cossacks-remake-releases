@@ -23,6 +23,7 @@ use crate::fx::{fx_sqrt, Fx, V2};
 use crate::grid::Grid;
 use crate::map::{Locomotion, Map};
 use crate::world::{Order, Stance, Target, Unit, World};
+use std::collections::BTreeMap;
 
 /// Лимит рассмотренных соседей в separation (контракт: ~12).
 const MAX_SEP_NEIGHBORS: u32 = 12;
@@ -454,6 +455,58 @@ fn approach(
     }
 }
 
+/// M4-army37, M4-mountain-route §8. Исходное место может стать изолированным
+/// при проекции с препятствия. У диагонали должны быть открыты обе стороны
+/// (flowfield.rs, step_allowed), поэтому четырёх закрытых соседей достаточно.
+fn isolated_slot(map: &Map, pos: V2, goal: V2) -> bool {
+    let (x, y) = crate::map::half_cell_of(goal);
+    map.blocked_half(x + 1, y)
+        && map.blocked_half(x - 1, y)
+        && map.blocked_half(x, y + 1)
+        && map.blocked_half(x, y - 1)
+        && crate::map::half_cell_of(pos) != (x, y)
+}
+
+type SlotKey = (Fx, Fx, (i32, i32));
+
+/// Резервируем места всего приказа, включая отложенные за атакой.
+/// Ключ поля сохраняется при раздаче мест свободной группе.
+fn reserve_slots(units: &[Unit]) -> BTreeMap<SlotKey, ()> {
+    let mut reserved = BTreeMap::new();
+    for unit in units.iter().filter(|u| u.is_playable()) {
+        for order in std::iter::once(&unit.order).chain(&unit.queue) {
+            if let Order::Move {
+                field,
+                goal,
+                loose_slot: true,
+                ..
+            } = order
+            {
+                reserved.insert((field.x, field.y, crate::map::half_cell_of(*goal)), ());
+            }
+        }
+    }
+    reserved
+}
+
+/// Только кандидаты, связанные с уже достижимой точкой. Один локальный
+/// поиск от этой точки на все кандидаты, без личных полей по всей карте.
+fn replacement_slot(
+    map: &Map,
+    flow: &mut FlowCache,
+    reserved: &BTreeMap<SlotKey, ()>,
+    from: V2,
+    goal: V2,
+    field: V2,
+) -> Option<V2> {
+    use crate::map::half_cell_of;
+    map.nearest_free_where(goal, FREE_SEARCH_R, Locomotion::Land, |p| {
+        let cell = half_cell_of(p);
+        !reserved.contains_key(&(field.x, field.y, cell))
+            && (cell == half_cell_of(from) || flow.local_route(map, p, from).is_some())
+    })
+}
+
 /// Основной сдвиг: chase либо приказ Move (заражение → точное прибытие →
 /// прямая к доступному слоту → flow field).
 fn main_pass(
@@ -467,6 +520,7 @@ fn main_pass(
     // Карта на протяжении прохода не меняется. На следующем тике (в том
     // числе после загрузки) проходимость снова читаем из актуальной карты.
     let mut march_blocks = Vec::new();
+    let mut reserved = None;
     for i in 0..w.units.len() {
         if !w.units[i].is_playable() || rejected.binary_search(&i).is_ok() {
             continue;
@@ -684,7 +738,7 @@ fn main_pass(
         }
         // Приоритет 3: приказ движения.
         let Order::Move {
-            goal,
+            mut goal,
             field,
             loose_slot,
             arrived,
@@ -707,6 +761,37 @@ fn main_pass(
                 finish_move(w, i, dir);
             }
             continue;
+        }
+        if loco == Locomotion::Land
+            && loose_slot
+            && field != goal
+            && w.units[i].squad.is_none()
+            && !landing
+            && !runaway
+            && isolated_slot(&w.map, pos, goal)
+        {
+            let slots = reserved.get_or_insert_with(|| reserve_slots(&w.units));
+            let mut free = replacement_slot(&w.map, flow, slots, pos, goal, field);
+            if free.is_none() {
+                // Дальний участок проверяет штатное общее поле. При нехватке
+                // бюджета оставляем приказ как есть до следующего тика.
+                match flow.group_route(&w.map, pos, field) {
+                    RouteStep::Pending => continue,
+                    RouteStep::Direction(_) => {
+                        free = replacement_slot(&w.map, flow, slots, field, goal, field);
+                    }
+                    RouteStep::Unreachable => {}
+                }
+            }
+            let Some(free) = free else {
+                no_route(&mut w.units[i], goal);
+                continue;
+            };
+            slots.insert((field.x, field.y, crate::map::half_cell_of(free)), ());
+            goal = free;
+            if let Order::Move { goal, .. } = &mut w.units[i].order {
+                *goal = free;
+            }
         }
         let field_tile = Map::tile_of(field);
 
@@ -798,7 +883,16 @@ fn main_pass(
                     continue;
                 }
             }
-            let group = if personal || near {
+            // Если локального пути нет, обе стороны границы окна должны
+            // вести к одному якорю. Иначе точное поле внутри окна и общее
+            // снаружи могут направлять бойца обратно друг к другу.
+            let group = if personal && loose_slot {
+                match flow.shared_approach(&w.map, pos, goal) {
+                    Some(RouteStep::Pending) => continue,
+                    Some(route) => route,
+                    None => RouteStep::Direction(V2::ZERO),
+                }
+            } else if personal || near {
                 RouteStep::Direction(V2::ZERO)
             } else {
                 flow.group_route(&w.map, pos, field)

@@ -452,6 +452,23 @@ impl FlowCache {
         self.move_route(map, pos, goal, false)
     }
 
+    /// Дальняя часть пути к личному месту через якорь его грубой ячейки.
+    /// Это разделение кэша проекта, а не разбиение карты на зоны движка.
+    /// Общее поле годится только при наличии пути от якоря до самого места
+    /// в локальном окне. Иначе за преградой потребуется точное поле.
+    pub(crate) fn shared_approach(&mut self, map: &Map, pos: V2, goal: V2) -> Option<RouteStep> {
+        let (gx, gy) = crate::map::half_cell_of(goal);
+        let anchor = self.anchor(map, gx, gy)?;
+        let (px, py) = crate::map::half_cell_of(pos);
+        let pos_idx = map.half_idx(px, py)?;
+        let width = map.half_width() as u32;
+        let (ax, ay) = ((anchor % width) as i32, (anchor / width) as i32);
+        if anchor != map.half_idx(gx, gy)? as u32 {
+            self.local_dir(map, gx, gy, ax, ay)?;
+        }
+        Some(self.budgeted_field_dir(map, anchor, pos_idx))
+    }
+
     /// Точный обход к личному месту с тем же бюджетом новых полей.
     pub(crate) fn exact_route(&mut self, map: &Map, pos: V2, goal: V2) -> RouteStep {
         self.move_route(map, pos, goal, true)
@@ -868,6 +885,161 @@ mod tests {
             );
         }
         assert_eq!(host.keys_lru(), restored.keys_lru());
+    }
+
+    #[test]
+    fn distant_slots_share_a_field_only_when_the_anchor_can_reach_them() {
+        let mut map = Map::open(64, 32);
+        for y in 0..32 {
+            map.set_blocked(35, y, true);
+        }
+        let pos = Map::tile_center(4, 16);
+        let mut cache = FlowCache::default();
+        cache.begin_tick();
+        // Обе цели в ячейке 32..40. Якорь справа, за сплошной стеной.
+        assert_eq!(
+            cache.shared_approach(&map, pos, Map::tile_center(34, 16)),
+            None
+        );
+        assert_eq!(cache.budget, FIELD_BUDGET);
+        assert_eq!(cache.cached(), 0);
+        assert_eq!(
+            cache.shared_approach(&map, pos, Map::tile_center(37, 16)),
+            Some(RouteStep::Unreachable)
+        );
+        assert_eq!(cache.cached(), 1);
+        assert_eq!(cache.budget, 0);
+        assert_eq!(
+            cache.shared_approach(&map, pos, Map::tile_center(38, 16)),
+            Some(RouteStep::Unreachable)
+        );
+        assert_eq!(cache.cached(), 1);
+    }
+
+    #[test]
+    fn personal_detour_can_leave_the_local_window_without_reversing() {
+        use crate::map::{TAG_NONE, TAG_TERRAIN};
+        use crate::scenario::{m1_classes, CLASS_PIKEMAN};
+        use crate::{Order, World};
+
+        let mut map = Map::open(64, 64);
+        for y in 0..map.half_height() {
+            for x in 0..map.half_width() {
+                map.set_tag_both(x, y, TAG_TERRAIN);
+            }
+        }
+        // Две ветки ведут к (72,72). К личному месту короче западная,
+        // к якорю грубой ячейки — восточная.
+        for (x0, y0, x1, y1) in [
+            (46, 64, 54, 64),
+            (46, 36, 46, 64),
+            (46, 36, 72, 36),
+            (72, 36, 72, 96),
+            (54, 96, 72, 96),
+            (54, 64, 54, 96),
+            (72, 72, 76, 72),
+            (76, 64, 76, 72),
+        ] {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    map.set_tag_both(x, y, TAG_NONE);
+                }
+            }
+        }
+        let mut w = World::new(7, map, m1_classes());
+        let start = V2::from_int(24, 32);
+        let goal = V2::from_int(36, 32);
+        let id = w.spawn(0, CLASS_PIKEMAN, start);
+        w.unit_mut(id).unwrap().order = Order::Move {
+            goal,
+            field: V2::from_int(38, 32),
+            loose_slot: true,
+            arrived: false,
+            attack: false,
+            dir: V2::ZERO,
+            landing: false,
+            runaway: false,
+        };
+        w.step(&[]);
+        let first = w.unit(id).unwrap().pos;
+        assert_ne!(first, start);
+        w.step(&[]);
+        assert_ne!(w.unit(id).unwrap().pos, start, "возврат к границе окна");
+        for _ in 0..1000 {
+            w.step(&[]);
+            let unit = w.unit(id).unwrap();
+            assert!(!w.map.blocked_at(unit.pos));
+            if matches!(unit.order, Order::Move { arrived: true, .. }) {
+                assert_eq!(unit.pos, goal);
+                return;
+            }
+        }
+        panic!("личный обход не завершён");
+    }
+
+    #[test]
+    fn separated_slots_progress_in_multiple_groups_without_rebuilding_each_tick() {
+        use crate::scenario::{m1_classes, CLASS_PIKEMAN};
+        use crate::snapshot::{load, save, state_hash};
+        use crate::{Command, Order, World};
+
+        // Первая стена закрывает прямой марш, вторая отделяет часть
+        // личных мест от якоря приказа. Все шесть групп обходят обе стены.
+        for (groups, size, attack) in [(1, 24, true), (6, 6, false)] {
+            let mut map = Map::open(96, 96);
+            for y in 9..87 {
+                map.set_blocked(32, y, true);
+                map.set_blocked(64, y, true);
+            }
+            let mut w = World::new(7, map, m1_classes());
+            let mut commands = Vec::new();
+            for group in 0..groups {
+                let y = 18 + 9 * group;
+                let units = (0..size)
+                    .map(|i| w.spawn(0, CLASS_PIKEMAN, Map::tile_center(8 + i / 8, y - 4 + i % 8)))
+                    .collect();
+                commands.push(Command::Move {
+                    units,
+                    goal: Map::tile_center(65, y),
+                    dir: V2::from_int(1, 0),
+                    attack,
+                });
+            }
+            w.step(&commands);
+            assert_eq!(w.scratch.flow.cached(), 1);
+            for _ in 1..20 {
+                w.step(&[]);
+            }
+            // Все ключи прогреты. Снимок сохраняет порядок, но массивы
+            // направлений восстанавливаются при первом обращении.
+            let mut restored = load(&save(&w).unwrap()).unwrap();
+            let mut waits = vec![0; w.units.len()];
+            for _ in 20..2000 {
+                let before: Vec<_> = w.units.iter().map(|u| u.pos).collect();
+                w.step(&[]);
+                restored.step(&[]);
+                for (i, u) in w.units.iter().enumerate() {
+                    assert!(!w.map.blocked_at(u.pos));
+                    if matches!(u.order, Order::Move { arrived: false, .. }) && u.pos == before[i] {
+                        waits[i] += 1;
+                        assert!(waits[i] <= groups * 2, "повторное ожидание поля у {i}");
+                    } else {
+                        waits[i] = 0;
+                    }
+                }
+                if w.units
+                    .iter()
+                    .all(|u| matches!(u.order, Order::Move { arrived: true, .. }))
+                {
+                    break;
+                }
+            }
+            assert!(w
+                .units
+                .iter()
+                .all(|u| matches!(u.order, Order::Move { arrived: true, .. })));
+            assert_eq!(state_hash(&w), state_hash(&restored));
+        }
     }
 
     #[test]
