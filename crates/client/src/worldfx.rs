@@ -75,11 +75,8 @@ const Y_DISC: f32 = 0.04;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MatKey {
     Stone,
-    Fire(u8),
     /// Гаснущий диск: вид и ступень.
     Grenade(u8),
-    /// Клуб дыма по ступени.
-    Smoke(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -166,11 +163,42 @@ pub struct WorldFxRes {
     chunk_mesh: Option<Handle<Mesh>>,
     disc_mesh: Option<Handle<Mesh>>,
     puff_mesh: Option<Handle<Mesh>>,
-    puff_images: Option<[Handle<Image>; 2]>,
+    puff_materials: Option<Vec<[Handle<StandardMaterial>; 2]>>,
     mats: HashMap<MatKey, Handle<StandardMaterial>>,
 }
 
 impl WorldFxRes {
+    #[cfg(test)]
+    pub(crate) fn install_test_points(&mut self, single: bool) {
+        let points = (0..if single { 1 } else { 18 })
+            .map(|i| {
+                let (x, y) = (TAU * i as f32 / 18.).sin_cos();
+                SmokePoint {
+                    x: 1.5 * x,
+                    height: if single {
+                        1.4
+                    } else {
+                        0.85 + 0.2 * (i % 3) as f32
+                    },
+                    y: 1.5 * y,
+                    normal: [x, 0., y],
+                }
+            })
+            .collect::<Vec<_>>();
+        self.points.insert(0, points.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_birth(&self) -> Duration {
+        self.smoke
+            .iter()
+            .flatten()
+            .flat_map(|slot| &slot.puffs)
+            .map(|puff| puff.born)
+            .min()
+            .unwrap()
+    }
+
     #[cfg(test)]
     pub(crate) fn fire_count(&self) -> usize {
         self.smoke
@@ -225,42 +253,12 @@ fn material(
             perceptual_roughness: 1.0,
             ..default()
         },
-        MatKey::Fire(bucket) => StandardMaterial {
-            base_color: Color::linear_rgba(
-                2.8,
-                0.95,
-                0.15,
-                0.5 + 0.2 * bucket as f32 / BUCKETS as f32,
-            ),
-            base_color_texture: res.puff_images.as_ref().map(|images| images[0].clone()),
-            unlit: true,
-            alpha_mode: AlphaMode::Add,
-            cull_mode: None,
-            ..default()
-        },
         MatKey::Grenade(bucket) => {
             let t = bucket as f32 / BUCKETS as f32;
             StandardMaterial {
                 base_color: Color::srgba(1.0, 0.72 - 0.35 * t, 0.30 - 0.22 * t, 0.85 * (1.0 - t)),
                 unlit: true,
                 alpha_mode: AlphaMode::Blend,
-                ..default()
-            }
-        }
-        MatKey::Smoke(bucket) => {
-            let t = bucket as f32 / BUCKETS as f32;
-            let shade = 0.1568627 * (1. - t) / (1. + 2. * t) + 0.0392156 * t;
-            let alpha = if t < 0.5 {
-                0.75 + 0.3 * t
-            } else {
-                0.9 - 0.8 * (t - 0.5)
-            };
-            StandardMaterial {
-                base_color: Color::srgba(shade, shade, shade, alpha),
-                base_color_texture: res.puff_images.as_ref().map(|images| images[1].clone()),
-                unlit: true,
-                alpha_mode: AlphaMode::Blend,
-                cull_mode: None,
                 ..default()
             }
         }
@@ -615,6 +613,12 @@ pub fn sync_building_smoke(
                 commands.entity(p.smoke).despawn();
             }
         }
+        if want == 0 {
+            continue;
+        }
+        let puff_materials = res
+            .puff_materials
+            .get_or_insert_with(|| fire::materials(&mut images, &mut materials));
         // Все локальные точки разделяют опору корпуса, даже на склоне.
         let origin = game.terrain.anchor(b.x, b.y, 0.);
         // Новые сущности из Commands попадут в Query лишь в следующем
@@ -628,14 +632,11 @@ pub fn sync_building_smoke(
             rng.next_f32();
             let mirror = rng.next_f32() >= 0.5;
             let [flame, cloud] = fire::transforms(origin, p, view, mirror, 0);
-            res.puff_images
-                .get_or_insert_with(|| fire::textures(&mut images));
             let puff_mesh = res
                 .puff_mesh
                 .get_or_insert_with(|| meshes.add(Rectangle::new(1., 1.)))
                 .clone();
-            let fire_mat = material(res, &mut materials, MatKey::Fire(0));
-            let smoke_mat = material(res, &mut materials, MatKey::Smoke(0));
+            let [fire_mat, smoke_mat] = puff_materials[0].clone();
             let fire = commands
                 .spawn((
                     GameEnt,
@@ -666,7 +667,6 @@ pub fn sync_building_smoke(
                 });
             }
         }
-        let mut updates = Vec::new();
         if let Some(slot) = res.smoke[i].as_mut() {
             for (k, puff) in slot.puffs.iter_mut().enumerate() {
                 let p = points[k];
@@ -680,23 +680,16 @@ pub fn sync_building_smoke(
                         v.set_if_neq(visibility);
                     }
                 }
-                if frame != puff.frame {
-                    let old = fire::buckets(puff.frame);
-                    let new = fire::buckets(frame);
-                    if old.0 != new.0 {
-                        updates.push((puff.fire, MatKey::Fire(new.0)));
+                let index = fire::material_index(frame);
+                if index != fire::material_index(puff.frame) {
+                    let pair = &puff_materials[index as usize];
+                    for (ent, handle) in [puff.fire, puff.smoke].into_iter().zip(pair) {
+                        if let Ok(mut mat) = mats.get_mut(ent) {
+                            mat.0 = handle.clone();
+                        }
                     }
-                    if old.1 != new.1 {
-                        updates.push((puff.smoke, MatKey::Smoke(new.1)));
-                    }
-                    puff.frame = frame;
                 }
-            }
-        }
-        for (ent, key) in updates {
-            let h = material(res, &mut materials, key);
-            if let Ok(mut m) = mats.get_mut(ent) {
-                m.0 = h;
+                puff.frame = frame;
             }
         }
     }

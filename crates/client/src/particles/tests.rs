@@ -7,6 +7,10 @@ fn gpu_fx() {
     use bevy::camera::RenderTarget;
     use bevy::render::view::screenshot::{save_to_disk, Screenshot};
     use std::time::{Duration, Instant};
+    // Автономный стенд огня без установки игры. Штатный прогон с точками
+    // из локальных данных остаётся вариантом по умолчанию.
+    let procedural = std::env::var_os("CR_FX_PROCEDURAL").is_some();
+    let single = std::env::var("CR_FX_PROCEDURAL").as_deref() == Ok("single");
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -23,10 +27,15 @@ fn gpu_fx() {
     .init_resource::<ProjRes>()
     .init_resource::<crate::worldfx::WorldFxRes>()
     .init_resource::<FowRes>()
-    .insert_resource(crate::GameDirRes(Some(
-        importer::find_game_dir(None).unwrap(),
-    )))
+    .insert_resource(crate::GameDirRes(
+        (!procedural).then(|| importer::find_game_dir(None).unwrap()),
+    ))
     .add_systems(Update, (crate::worldfx::sync_building_smoke, sync).chain());
+    if procedural {
+        app.world_mut()
+            .resource_mut::<crate::worldfx::WorldFxRes>()
+            .install_test_points(single);
+    }
     let mut game = Game::new();
     let mut world = sim::World::new(1, Map::open(64, 64), sim::scenario::m1_classes())
         .with_building_classes(vec![sim::building::BuildingClass::simple(
@@ -50,17 +59,25 @@ fn gpu_fx() {
     );
     image.texture_descriptor.usage |= bevy::render::render_resource::TextureUsages::COPY_SRC;
     let target = app.world_mut().resource_mut::<Assets<Image>>().add(image);
-    app.world_mut().spawn((
-        Camera3d::default(),
-        Transform::from_translation(root + Vec3::new(0., 10., 16.)).looking_at(root, Vec3::Y),
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: bevy::camera::ScalingMode::FixedVertical {
-                viewport_height: 17.,
-            },
-            ..OrthographicProjection::default_3d()
-        }),
-        RenderTarget::Image(target.clone().into()),
-    ));
+    let camera = app
+        .world_mut()
+        .spawn((
+            Camera3d::default(),
+            Transform::from_translation(root + Vec3::new(0., 10., 16.)).looking_at(root, Vec3::Y),
+            Projection::Orthographic(OrthographicProjection {
+                scaling_mode: bevy::camera::ScalingMode::FixedVertical {
+                    viewport_height: 17.,
+                },
+                ..OrthographicProjection::default_3d()
+            }),
+            RenderTarget::Image(target.clone().into()),
+        ))
+        .id();
+    if procedural {
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(bevy::core_pipeline::tonemapping::Tonemapping::None);
+    }
     let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
     let cube = meshes.add(Cuboid::new(3., 1.4, 3.));
     let floor = meshes.add(Plane3d::default().mesh().size(64., 64.));
@@ -85,7 +102,17 @@ fn gpu_fx() {
         }
     }
     game.buildings = client::logic::view_buildings(&world);
-    let damaged = std::env::var("CR_FX_HOUSES").map_or(16, |n| n.parse::<usize>().unwrap());
+    let damaged = if single {
+        let b = &game.buildings[0];
+        let center = Vec3::new(b.x, 2.5, b.y + 1.5);
+        app.world_mut().entity_mut(camera).insert(
+            Transform::from_translation(center + Vec3::new(0., 10., 16.))
+                .looking_at(center, Vec3::Y),
+        );
+        1
+    } else {
+        std::env::var("CR_FX_HOUSES").map_or(16, |n| n.parse::<usize>().unwrap())
+    };
     for (index, b) in game.buildings.iter_mut().enumerate() {
         b.hp = if index < damaged { 1 } else { b.maxhp };
         b.built = true;
@@ -111,6 +138,9 @@ fn gpu_fx() {
         app.update();
     }
     for mode in ["fire", "volley"] {
+        if single && mode == "volley" {
+            break;
+        }
         if mode == "volley" {
             app.world_mut().resource_mut::<Game>().buildings.clear();
         }
@@ -150,14 +180,31 @@ fn gpu_fx() {
             intervals[474],
             intervals[494]
         );
-        for ms in [20, 450, 2000] {
+        let samples: &[u64] = if procedural && mode == "fire" {
+            &[20, 450, 2000, 3570, 3584]
+        } else {
+            &[20, 450, 2000]
+        };
+        let first_birth = if procedural && mode == "fire" {
+            app.world()
+                .resource::<crate::worldfx::WorldFxRes>()
+                .first_birth()
+        } else {
+            Duration::ZERO
+        };
+        for &ms in samples {
             let mut game = app.world_mut().resource_mut::<Game>();
             if mode == "volley" {
                 game.particles.resync();
                 game.particles.emit_all([shot(Kind::Musket, root.xz())]);
                 game.particles.advance(ms as f32 * 0.001);
             } else {
-                game.world_time = Duration::from_secs(41) + Duration::from_millis(ms);
+                // Для стыка отсчитываем время от первого розжига.
+                game.world_time = if single || ms >= 3570 {
+                    first_birth + Duration::from_millis(ms)
+                } else {
+                    Duration::from_secs(41) + Duration::from_millis(ms)
+                };
             }
             app.update();
             let path = dir.join(format!("_m4fx.{prefix}.{mode}.{ms}.png"));
