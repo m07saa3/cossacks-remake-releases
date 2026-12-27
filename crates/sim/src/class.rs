@@ -133,6 +133,9 @@ pub struct WeaponClass {
     pub swap_ticks: [u16; 3],
     /// Мин/макс дальность атаки, мировые единицы.
     pub range_min: Fx,
+    /// Прибавка к радиусу огня в move_idle (unit.script:779,951,8026–8028).
+    #[serde(default)]
+    pub idle_bonus: Fx,
     pub range_max: Fx,
     /// Радиус самостоятельного поиска цели.
     pub detect: Fx,
@@ -235,6 +238,10 @@ pub struct UnitClass {
     /// первой строкой, `:522`), поэтому «есть слот» = «есть запись здесь».
     #[serde(default)]
     pub weapons: Vec<WeaponClass>,
+    /// objprop.minattackradius до обнуления малого минимума слота
+    /// (unit.script:272–285,541–545). Для ручных классов вычисляется по слотам.
+    #[serde(default)]
+    pub search_min: Option<Fx>,
     /// Время найма в тиках. `buildtime` юнита ставится
     /// `SetObjBaseSearchBuildVisionScore` (unit.script:571-581) в КАДРАХ
     /// оригинала; секунды = кадры × `gc_frames_to_time` (0.03125,
@@ -690,10 +697,14 @@ impl UnitClass {
     /// `radiusmin` по включённым стволам. Он же граница «рукопашник /
     /// стрелок» (`minattackradius < 3.5`, unit.script:5150, 5462, 7189).
     pub fn min_attack_radius(&self) -> Fx {
+        if let Some(min) = self.search_min {
+            return min;
+        }
         self.slots()
             .iter()
             .map(|s| s.range_min)
-            .fold(Fx::ZERO, |a, b| if a == Fx::ZERO || b < a { b } else { a })
+            .min()
+            .unwrap_or(Fx::ZERO)
     }
 
     /// `objprop.searchradius` — радиус автопоиска врага. Число ОБЪЕКТА, а не
@@ -1130,6 +1141,7 @@ mod tests {
             price: [0; NUM_RESOURCES],
             weapon: None,
             weapons: cannon(),
+            search_min: None,
             build_ticks: 0,
             cost_percent: 0,
             fishing: Default::default(),

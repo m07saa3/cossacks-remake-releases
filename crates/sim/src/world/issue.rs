@@ -20,6 +20,15 @@ fn issue_move_or_guard(u: &mut Unit, order: Order, clear: bool) {
 }
 
 impl World {
+    /// Разброс WriteMove (writemove.inc:100–116). Два броска на занятую
+    /// клетку, длина со знаком зависит от радиуса самого бойца.
+    fn slot_offset(&mut self, id: UnitId) -> V2 {
+        let radius = self.class_of(&self.units[id.index as usize]).radius;
+        let length = (Fx::ONE / 2 - crate::projectile::random_unit(self)) * (radius * 11 / 10);
+        let angle = crate::projectile::random_unit(self) * 360;
+        crate::rotate::rotate_y(length, angle)
+    }
+
     /// Приказ движения от ИИ (внутренний вход в [`World::order_move`] для
     /// [`crate::ai`]): ИИ живёт ВНУТРИ сима и отдаёт приказы напрямую, а не
     /// командой извне.
@@ -407,15 +416,28 @@ impl World {
         // впереди списка тот, кто дальше всех продвинут по фронту.
         let back = V2::new(-dir.x, -dir.y);
         formation::sort_by_direction(&mut order, goal, back, |i| live[i].1);
-        for (row, rank) in order.chunks_mut(cols.max(1) as usize).enumerate() {
+        let scatter = attack
+            && n > 1
+            && !landing
+            && live.iter().any(|(id, _)| {
+                let u = &self.units[id.index as usize];
+                let class = self.class_of(u);
+                !self.is_bot(u.owner)
+                    && !class.is_water()
+                    && !class.is_artillery()
+                    && class.max_attack_radius() > crate::combat::melee_radius()
+            });
+        for (row, rank) in order.chunks_mut(cols.max(1) as usize).enumerate().rev() {
             // Шеренга — по проекции на `hdir` (squad.script:247), чтобы юниты
             // не шли крест-накрест.
             formation::sort_by_direction(rank, goal, hdir, |i| live[i].1);
-            for (col, idx) in rank.iter().enumerate() {
+            for (col, idx) in rank.iter().enumerate().rev() {
                 let cell = (row as u32, col as u32);
-                let slot = self
-                    .map
-                    .clamp(formation::slot(goal, dir, pitch, cols, rows, cell, false));
+                let mut slot = formation::slot(goal, dir, pitch, cols, rows, cell, false);
+                if scatter {
+                    slot = slot + self.slot_offset(live[*idx].0);
+                }
+                let slot = self.map.clamp(slot);
                 let Some(u) = self.unit_mut(live[*idx].0) else {
                     continue;
                 };
@@ -553,15 +575,7 @@ impl World {
             // прибавляется к клетке (`:115-116`). Броски идут В ПОРЯДКЕ
             // обхода клеток `rows-1 downto 0 × cols-1 downto 0` (`:79-80`),
             // и юнит без клетки бросков не делает.
-            let unit_radius = world
-                .unit(id)
-                .map(|u| world.classes[u.class as usize].radius)
-                .unwrap_or(Fx::ZERO);
-            let disp_radius = unit_radius * 11 / 10;
-            let disp_x =
-                (Fx::from_num(1) / 2 - crate::projectile::random_unit(world)) * disp_radius;
-            let angle = crate::projectile::random_unit(world) * 360;
-            let disp = crate::rotate::rotate_y(disp_x, angle);
+            let disp = world.slot_offset(id);
             let slot = world
                 .map
                 .clamp(formation::slot(goal, dir, pitch, cols, rows, cell, center) + disp);

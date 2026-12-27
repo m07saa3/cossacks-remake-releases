@@ -38,6 +38,7 @@ fn gun(weapon_type: u16) -> WeaponClass {
         windup_ticks: 0,
         swap_ticks: [0; 3],
         range_min: px(400),
+        idle_bonus: Fx::ZERO,
         range_max: px(1650),
         detect: px(1800),
         detect_min: Fx::ZERO,

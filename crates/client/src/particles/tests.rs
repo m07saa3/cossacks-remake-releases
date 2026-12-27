@@ -287,6 +287,51 @@ fn musket_birth_uses_confirmed_pose_and_freezes_historical_point() {
 }
 
 #[test]
+fn paced_batch_keeps_both_shots_when_the_index_is_reused() {
+    use client::logic::{anim::Animator, interp::Interp, view_units};
+    let mut world = sim::World::new(1, Map::open(16, 16), sim::scenario::m1_classes());
+    world.spawn(0, 1, V2::from_int(2, 2));
+    let initial = view_units(&world);
+    let mut interp = Interp::new();
+    interp.resync(initial.clone());
+    let mut anim = Animator::new();
+    anim.resync(&initial);
+    let mut first = initial.clone();
+    first[0].strike_seq += 1;
+    first[0].facing = (1., 0.);
+    let mut second = initial.clone();
+    second[0].id.generation += 1;
+    second[0].x = 6.;
+    second[0].y = 7.;
+    second[0].facing = (0., -1.);
+    let mut third = second.clone();
+    third[0].strike_seq += 1;
+    let mut hits = Vec::new();
+    for snapshot in [first, second, third] {
+        interp.push_paced(snapshot, Some(&world));
+        anim.on_tick_with_world(&interp.prev, &interp.curr, Some(&world));
+        hits.extend(anim.take_hits());
+    }
+    assert_eq!(hits.len(), 2);
+    interp.facing[0] = std::f32::consts::FRAC_PI_2;
+    let mut timeline = Timeline::default();
+    for (i, h) in hits.iter().enumerate() {
+        timeline.strike(&world, h, &interp, (i == 1).then_some(0.5), |x, z| x + z);
+    }
+    assert_eq!(timeline.live.len(), 2);
+    let before = timeline.live[0].event;
+    let last = timeline.live[1].event;
+    assert!(before.heading.distance(Vec2::X) < 1e-6);
+    assert!(last.heading.distance(Vec2::NEG_X) < 1e-6);
+    assert!(before.muzzle.unwrap().distance(Vec3::new(3., 4.775, 2.1)) < 1e-5);
+    assert!(last.muzzle.unwrap().distance(Vec3::new(5., 13.775, 6.9)) < 1e-5);
+    assert!(timeline.live.iter().all(|e| e.age == 0.));
+    timeline.advance(1. / 30.);
+    assert_eq!(timeline.live[0].event.muzzle, before.muzzle);
+    assert_eq!(timeline.live[1].event.muzzle, last.muzzle);
+}
+
+#[test]
 fn confirmed_cannon_replaces_only_its_matching_emission() {
     let mut classes = sim::scenario::m1_classes();
     let gun = &mut classes[1];
@@ -369,17 +414,225 @@ fn immediate_children_only_once_at_actual_impact() {
 }
 
 #[test]
+fn blockhouse_emits_only_from_confirmed_ports() {
+    let mut world = sim::World::new(7, Map::open(64, 64), sim::scenario::m1_classes());
+    let building = sim::BuildingId {
+        index: 0,
+        generation: 0,
+    };
+    let mut timeline = Timeline::default();
+    for (start, dest, height) in [
+        (V2::from_int(21, 20), V2::from_int(29, 12), 3.4),
+        (V2::from_int(17, 19), V2::from_int(8, 27), 4.15),
+    ] {
+        world.blockhouse_shots.clear();
+        world
+            .blockhouse_shots
+            .push(sim::building_combat::BlockhouseShot {
+                building,
+                port: 1,
+                start,
+                height: sim::Fx::from_num(height),
+                dest,
+            });
+        let events = snapshot(&world);
+        assert_eq!(events.len(), 1);
+        let e = events[0];
+        assert_eq!(e.kind, Kind::Blockhouse);
+        let port = Vec3::new(start.x.to_num(), height, start.y.to_num());
+        assert_eq!(e.muzzle, Some(port));
+        let d = dest - start;
+        let axis = Vec3::new(d.x.to_num(), 0., d.y.to_num()).normalize();
+        assert!(e.heading.distance(axis.xz()) < 1e-5);
+        timeline.emit_all(events);
+        let emitter = timeline.live.back().unwrap();
+        let shot = emitter.shot.unwrap();
+        let positions = shot.positions(e, Vec3::Y * 50., axis, Vec3::Y);
+        assert!(positions[0].distance(port + axis * (0.6 + shot.smoke_shift)) < 1e-5);
+        assert!(positions[2].distance(port + axis * 0.4) < 1e-5);
+        let mut b = Batch::new(&Transform::IDENTITY);
+        emitter.paint(&mut b, Vec3::Y * 50.);
+        assert_eq!(b.counts(), [1, 1]);
+    }
+    assert_eq!(timeline.live.len(), 2);
+    assert!(timeline.live.iter().all(|e| e.age == 0.));
+    world.blockhouse_shots.clear();
+    assert!(snapshot(&world).is_empty());
+    timeline.advance(0.24);
+    for e in &timeline.live {
+        let mut b = Batch::new(&Transform::IDENTITY);
+        e.paint(&mut b, Vec3::ZERO);
+        assert_eq!(b.counts(), [1, 0]);
+    }
+}
+
+#[test]
+#[ignore = "требует extracted/buildings.ron"]
+fn installed_blockhouses_emit_from_two_actual_ports() {
+    use sim::{classgen, scenario::CLASS_MUSKETEER, Fx};
+    let db = classgen::BuildingDb::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted/buildings.ron"),
+    )
+    .unwrap();
+    for sid in ["misblg", "misblg2"] {
+        let mut classes = sim::scenario::m1_classes();
+        classes[CLASS_MUSKETEER as usize].maxhp = 1000;
+        let mut w = sim::World::new(7, Map::open(64, 64), classes)
+            .with_building_classes(classgen::build_buildings(&db));
+        w.set_resources(0, [100; sim::NUM_RESOURCES]);
+        let class = classgen::building_index_for(&w.building_classes, 12, sid).unwrap();
+        let building = w
+            .place_building_forced(0, class, V2::from_int(20, 20))
+            .unwrap();
+        let from = w.building(building).unwrap().pos();
+        let diagonal = sim::fx::fx_sqrt(Fx::from_num(72));
+        let target = w.spawn(1, CLASS_MUSKETEER, from + V2::new(diagonal, diagonal));
+        w.units[target.index as usize].search_enemy = false;
+        w.step(&[]);
+        assert_eq!(w.unit(target).unwrap().hp, 915);
+        let [event] = w.blockhouse_shots.as_slice() else {
+            panic!("{sid}")
+        };
+        let emissions = snapshot(&w);
+        let [e] = emissions.as_slice() else {
+            panic!("{sid}")
+        };
+        let port = e.muzzle.unwrap();
+        assert_eq!(
+            port,
+            Vec3::new(
+                event.start.x.to_num(),
+                event.height.to_num(),
+                event.start.y.to_num()
+            )
+        );
+        assert_eq!(e.kind, Kind::Blockhouse);
+        assert!(w.projectiles.is_empty());
+        assert!(w.projectile_impacts.is_empty());
+        println!("{sid} port={} xyz={port:?} dir={:?}", event.port, e.heading);
+    }
+}
+
+#[test]
+fn rifle_lifetimes_are_render_time_not_tick_counts() {
+    for fps in [30., 60., 144.] {
+        let mut timeline = Timeline::default();
+        timeline.emit_all([shot(Kind::Musket, Vec2::ZERO)]);
+        let smoke_duration = timeline.live[0].layers.life;
+        let mut sparks = 0;
+        let mut flash = 0;
+        let mut smoke = 0;
+        while let Some(e) = timeline.live.front() {
+            let mut b = Batch::new(&Transform::IDENTITY);
+            e.paint(&mut b, Vec3::ZERO);
+            let [clouds, glow] = b.counts();
+            assert!(clouds > 0);
+            assert_eq!(
+                glow,
+                usize::from(e.age < 0.24)
+                    + usize::from((0.02..0.12).contains(&e.age))
+                    + usize::from((0.02..0.02 + e.shot.unwrap().upper_flash.0).contains(&e.age))
+            );
+            sparks += usize::from(e.age < 0.24);
+            flash += usize::from((0.02..0.12).contains(&e.age));
+            smoke += 1;
+            timeline.advance(1. / fps);
+        }
+        assert!((sparks as f32 / fps - 0.24).abs() <= 1. / fps);
+        assert!((flash as f32 / fps - 0.10).abs() <= 1. / fps);
+        assert!((smoke as f32 / fps - smoke_duration).abs() <= 1. / fps);
+    }
+}
+
+#[test]
+fn rifle_projects_along_the_barrel_and_keeps_the_origin() {
+    let camera = Transform::from_xyz(1., 3., 4.).looking_at(Vec3::ZERO, Vec3::Y);
+    for heading in [
+        Vec2::X,
+        Vec2::NEG_X,
+        Vec2::Y,
+        Vec2::NEG_Y,
+        Vec2::ONE.normalize(),
+    ] {
+        let mut event = shot(Kind::Musket, Vec2::ZERO);
+        event.heading = heading;
+        let muzzle = Vec3::new(1., 2., 3.);
+        event.muzzle = Some(muzzle);
+        let mut timeline = Timeline::default();
+        timeline.emit_all([event]);
+        let mut b = Batch::new(&camera);
+        timeline.live[0].paint(&mut b, Vec3::ZERO);
+        let (start, end, height) = b.shot_edges(ShotLayer::Sparks);
+        assert!((height - 128. / 180.).abs() < 1e-5);
+        let d = Vec3::new(heading.x, 0., heading.y);
+        let project = |v: Vec3| Vec2::new(v.dot(*camera.right()), v.dot(*camera.up()));
+        let contact = start.lerp(end, 4. / 170.);
+        assert!(project(contact - muzzle).length() < 1e-5);
+        assert!(
+            project(end - start)
+                .normalize()
+                .distance(project(d).normalize())
+                < 1e-5
+        );
+        assert!((start.distance(end) - 170. / 180.).abs() < 1e-5);
+        timeline.advance(0.02);
+        let mut b = Batch::new(&camera);
+        timeline.live[0].paint(&mut b, Vec3::ZERO);
+        assert!(b.shot_edges(ShotLayer::Sparks).0.distance(start) < 1e-5);
+        assert_eq!(timeline.live[0].event.muzzle, Some(muzzle));
+    }
+}
+
+#[test]
+fn rifle_atlas_frames_and_full_sizes_follow_each_layer() {
+    let mut t = Timeline::default();
+    t.emit_all([shot(Kind::Rifle, Vec2::ZERO)]);
+    let event = &mut t.live[0];
+    let mut rolls = [[0.; 8]; 5];
+    rolls[1][0] = 1.;
+    rolls[2][0] = 0.66;
+    rolls[2][1] = 1.;
+    rolls[3][0] = 1.;
+    event.shot = Shot::sample(Kind::Rifle, &mut event.layers, rolls);
+    let shot = event.shot.unwrap();
+    event.age = 0.1;
+    let mut b = Batch::new(&Transform::IDENTITY);
+    event.paint(&mut b, Vec3::ZERO);
+    let check_size = |layer, size: Vec2| {
+        let (start, end, height) = b.shot_edges(layer);
+        assert!(Vec2::new(start.distance(end), height).distance(size) < 1e-5);
+    };
+    check_size(ShotLayer::Flash, Vec2::new(256., 128.) / 350.);
+    check_size(ShotLayer::UpperFlash, Vec2::splat(shot.upper_flash.1));
+    check_size(ShotLayer::UpperSmoke, Vec2::splat(shot.upper_smoke.1));
+    assert_eq!(b.shot_uv(ShotLayer::Flash), [511.5 / 512., 128.5 / 256.]);
+    assert_eq!(b.shot_uv(ShotLayer::Sparks), [850.5 / 2048., 383.5 / 512.]);
+    assert_eq!(
+        b.shot_uv(ShotLayer::UpperSmoke),
+        [767.5 / 2048., 256.5 / 2048.]
+    );
+    assert_eq!(b.shot_uv(ShotLayer::Smoke), [0.5 / 2048., 128.5 / 2048.]);
+    event.age = 0.4;
+    let mut b = Batch::new(&Transform::IDENTITY);
+    event.paint(&mut b, Vec3::ZERO);
+    let (start, end, height) = b.shot_edges(ShotLayer::Smoke);
+    assert!(Vec2::new(start.distance(end), height).distance(shot.smoke_size) < 1e-5);
+}
+
+#[test]
 fn sublayers_expire_on_their_own_clock() {
     let mut t = Timeline::default();
     t.emit_all([shot(Kind::Rifle, Vec2::ZERO)]);
     let mut layers = Kind::Rifle.layers();
-    t.live[0].shot = Shot::sample(Kind::Rifle, &mut layers, [0.; 7]);
+    t.live[0].shot = Shot::sample(Kind::Rifle, &mut layers, [[0.; 8]; 5]);
     for (age, expected) in [
-        (0., [4, 6]),
-        (0.1, [4, 5]),
-        (0.24, [4, 1]),
-        (0.25, [4, 0]),
-        (0.64, [3, 0]),
+        (0., [2, 1]),
+        (0.02, [2, 3]),
+        (0.1, [2, 3]),
+        (0.12, [2, 2]),
+        (0.24, [2, 1]),
+        (0.27, [2, 0]),
+        (0.64, [1, 0]),
     ] {
         let e = &mut t.live[0];
         e.age = age;
@@ -394,17 +647,17 @@ fn sublayers_expire_on_their_own_clock() {
 #[test]
 fn shot_layers_have_independent_ranges_and_anchors() {
     let mut layers = Kind::Rifle.layers();
-    let slow = Shot::sample(Kind::Rifle, &mut layers, [0.; 7]).unwrap();
+    let slow = Shot::sample(Kind::Rifle, &mut layers, [[0.; 8]; 5]).unwrap();
     assert_eq!(layers.life, 128. / 80.);
     assert_eq!(slow.upper_smoke, (0.64, 256. / 600.));
     assert_eq!(slow.upper_flash, (0.25, 128. / 800.));
-    let fast = Shot::sample(Kind::Rifle, &mut layers, [1.; 7]).unwrap();
+    let fast = Shot::sample(Kind::Rifle, &mut layers, [[1.; 8]; 5]).unwrap();
     assert_eq!(layers.life, 128. / 120.);
     assert_eq!(fast.upper_smoke, (64. / 150., 256. / 650.));
     assert_eq!(fast.upper_flash, (1. / 54., 128. / 850.));
-    let mut rolls = [0.5; 7];
-    rolls[3] = 0.;
-    rolls[5] = 1.;
+    let mut rolls = [[0.5; 8]; 5];
+    rolls[3][1] = 0.;
+    rolls[4][3] = 1.;
     let sampled = Shot::sample(Kind::Rifle, &mut layers, rolls).unwrap();
     assert_eq!(sampled.upper_smoke.0, 0.64);
     assert_eq!(sampled.upper_flash.0, 1. / 54.);
@@ -528,7 +781,7 @@ fn paint_cost() {
         for e in &t.live {
             e.paint(&mut b, Vec3::ZERO);
         }
-        assert_eq!(b.counts()[0], 4096);
+        assert_eq!(b.counts()[0], 2048);
         std::hint::black_box(b);
     }
     println!(
@@ -552,6 +805,9 @@ fn three_stages() {
             game.particles.live.extend(t.live);
         }
         app.insert_resource(game)
+            .insert_resource(crate::GameDirRes(Some(
+                importer::find_game_dir(None).unwrap(),
+            )))
             .init_resource::<FowRes>()
             .init_resource::<ReliefRes>()
             .init_resource::<ProjRes>()

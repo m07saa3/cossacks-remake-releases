@@ -9,7 +9,7 @@ mod tests;
 mod trails;
 
 use crate::{fow::FowRes, game::Game, projectiles::ProjRes, scene::ReliefRes};
-use batch::Batch;
+use batch::{Batch, Frame, ShotLayer};
 pub(crate) use batch::{RibbonMaterial, Scene};
 use bevy::prelude::*;
 use client::logic::{anim::StrikeHit, projectiles::ProjObject, worldfx::FxRng};
@@ -27,6 +27,7 @@ enum Kind {
     RifleCav,
     RifleKing,
     RifleDrag,
+    Blockhouse,
     Tower,
     Cannon,
     Mortar,
@@ -111,6 +112,7 @@ impl Kind {
             Self::Rifle | Self::Musket | Self::RifleCav | Self::RifleKing | Self::RifleDrag => {
                 Layers::new(1.28, 0.10, 0.24, 1.463, 0.775, 1.0)
             }
+            Self::Blockhouse => Layers::new(1.28, 0., 0.24, 1.463, 0., 0.),
             Self::Tower => Layers::new(1.28, 0.40, 0.30, 2.133, 0.575, 0.4),
             Self::Cannon => Layers::new(1.28, 0.40, 0.30, 2.133, 0.575, 0.7),
             Self::Mortar => Layers::new(0.64, 0.40, 0.30, 1.28, 0.20, 0.6),
@@ -164,7 +166,7 @@ pub struct Emission {
 }
 
 pub fn snapshot(w: &sim::World) -> Vec<Emission> {
-    if w.projectile_impacts.is_empty() {
+    if w.projectile_impacts.is_empty() && w.blockhouse_shots.is_empty() {
         return Vec::new();
     }
     // Направление графического облака по живому носителю в той же точке.
@@ -172,66 +174,74 @@ pub fn snapshot(w: &sim::World) -> Vec<Emission> {
     // Независимый поиск для каждого эмиттера был бы квадратичным на залпе.
     let mut headings = None;
     let mut arrow_sources = std::collections::HashSet::new();
-    w.projectile_impacts
-        .iter()
-        .filter_map(|event| {
-            let sid = w.weapons.get(event.weapon as usize)?.sid.as_str();
-            let kind = if matches!(sid, "STRELA" | "OSTRELA") {
-                // Each impact identifies its historical parent, even if the slot
-                // has already been reused or the projectile was never visible.
-                if event
-                    .source
-                    .is_some_and(|source| !arrow_sources.insert(source))
-                {
-                    return None;
-                }
-                if event.media == sim::class::EXPLMEDIA_WATER {
-                    Kind::WaterArrowImpact
-                } else if sid == "OSTRELA" {
-                    Kind::FireArrowImpact
-                } else {
-                    Kind::ArrowImpact
-                }
+    let ports = w.blockhouse_shots.iter().map(|shot| {
+        let origin = Vec2::new(shot.start.x.to_num(), shot.start.y.to_num());
+        let delta = shot.dest - shot.start;
+        Emission {
+            kind: Kind::Blockhouse,
+            origin,
+            heading: Vec2::new(delta.x.to_num(), delta.y.to_num()).normalize_or_zero(),
+            muzzle: Some(Vec3::new(origin.x, shot.height.to_num(), origin.y)),
+            cannon_slot: None,
+        }
+    });
+    let impacts = w.projectile_impacts.iter().filter_map(|event| {
+        let sid = w.weapons.get(event.weapon as usize)?.sid.as_str();
+        let kind = if matches!(sid, "STRELA" | "OSTRELA") {
+            // Each impact identifies its historical parent, even if the slot
+            // has already been reused or the projectile was never visible.
+            if event
+                .source
+                .is_some_and(|source| !arrow_sources.insert(source))
+            {
+                return None;
+            }
+            if event.media == sim::class::EXPLMEDIA_WATER {
+                Kind::WaterArrowImpact
+            } else if sid == "OSTRELA" {
+                Kind::FireArrowImpact
             } else {
-                Kind::from_sid(sid)?
-            };
-            let origin = Vec2::new(event.at.x.to_num(), event.at.y.to_num());
-            let heading = if kind.layers().forward != 0.0 {
-                *headings
-                    .get_or_insert_with(|| {
-                        let mut dirs = std::collections::HashMap::new();
-                        for p in w
-                            .projectiles
-                            .iter()
-                            .filter(|p| p.alive && p.dest != p.start)
-                        {
-                            let d = p.dest - p.start;
-                            dirs.insert(
-                                (p.start.x, p.start.y),
-                                Vec2::new(d.x.to_num(), d.y.to_num()).normalize_or_zero(),
-                            );
-                        }
-                        dirs
-                    })
-                    .get(&(event.at.x, event.at.y))
-                    .unwrap_or(&Vec2::ZERO)
-            } else {
-                Vec2::ZERO
-            };
-            Some(Emission {
-                kind,
-                origin,
-                heading,
-                muzzle: None,
-                cannon_slot: match w.weapons.get(event.weapon as usize)?.sid.as_str() {
-                    "SHOTCANNON" => Some(0),
-                    "SHOTCANNISTER" => Some(1),
-                    _ => None,
-                },
-            })
+                Kind::ArrowImpact
+            }
+        } else {
+            Kind::from_sid(sid)?
+        };
+        let origin = Vec2::new(event.at.x.to_num(), event.at.y.to_num());
+        let heading = if kind.layers().forward != 0.0 {
+            *headings
+                .get_or_insert_with(|| {
+                    let mut dirs = std::collections::HashMap::new();
+                    for p in w
+                        .projectiles
+                        .iter()
+                        .filter(|p| p.alive && p.dest != p.start)
+                    {
+                        let d = p.dest - p.start;
+                        dirs.insert(
+                            (p.start.x, p.start.y),
+                            Vec2::new(d.x.to_num(), d.y.to_num()).normalize_or_zero(),
+                        );
+                    }
+                    dirs
+                })
+                .get(&(event.at.x, event.at.y))
+                .unwrap_or(&Vec2::ZERO)
+        } else {
+            Vec2::ZERO
+        };
+        Some(Emission {
+            kind,
+            origin,
+            heading,
+            muzzle: None,
+            cannon_slot: match w.weapons.get(event.weapon as usize)?.sid.as_str() {
+                "SHOTCANNON" => Some(0),
+                "SHOTCANNISTER" => Some(1),
+                _ => None,
+            },
         })
-        .take(LIMIT)
-        .collect()
+    });
+    ports.chain(impacts).take(LIMIT).collect()
 }
 
 pub fn suppress_cannon_emissions(
@@ -286,16 +296,18 @@ struct Shot {
     smoke_shift: f32,
     upper_smoke: (f32, f32),
     upper_flash: (f32, f32),
+    frames: [Frame; 5],
 }
 
 impl Shot {
-    fn sample(kind: Kind, layers: &mut Layers, rolls: [f32; 7]) -> Option<Self> {
-        let [speed, size, stretch, smoke_speed, smoke_size, flash_speed, flash_size] = rolls;
+    fn sample(kind: Kind, layers: &mut Layers, rolls: [[f32; 8]; 5]) -> Option<Self> {
+        let [smoke, flash, sparks, upper_smoke, upper_flash] = rolls;
+        let [_, speed, size, stretch, ..] = smoke;
         let (fps, spread, ratio, variation, width) = match kind {
             Kind::Cannon | Kind::Tower => (100., 25., 120., 5., 1.1),
             Kind::Howitzer => (200., 25., 160., 5., 1.05),
             Kind::Mortar => (200., 25., 200., 5., 1.),
-            _ if kind.rifle() => (100., 20., 175., 25., 1.),
+            _ if kind.rifle() || kind == Kind::Blockhouse => (100., 20., 175., 25., 1.),
             _ => return None,
         };
         let size = 2. * size - 1.;
@@ -303,19 +315,62 @@ impl Shot {
         Some(Self {
             smoke_size: Vec2::new(256. * width, 128. * (1. + 0.05 * stretch))
                 / (ratio + (variation * size).round()),
-            smoke_shift: if kind.rifle() { -0.1 * size } else { 0. },
+            smoke_shift: if kind.rifle() || kind == Kind::Blockhouse {
+                0.1 * size
+            } else {
+                0.
+            },
             upper_smoke: (
-                64. / (100. + 50. * smoke_speed),
-                256. / (600. + (50. * smoke_size).round()),
+                64. / (100. + 50. * upper_smoke[1]),
+                256. / (600. + (50. * upper_smoke[2]).round()),
             ),
             upper_flash: (
-                1. / (4. + 50. * flash_speed),
-                128. / (800. + (50. * flash_size).round()),
+                1. / (4. + 50. * upper_flash[3]),
+                128. / (800. + (50. * upper_flash[4]).round()),
             ),
+            // U в локальной системе PFX направлена против выстрела.
+            // Для искр первый столбец уже у дула, поэтому U идёт по стволу.
+            frames: [
+                Frame {
+                    layer: ShotLayer::Smoke,
+                    index: 0,
+                    flip: [false, smoke[0] >= 0.5],
+                },
+                Frame {
+                    layer: ShotLayer::Flash,
+                    index: (3. * flash[0]).round() as u32,
+                    flip: [true, flash[1] >= 0.5],
+                },
+                Frame {
+                    layer: ShotLayer::Sparks,
+                    index: 12 * (3. * sparks[0]).round() as u32,
+                    flip: [false, sparks[1] >= 0.5],
+                },
+                Frame {
+                    layer: ShotLayer::UpperSmoke,
+                    index: 0,
+                    flip: [upper_smoke[0] >= 0.5, false],
+                },
+                Frame {
+                    layer: ShotLayer::UpperFlash,
+                    index: (3. * upper_flash[0]).round() as u32,
+                    flip: [upper_flash[1] >= 0.5, upper_flash[2] >= 0.5],
+                },
+            ],
         })
     }
 
     fn positions(self, event: Emission, base: Vec3, d: Vec3, up: Vec3) -> [Vec3; 5] {
+        if event.kind == Kind::Blockhouse {
+            let port = event.muzzle.unwrap_or(base);
+            return [
+                port + d * (0.6 + self.smoke_shift),
+                Vec3::ZERO,
+                port + d * 0.4,
+                Vec3::ZERO,
+                Vec3::ZERO,
+            ];
+        }
         let side = Vec3::new(-d.z, 0., d.x);
         if event.kind.rifle() {
             // Локальные оси клиента: (−X,Z,Y). Измеренное дуло заменяет
@@ -510,11 +565,16 @@ impl Timeline {
             // Случайная частота главного дыма, fx.tree:13–15,105–113,
             // 138–146,171–179,449–457. Источник случайности только клиентский.
             let mut rng = FxRng::new(seed);
-            let shot = Shot::sample(
-                event.kind,
-                &mut layers,
-                std::array::from_fn(|_| rng.next_f32()),
-            );
+            let mut rolls = [[0.; 8]; 5];
+            if event.kind.rifle() || event.kind == Kind::Blockhouse {
+                for layer in &mut rolls {
+                    *layer = std::array::from_fn(|_| rng.next_f32());
+                }
+            } else {
+                // У артиллерии сохраняем прежний порядок выборки дыма.
+                rolls[0][1..4].fill_with(|| rng.next_f32());
+            }
+            let shot = Shot::sample(event.kind, &mut layers, rolls);
             self.live.push_back(Emitter {
                 event,
                 age: 0.,
@@ -636,9 +696,66 @@ impl Emitter {
             Kind::NavalBlast | Kind::Grenade => [0.16, 0.13, 0.12],
             _ => [0.51, 0.50, 0.48],
         };
+        if let Some(shot) = self
+            .shot
+            .filter(|_| event.kind.rifle() || event.kind == Kind::Blockhouse)
+        {
+            let [smoke, flash, sparks, upper_smoke, upper_flash] =
+                shot.positions(event, base, d, up);
+            let axes = b.shot_axes(d);
+            // M4-shot-timing §4. Один прямоугольник на слой, размеры полные.
+            // Движение внутри спрайта, опорная точка неподвижна после выстрела.
+            let opacity = (1. - age / 1.5).max(0.).powf(1.5);
+            let [mut smoke_frame, flash_frame, mut spark_frame, mut upper_frame, lock_frame] =
+                shot.frames;
+            smoke_frame.index = ((age * 128. / l.life) as u32).min(127);
+            b.shot(smoke_frame, smoke, axes, shot.smoke_size, opacity);
+            if age < l.sparks {
+                spark_frame.index += ((age * 50.) as u32).min(11);
+                let size = Vec2::new(170., 128.) / 180.;
+                let center = if event.kind == Kind::Blockhouse {
+                    sparks
+                } else {
+                    // Начало первого штриха в 4 пикселях от края DDS.
+                    flash + axes.0 * (size.x - 2. * 4. / 180.)
+                };
+                b.shot(spark_frame, center, axes, size, 1.);
+            }
+            if event.kind == Kind::Blockhouse {
+                return;
+            }
+            // M4-shot-timing §6: отдаём искрам первый кадр, затем 100 мс
+            // огня. При пропуске кадров возраст остальных слоёв не меняется.
+            const FIRST_SPARK: f32 = 1. / 50.;
+            if (FIRST_SPARK..0.12).contains(&age) {
+                b.shot(
+                    flash_frame,
+                    flash + d * 0.10,
+                    axes,
+                    Vec2::new(256., 128.) / 350.,
+                    1.,
+                );
+            }
+            let (life, width) = shot.upper_flash;
+            if (FIRST_SPARK..FIRST_SPARK + life).contains(&age) {
+                b.shot(lock_frame, upper_flash, axes, Vec2::splat(width), 1.);
+            }
+            let (life, width) = shot.upper_smoke;
+            if age < life {
+                upper_frame.index = ((age * 64. / life) as u32).min(63);
+                b.shot(
+                    upper_frame,
+                    upper_smoke,
+                    b.shot_axes(Vec3::ZERO),
+                    Vec2::splat(width),
+                    0.8 * opacity,
+                );
+            }
+            return;
+        }
         // Три лопасти с общей фазой и разным сносом. Распад — по жизни
         // главного слоя. Первый кадр вспышки не зависит от частоты рендера.
-        let [smoke, flash, sparks, upper_smoke, upper_flash] = self.shot.map_or_else(
+        let [smoke, flash, sparks, _, _] = self.shot.map_or_else(
             || {
                 let p = base + up * l.height + d * l.forward;
                 [p + d * (l.span * 0.12), p, p, Vec3::ZERO, Vec3::ZERO]
@@ -666,35 +783,13 @@ impl Emitter {
         }
         if age < l.flash {
             let a = 1. - age / l.flash;
-            if event.kind.rifle() {
-                // source.pfx:105-178: 256x128 / PixelRatio 350.
-                b.glint_rect(flash, Vec2::new(256., 128.) / 350., a);
-            } else {
-                b.glint(flash, l.span * 0.62 * a + 0.12, a);
-            }
+            b.glint(flash, l.span * 0.62 * a + 0.12, a);
         }
         if age < l.sparks {
             let v = age / l.sparks;
             for offset in self.random.spark_offsets {
                 let dir = d + offset;
                 b.glint(sparks + dir * v * 0.7, 0.06, 1. - v);
-            }
-        }
-        if let Some(shot) = self.shot.filter(|_| event.kind.rifle()) {
-            let (life, width) = shot.upper_flash;
-            if age < life {
-                b.glint(upper_flash, width, 1. - age / life);
-            }
-            let (life, width) = shot.upper_smoke;
-            if age < life {
-                let phase = age / life;
-                b.puff(
-                    upper_smoke + Vec3::Y * (phase * 0.3),
-                    Vec2::splat(width),
-                    0.,
-                    tint,
-                    0.45 * (1. - phase),
-                );
             }
         }
         if matches!(event.kind, Kind::NavalBlast | Kind::Grenade) && t < 0.38 {
@@ -718,6 +813,7 @@ pub(crate) fn sync(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut ribbons: ResMut<Assets<RibbonMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    game_dir: Option<Res<crate::GameDirRes>>,
 ) {
     let now = game.world_time;
     for (entity, flash) in &flashes {
@@ -729,6 +825,11 @@ pub(crate) fn sync(
         return;
     };
     let dst = &mut res.particles;
+    if !dst.primed {
+        if let Some(dir) = game_dir.as_ref().and_then(|res| res.0.as_deref()) {
+            dst.load_shots(dir, &mut images);
+        }
+    }
     dst.trails.begin(&game.particles);
     #[cfg(all(test, feature = "frame-series"))]
     {
@@ -832,8 +933,7 @@ pub(crate) fn sync(
     for (i, p) in game.projs.curr.iter().enumerate() {
         if p.alive && (p.obj == ProjObject::Point || p.trail.is_some()) {
             if let Some(s) = game.projs.sample(i, game.alpha) {
-                let [x, h, z] = s.pos;
-                let at = Vec3::new(x, relief.y(x, z) + h, z);
+                let at = Vec3::from_array(s.pos);
                 let key = Source::Slot(i, p.generation);
                 if !visible(at) || !fow.shows_world(s.base_pos[0], s.base_pos[2]) {
                     dst.trails.hide(key);

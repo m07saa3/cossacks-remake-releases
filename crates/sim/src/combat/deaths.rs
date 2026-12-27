@@ -300,27 +300,24 @@ fn order_targets(order: Order, dead: Target) -> bool {
     order_target_of(order) == Some(dead)
 }
 
-/// Отсев юнита перед разбором очереди: `Some(есть приказ с целью-объектом)`
-/// вместе с ответом «хоть одна из этих целей — покойник».
+/// Отсев юнита перед разбором очереди и снятием STO (miscext.script:782–800).
 ///
 /// Раньше отсев был один — «есть приказ с целью-объектом», — и дальше очередь
 /// разбиралась ПО КАЖДОМУ покойнику тика: в бою это полный проход по всем
 /// юнитам, умноженный на число павших (кирпич N-P9). Теперь список павших
 /// отсортирован, и один проход по слотам отвечает на оба вопроса сразу.
 fn touches_dead(u: &crate::world::Unit, dead: &[Target]) -> bool {
-    let mut has_targeted = false;
+    if u.chase.is_some_and(|t| dead.binary_search(&t).is_ok()) {
+        return true;
+    }
     for j in 0..crate::orders::len(u) {
         if let Some(t) = order_target_of(crate::orders::slot(u, j)) {
-            has_targeted = true;
             if dead.binary_search(&t).is_ok() {
                 return true;
             }
         }
     }
-    // Гейт «есть приказ с целью-объектом» стои́т и над снятием `chase`: юнит
-    // без такого приказа прежним кодом не обрабатывался вовсе, и это
-    // наблюдаемо (его STO на покойника оставался).
-    has_targeted && u.chase.is_some_and(|t| dead.binary_search(&t).is_ok())
+    false
 }
 
 /// `_misc_FixArgLists` (`miscext.script:774-890`) — что делают те, чья цель
@@ -503,7 +500,17 @@ fn search_victim_near(
                 {
                     continue;
                 }
-                if !region_reachable(w, i, topo, my_region, is_melee, wrange, t.pos) {
+                if !region_reachable(w, i, topo, my_region, is_melee, wrange, t.pos)
+                    || !super::acquire::open_candidate(
+                        w,
+                        i,
+                        Target::Unit(UnitId {
+                            index: j,
+                            generation: t.generation,
+                        }),
+                        t.pos,
+                    )
+                {
                     continue;
                 }
                 if best.is_none_or(|b| (d2, j) < b) {

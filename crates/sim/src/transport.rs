@@ -441,7 +441,7 @@ fn corridor_points(w: &World, ferry: UnitId) -> Vec<V2> {
 /// Порядок обхода — по возрастанию индекса (детерминизм). Стои́т рядом с
 /// фазой шахт: у оригинала всё это — ветки того же диспетчера приказов
 /// (`_misc_DoProgressOrders`) и тик самого объекта.
-pub(crate) fn run(w: &mut World) {
+pub(crate) fn run(w: &mut World, rejected_builders: &[usize]) {
     let dt = Fx::ONE / Fx::from_num(crate::TICK_RATE);
 
     // 1. Паромы: `exitDelay` (nothing.inc:167-168), отложенный `SetRallyPoint`
@@ -479,7 +479,9 @@ pub(crate) fn run(w: &mut World) {
                 target,
                 goal,
                 index,
-            } => board_step(w, i, target, goal, index, dt),
+            } if rejected_builders.binary_search(&i).is_err() => {
+                board_step(w, i, target, goal, index, dt)
+            }
             Order::LeaveTransport { ferry, index } => leave_step(w, i, ferry, index, dt),
             _ => {}
         }

@@ -57,7 +57,7 @@ fn near_goal_radius() -> Fx {
 /// текстуре», а другая местность.
 pub(crate) const FREE_SEARCH_R: i32 = 16;
 
-pub(crate) fn run(w: &mut World) {
+pub(crate) fn run(w: &mut World) -> Vec<usize> {
     let dt = Fx::ONE / Fx::from_num(crate::TICK_RATE);
     // Забираем derived-структуры из Scratch — паттерн против borrow-конфликтов.
     let grid = std::mem::take(&mut w.scratch.grid);
@@ -71,15 +71,16 @@ pub(crate) fn run(w: &mut World) {
     flow_water.begin_tick();
 
     unstick_pass(w);
-    retarget_pass(w);
+    let rejected = retarget_pass(w);
     stop_unreachable_pass(w);
-    main_pass(w, &grid, &mut flow, &mut flow_water, dt);
-    separation_pass(w, &grid, dt);
+    main_pass(w, &grid, &mut flow, &mut flow_water, dt, &rejected);
+    separation_pass(w, &grid, dt, &rejected);
     stand_pass(w);
 
     w.scratch.grid = grid;
     w.scratch.flow = flow;
     w.scratch.flow_water = flow_water;
+    rejected
 }
 
 /// Способ передвижения юнита — по его классу ([`UnitClass::locomotion`]).
@@ -156,7 +157,10 @@ fn unstick_pass(w: &mut World) {
 ///
 /// Для работы, охраны, обстрела и входа проверяем конец пути отдельно
 /// от точки действия в [`approach`].
-fn retarget_pass(w: &mut World) {
+fn retarget_pass(w: &mut World) -> Vec<usize> {
+    // Индексы в порядке обхода. После отказа по стройке следующий приказ
+    // уже в голове, но исполнить его можно лишь со следующего прохода.
+    let mut rejected = Vec::new();
     for i in 0..w.units.len() {
         if !w.units[i].is_playable() {
             continue;
@@ -178,7 +182,8 @@ fn retarget_pass(w: &mut World) {
                 }
             }
         }
-        match w.units[i].order {
+        let order = w.units[i].order;
+        match order {
             Order::Move {
                 goal,
                 arrived: false,
@@ -201,12 +206,13 @@ fn retarget_pass(w: &mut World) {
                     None => mark_arrived(&mut w.units[i].order),
                 }
             }
-            Order::Build { goal, .. } if w.map.blocked_at(goal) => {
-                crate::construction::retarget_build(w, i);
+            Order::Build { working: false, .. } if crate::construction::check_approach(w, i) => {
+                rejected.push(i);
             }
             _ => {}
         }
     }
+    rejected
 }
 
 /// `cProgressTestReach = 3` (`units/unit.inc/nothing.inc:537`) — период сверки
@@ -450,12 +456,19 @@ fn approach(
 
 /// Основной сдвиг: chase либо приказ Move (заражение → точное прибытие →
 /// прямая к доступному слоту → flow field).
-fn main_pass(w: &mut World, grid: &Grid, land: &mut FlowCache, water: &mut FlowCache, dt: Fx) {
+fn main_pass(
+    w: &mut World,
+    grid: &Grid,
+    land: &mut FlowCache,
+    water: &mut FlowCache,
+    dt: Fx,
+    rejected: &[usize],
+) {
     // Карта на протяжении прохода не меняется. На следующем тике (в том
     // числе после загрузки) проходимость снова читаем из актуальной карты.
     let mut march_blocks = Vec::new();
     for i in 0..w.units.len() {
-        if !w.units[i].is_playable() {
+        if !w.units[i].is_playable() || rejected.binary_search(&i).is_ok() {
             continue;
         }
         if crate::combat::attack_clip_blocks_move(w, i) {
@@ -472,7 +485,7 @@ fn main_pass(w: &mut World, grid: &Grid, land: &mut FlowCache, water: &mut FlowC
             let u = &w.units[i];
             (u.pos, u.order, u.chase)
         };
-        let (step, range) = {
+        let (step, weapon) = {
             let (owner, class, slot) = {
                 let u = &w.units[i];
                 (u.owner, u.class, u.weapon_slot)
@@ -484,9 +497,10 @@ fn main_pass(w: &mut World, grid: &Grid, land: &mut FlowCache, water: &mut FlowC
             // на 40.5 (`weapon-slots.md` §4.5).
             (
                 crate::upgrade::speed_of(w, owner, class) * dt,
-                crate::upgrade::weapon_of(w, owner, class, slot).map_or(Fx::ONE, |wp| wp.range_max),
+                crate::upgrade::weapon_of(w, owner, class, slot),
             )
         };
+        let range = weapon.as_ref().map_or(Fx::ONE, |wp| wp.range_max);
 
         // Приоритет 0: стойка RUNAWAY — отход от ближайшего врага
         // (`_unit_DoRunAway`, unit.script:7184-7239). Пока враг в радиусе
@@ -516,12 +530,15 @@ fn main_pass(w: &mut World, grid: &Grid, land: &mut FlowCache, water: &mut FlowC
         // цели преследователь не шагает (при `range > 0` до него не доходит).
         if let Some(tid) = chase {
             if let Some(tpos) = w.target_pos(tid) {
-                let effective_range = crate::combat::effective_range(w, i, tpos, range);
+                let effective_range = weapon.as_ref().map_or(range, |wp| {
+                    crate::combat::effective_range(w, i, tid, tpos, wp)
+                });
                 let delta = tpos - pos;
                 if crate::combat::out_of_max_range(delta, effective_range) {
                     if loco == Locomotion::Ship {
                         step_unit(w, i, pos, delta.norm().scale(step.min(delta.len())));
                     } else if let Some(goal) = chase_destination(w, i, tid, tpos, range) {
+                        w.units[i].track_end = Some(goal);
                         let direction = if march_clear(&w.map, &mut march_blocks, pos, goal) {
                             RouteStep::Direction((goal - pos).norm())
                         } else {
@@ -537,6 +554,8 @@ fn main_pass(w: &mut World, grid: &Grid, land: &mut FlowCache, water: &mut FlowC
                     } else {
                         cancel_chase(w, i);
                     }
+                } else {
+                    w.units[i].track_end = None;
                 }
                 continue;
             }
@@ -673,7 +692,13 @@ fn main_pass(w: &mut World, grid: &Grid, land: &mut FlowCache, water: &mut FlowC
         };
         if arrived {
             w.units[i].track_end = None;
-            finish_move(w, i, dir);
+            // onendpointreached.inc:15–30,60–64: runaway не доворачивается
+            // и снимается даже при пустом хвосте.
+            if runaway {
+                crate::orders::finish(&mut w.units[i]);
+            } else {
+                finish_move(w, i, dir);
+            }
             continue;
         }
         let field_tile = Map::tile_of(field);
@@ -728,7 +753,7 @@ fn main_pass(w: &mut World, grid: &Grid, land: &mut FlowCache, water: &mut FlowC
             && !runaway
             && loco == Locomotion::Land
             && match w.units[i].squad {
-                Some(_) => !attack,
+                Some(_) => !attack || !w.is_bot(w.units[i].owner),
                 None => loose_slot && goal != field,
             };
         let d = if loco == Locomotion::Ship {
@@ -1034,7 +1059,7 @@ fn stand_pass(w: &mut World) {
     }
 }
 
-fn separation_pass(w: &mut World, grid: &Grid, dt: Fx) {
+fn separation_pass(w: &mut World, grid: &Grid, dt: Fx, rejected: &[usize]) {
     for i in 0..w.units.len() {
         let (pos, class_ix, playable, corridor, order, chase) = {
             let u = &w.units[i];
@@ -1066,12 +1091,12 @@ fn separation_pass(w: &mut World, grid: &Grid, dt: Fx) {
             continue;
         }
         let owner = w.units[i].owner;
-        if crate::combat::attack_clip_blocks_move(w, i) {
+        if rejected.binary_search(&i).is_ok() || crate::combat::attack_clip_blocks_move(w, i) {
             w.units[i].walking = false;
             continue;
         }
-        let range = crate::upgrade::weapon_of(w, owner, class_ix as u16, w.units[i].weapon_slot)
-            .map_or(Fx::ONE, |wp| wp.range_max);
+        let weapon = crate::upgrade::weapon_of(w, owner, class_ix as u16, w.units[i].weapon_slot);
+        let range = weapon.as_ref().map_or(Fx::ONE, |wp| wp.range_max);
         // Орудие, идущее к точке обстрела, — такой же движущийся, как догоняющий
         // цель: пока не подошло на дальность ствола, оно шагает (main_pass выше).
         let approaching_point = match order {
@@ -1091,13 +1116,15 @@ fn separation_pass(w: &mut World, grid: &Grid, dt: Fx) {
             // охранников одной цели встанут в одну точку.
             || matches!(order, Order::Guard { moving: true, .. })
             || approaching_point;
-        let moving = match chase.and_then(|tid| w.target_pos(tid)) {
+        let moving = match chase.and_then(|tid| w.target_pos(tid).map(|pos| (tid, pos))) {
             // Погоня: движется, только пока цель дальше эффективной дальности
             // (та же величина, что останавливает стиринг в main_pass).
-            Some(tpos) => crate::combat::out_of_max_range(
-                tpos - pos,
-                crate::combat::effective_range(w, i, tpos, range),
-            ),
+            Some((tid, tpos)) => {
+                let rmax = weapon.as_ref().map_or(range, |wp| {
+                    crate::combat::effective_range(w, i, tid, tpos, wp)
+                });
+                crate::combat::out_of_max_range(tpos - pos, rmax)
+            }
             None => follows_order,
         };
         // `gc_statetag_move_walk` — «юнит идёт»: тот же предикат, по которому

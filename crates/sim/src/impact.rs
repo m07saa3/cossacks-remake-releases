@@ -40,14 +40,13 @@
 //! Теперь:
 //!
 //! * **высота снаряда** — парабола
-//!   ([`crate::weapon::WeaponType::height_at`]), выведенная из тех же `angle`
+//!   ([`crate::projectile::Projectile::height_at`]), выведенная из тех же `angle`
 //!   и `gravity`, из которых уже считалось время полёта: апогей `D·tanθ/4`
-//!   для `angle` и `g·T²/8` для `fly`. Отсчитывается ОТ ЗЕМЛИ ПОД СНАРЯДОМ:
-//!   допущение «ровной поверхности» (`projectiles.md` §5.1) действует и
-//!   здесь, поэтому уровень вылета равен уровню падения;
+//!   для `angle` и `g·T²/8` для `fly`. С M4-ridge-fire дуга проходит над
+//!   прямой между абсолютными высотами концов выстрела;
 //! * **высота тела** — `[miny, maxy]` его короба
 //!   ([`crate::building::BuildingClass::aabb_y`],
-//!   [`crate::ray::hull_height`]), тоже от земли;
+//!   [`crate::ray::hull_height`]), плюс высота поверхности под телом;
 //! * столкновение проверяется **со всеми телами на шаге тика**, а не только
 //!   с тем, под кем лежит точка взрыва: тело ПОПЕРЁК траектории пологий
 //!   выстрел останавливает (ядро `angle 10°` в стену), а крутая дуга
@@ -103,9 +102,9 @@ pub(crate) struct Step {
     /// `TProj.trg` после `_weapon_OnCollide` — та же, что была, если
     /// столкновения не случилось или тело не подошло.
     pub trg: Option<Target>,
-    /// Точка, в которую снаряд поставлен `Nothing` (`nothing.inc:112`), —
-    /// взрыв в этом же тике.
-    pub snap: Option<V2>,
+    /// Доля отрезка до точки, в которую снаряд поставлен Nothing
+    /// (nothing.inc:112). Сравнивается с долей контакта с землёй.
+    pub snap: Option<Fx>,
 }
 
 /// Тело, с которым снаряд может столкнуться на шаге тика: здание любого
@@ -131,10 +130,13 @@ impl Body {
     /// Короб тела как есть — по нему `Nothing` (`nothing.inc:56`) ищет ТОЧКУ
     /// пересечения: оригинал ставит снаряд ровно на поверхность меша
     /// (`:112`), а не на кромку раздутого габарита.
-    fn boxed(&self) -> ([Fx; 3], [Fx; 3]) {
+    fn boxed(&self, w: &World) -> ([Fx; 3], [Fx; 3]) {
+        let ground = w
+            .target_pos(self.target)
+            .map_or(Fx::ZERO, |pos| w.map.surface_height_at(pos));
         (
-            [self.min.x, self.min.y, self.y[0]],
-            [self.max.x, self.max.y, self.y[1]],
+            [self.min.x, self.min.y, self.y[0] + ground],
+            [self.max.x, self.max.y, self.y[1] + ground],
         )
     }
 
@@ -142,9 +144,9 @@ impl Body {
     /// (`initial.inc:12-13`) — по нему движок решает, что СТОЛКНОВЕНИЕ было
     /// (`_weapon_OnCollide`): он пересекает два короба, а мы ведём отрезок
     /// центра снаряда.
-    fn inflated(&self) -> ([Fx; 3], [Fx; 3]) {
+    fn inflated(&self, w: &World) -> ([Fx; 3], [Fx; 3]) {
         let h = projectile_half();
-        let (min, max) = self.boxed();
+        let (min, max) = self.boxed(w);
         (
             [min[0] - h, min[1] - h, min[2] - h],
             [max[0] + h, max[1] + h, max[2] + h],
@@ -228,7 +230,7 @@ fn nearest_body(w: &World, a: V2, b: V2, ya: Fx, yb: Fx) -> Option<Body> {
     );
     let mut best: Option<(Fx, Body)> = None;
     let mut consider = |body: Body, w: &World| {
-        let (bmin, bmax) = body.inflated();
+        let (bmin, bmax) = body.inflated(w);
         let (la, lb) = (body.local(w, a), body.local(w, b));
         let Some(t) = crate::ray::segment_box_entry([la.x, la.y, ya], [lb.x, lb.y, yb], bmin, bmax)
         else {
@@ -300,8 +302,8 @@ fn shooter_is_tower(w: &World, owner: Option<Target>) -> bool {
 }
 
 /// Шаг снаряда за тик из `(a, ya)` в `(b, yb)`: `a`/`b` — план
-/// ([`crate::projectile::tick_segment`]), `ya`/`yb` — высота над землёй
-/// ([`crate::weapon::WeaponType::height_at`]). См. док модуля.
+/// ([`crate::projectile::tick_segment`]), `ya`/`yb` — абсолютная высота
+/// ([`crate::projectile::Projectile::height_at`]). См. док модуля.
 pub(crate) fn step(w: &World, p: &Projectile, a: V2, b: V2, ya: Fx, yb: Fx) -> Step {
     let unchanged = Step {
         trg: p.target,
@@ -340,7 +342,7 @@ pub(crate) fn step(w: &World, p: &Projectile, a: V2, b: V2, ya: Fx, yb: Fx) -> S
     // Столкновение (`t`) и пересечение — разные короба и разные события:
     // движку хватает касания габаритов, чтобы назначить цель, а втыкание идёт
     // отдельным лучом и может случиться тактом позже.
-    let (bmin, bmax) = body.boxed();
+    let (bmin, bmax) = body.boxed(w);
     let (la, lb) = (body.local(w, a), body.local(w, b));
     let Some(t) = crate::ray::segment_box_entry([la.x, la.y, ya], [lb.x, lb.y, yb], bmin, bmax)
     else {
@@ -353,10 +355,7 @@ pub(crate) fn step(w: &World, p: &Projectile, a: V2, b: V2, ya: Fx, yb: Fx) -> S
     if dst >= hit_threshold() {
         return Step { trg, snap: None };
     }
-    Step {
-        trg,
-        snap: Some(a + d.scale(t)),
-    }
+    Step { trg, snap: Some(t) }
 }
 
 /// «Есть хоть одно столкнувшееся тело» —
@@ -381,7 +380,8 @@ pub(crate) fn step(w: &World, p: &Projectile, a: V2, b: V2, ya: Fx, yb: Fx) -> S
 /// в короб пока не разворачиваются: таблица габаритов по 187 породам — это
 /// отдельный извлекатель.
 pub(crate) fn any_body_at(w: &World, at: V2) -> bool {
-    if nearest_body(w, at, at, Fx::ZERO, Fx::ZERO).is_some() {
+    let ground = w.map.surface_height_at(at);
+    if nearest_body(w, at, at, ground, ground).is_some() {
         return true;
     }
     let reach = projectile_half() * 2;
@@ -500,6 +500,8 @@ mod tests {
             target: None,
             start,
             dest,
+            start_y: Fx::ZERO,
+            dest_y: Fx::ZERO,
             fuse: 0,
         }
     }
@@ -542,7 +544,7 @@ mod tests {
         let bpt = V2::new(min.x + Fx::ONE / 2, fx(20));
         let s = step(&w, &p, a, bpt, Fx::ZERO, Fx::ZERO);
         assert_eq!(s.trg, Some(Target::Building(b)));
-        assert_eq!(s.snap, Some(V2::new(min.x, fx(20))));
+        assert_eq!(s.snap, Some(Fx::ONE / 2));
         // Точка прицеливания ЗА зданием ничего не меняет: тело стои́т
         // поперёк траектории, и пологий выстрел втыкается в него (кирпич
         // N-K142; до него «пробой» смотрел только под точку взрыва).
@@ -553,7 +555,7 @@ mod tests {
         };
         let s = step(&w, &p2, a, bpt, Fx::ZERO, Fx::ZERO);
         assert_eq!(s.trg, Some(Target::Building(b)));
-        assert_eq!(s.snap, Some(V2::new(min.x, fx(20))));
+        assert_eq!(s.snap, Some(Fx::ONE / 2));
         // Стрела — без коллизии (`weapon.script:456-463`): `STRELA` по sid.
         w.weapons[1].sid = "STRELA".into();
         let s = step(&w, &p, a, bpt, Fx::ZERO, Fx::ZERO);
@@ -598,7 +600,7 @@ mod tests {
         // Вражеская стена — втыкается.
         w.buildings[wall.index as usize].owner = 1;
         let s = step(&w, &p, a, bpt, Fx::ZERO, Fx::ZERO);
-        assert_eq!(s.snap, Some(V2::new(min.x, fx(20))));
+        assert_eq!(s.snap, Some(Fx::ONE / 2));
         // Пушка (юнит) в свою стену — втыкается.
         w.buildings[wall.index as usize].owner = 0;
         let gun = w.spawn(0, scenario::CLASS_PIKEMAN, V2::new(fx(5), fx(20)));
@@ -610,7 +612,7 @@ mod tests {
             V2::new(fx(20), fx(20)),
         );
         let s = step(&w, &p, a, bpt, Fx::ZERO, Fx::ZERO);
-        assert_eq!(s.snap, Some(V2::new(min.x, fx(20))));
+        assert_eq!(s.snap, Some(Fx::ONE / 2));
     }
 
     /// `weapon.script:1250`: у оружия с `buseownerdamage` уже назначенная цель
@@ -646,7 +648,7 @@ mod tests {
         );
         p.target = Some(Target::Building(a_b));
         let s = step(&w, &p, a, bpt, Fx::ZERO, Fx::ZERO);
-        assert_eq!(s.snap, Some(V2::new(min.x, fx(20))));
+        assert_eq!(s.snap, Some(Fx::ONE / 2));
     }
 
     /// `nothing.inc:63`: вход дальше двух единиц от точки старта луча (тайл

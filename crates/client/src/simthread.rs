@@ -812,6 +812,8 @@ mod tests {
                 target: None,
                 start: V2::from_int(5, 20),
                 dest: V2::from_int(30, 20),
+                start_y: sim::Fx::ZERO,
+                dest_y: sim::Fx::ZERO,
                 fuse,
             });
             let mut interp = ProjInterp::new();

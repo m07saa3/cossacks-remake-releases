@@ -115,6 +115,8 @@ pub struct World {
     /// Разрывы за последний тик в порядке обработки. Слоты снарядов к
     /// концу тика уже могут быть освобождены и использованы повторно.
     pub projectile_impacts: Vec<crate::projectile::ProjectileImpact>,
+    /// Выпуски из бойниц за последний тик, в порядке обработки зданий.
+    pub blockhouse_shots: Vec<crate::building_combat::BlockhouseShot>,
     /// Кольцо отложенных точек урона `randomsimulate` (`gProjSimulatePoints`,
     /// classes.script:4369-4381; кирпич N-K96). ПОЛНОЦЕННОЕ состояние: точка
     /// бьёт через 6…13 тиков после взрыва родителя, значит без неё снапшот
@@ -392,6 +394,7 @@ impl World {
             units: Vec::new(),
             projectiles: Vec::new(),
             projectile_impacts: Vec::new(),
+            blockhouse_shots: Vec::new(),
             simulate_points: crate::projectile::SimulatePoints::default(),
             buildings: Vec::new(),
             ports: Vec::new(),
@@ -499,6 +502,7 @@ impl World {
     pub fn step_observed(&mut self, commands: &[Command], obs: &mut dyn FnMut(Phase)) {
         // Мгновенные разрывы возможны до фазы движения снарядов.
         self.projectile_impacts.clear();
+        self.blockhouse_shots.clear();
         // `gbool_gui_gatefinished := False` в конце кадра GUI
         // (doprogress.inc:1737): флаг живёт ровно один тик и гасится ДО того,
         // как апгрейд ворот может поставить его снова.
@@ -565,7 +569,7 @@ impl World {
         // Диспетчер приказов сразу после проверки воды (unit.inc/nothing.inc:585).
         crate::fishing::run(self);
         obs("naval");
-        movement::run(self);
+        let mut rejected_builders = movement::run(self);
         obs("movement");
         // Атака при столкновении (`_misc_Collided`, miscext.script:1237-1290,
         // кирпич N-R1-b): позиции и флаг `walking` уже осели, приказ атаки
@@ -586,18 +590,18 @@ impl World {
         obs("ruins");
         crate::capture::run(self);
         obs("capture");
-        economy::run(self);
+        economy::run(self, &rejected_builders);
         obs("economy");
         crate::field::run(self);
         obs("field");
-        construction::run(self);
+        construction::run(self, &mut rejected_builders);
         obs("construction");
         crate::mine::run(self);
         obs("mine");
         // Десант (кирпич N-K81b): таймеры парома, посадка, выгрузка по
         // аппарели. Те же ветки диспетчера, что у шахты (`gotomine,
         // gototransport :`, miscext.script:361), поэтому стои́т вплотную к ней.
-        crate::transport::run(self);
+        crate::transport::run(self, &rejected_builders);
         obs("transport");
         crate::upgrade::run(self);
         obs("upgrade");

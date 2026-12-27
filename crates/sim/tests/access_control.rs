@@ -46,6 +46,7 @@ fn unit_class(sid: &str, build_ticks: u32, price: [i64; NUM_RESOURCES]) -> UnitC
         bturnoff: false,
         score: 0,
         weapons: Vec::new(),
+        search_min: None,
         vision: 0,
         consume: [0; NUM_RESOURCES],
         nohungry: false,

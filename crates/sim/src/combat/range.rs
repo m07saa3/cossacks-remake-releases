@@ -44,25 +44,58 @@ pub(crate) fn height_range_bonus(shooter_h: Fx, target_h: Fx, artillery: bool) -
 /// end
 /// ```
 ///
-/// Порог смотрит на радиус ДО прибавки, поэтому рукопашник (кольцо
-/// `minattackradius…+0.375`) бонуса не получает, а стрелок получает.
-pub(crate) fn search_height_bonus(height: Fx, search: Fx) -> Fx {
-    if search <= melee_radius() {
+/// На марше полный поиск проверяет нижний радиус, короткий — верхний
+/// (unit.script:5462–5474,7259–7273). Оба берутся до прибавки.
+pub(crate) fn search_height_bonus(height: Fx, radius: Fx) -> Fx {
+    if radius <= melee_radius() {
         return Fx::ZERO;
     }
     height.max(Fx::ZERO) * 2
 }
 
-/// Эффективная дальность оружия с поправкой на высоту. Рукопашке прибавки
-/// нет никогда (unit.script:8014-8021).
-pub(crate) fn effective_range(w: &World, shooter: usize, target_pos: V2, range_max: Fx) -> Fx {
-    if range_max <= melee_radius() {
-        return range_max;
+/// Окно огня выбранного ствола по объекту (unit.script:8011–8035).
+/// В отличие от поиска на границе 0,25 с штраф уже снят.
+pub(crate) fn effective_range(
+    w: &World,
+    shooter: usize,
+    target: Target,
+    target_pos: V2,
+    weapon: &crate::class::WeaponClass,
+) -> Fx {
+    let u = &w.units[shooter];
+    let class = w.class_of(u);
+    let mut range = weapon.range_max;
+    if range > melee_radius() {
+        if !class.is_water()
+            && u.stand_ticks < STAND_FULL
+            && weapon.kind != crate::class::KIND_CANNISTER
+            && !(class.usage == 18 && w.is_bot(u.owner))
+        // supermortar, unit.script:8017
+        {
+            let penalty = max_radius_disp() * u.uniqrnd;
+            range -= if class.is_artillery() {
+                penalty / 2
+            } else {
+                penalty
+            };
+        }
+        range += height_range_bonus(
+            w.map.height_at(u.pos),
+            w.map.height_at(target_pos),
+            class.is_artillery(),
+        );
     }
-    let artillery = w.classes[w.units[shooter].class as usize].is_artillery();
-    let py = w.map.height_at(w.units[shooter].pos);
-    let ty = w.map.height_at(target_pos);
-    range_max + height_range_bonus(py, ty, artillery)
+    if !class.is_water() && !u.walking && u.stand_ticks >= STAND_FULL {
+        range += weapon.idle_bonus;
+    }
+    if let Target::Building(id) = target {
+        if w.building(id).is_some_and(|b| {
+            w.building_classes[b.class as usize].usage == crate::building::USAGE_WEAKWALL
+        }) {
+            range += Fx::from_num(36) / 100; // unit.script:8030–8031
+        }
+    }
+    range.max(Fx::ZERO)
 }
 
 /// **Единственный** предикат «цель ДАЛЬШЕ оружия» — `bDistanceFar`
@@ -226,7 +259,11 @@ pub(super) fn region_reachable(
     if is_melee {
         return false;
     }
-    let r = effective_range(w, i, tpos, wrange);
+    // У региона своя проверка (unit.script:4889), без бонуса idle.
+    let u = &w.units[i];
+    let r = wrange - max_radius_disp() * u.uniqrnd
+        + ((w.map.height_at(u.pos) - w.map.height_at(tpos)) * 2).max(Fx::ZERO);
+    let r = r.max(Fx::ZERO);
     (tpos - w.units[i].pos).len_sq() <= r * r
 }
 
@@ -393,28 +430,34 @@ mod tests {
             }
         }
         let mut w = World::new(1, map, scenario::m1_classes());
-        let range_of =
-            |w: &World, class: u16| w.classes[class as usize].weapon.as_ref().unwrap().range_max;
-        let pike = range_of(&w, scenario::CLASS_PIKEMAN);
-        let musket = range_of(&w, scenario::CLASS_MUSKETEER);
-        assert!(pike <= melee_radius(), "пика — рукопашное оружие");
-        assert!(musket > melee_radius(), "мушкет — дальнобойное");
+        let pike = w.classes[scenario::CLASS_PIKEMAN as usize]
+            .weapon
+            .clone()
+            .unwrap();
+        let musket = w.classes[scenario::CLASS_MUSKETEER as usize]
+            .weapon
+            .clone()
+            .unwrap();
+        assert!(pike.range_max <= melee_radius(), "пика — рукопашное оружие");
+        assert!(musket.range_max > melee_radius(), "мушкет — дальнобойное");
 
         // Оба стоят на плато (высота 2), цель — внизу (высота 0).
         let on_hill = V2::new(Fx::from_num(4), Fx::from_num(8));
         let below = V2::new(Fx::from_num(14), Fx::from_num(8));
         let p = w.spawn(0, scenario::CLASS_PIKEMAN, on_hill);
         let m = w.spawn(0, scenario::CLASS_MUSKETEER, on_hill);
+        let target = w.spawn(1, scenario::CLASS_PIKEMAN, below).into();
+        w.units[m.index as usize].uniqrnd = Fx::ZERO;
         assert_eq!(w.map.height_at(on_hill), Fx::from_num(2));
         assert_eq!(w.map.height_at(below), Fx::ZERO);
         assert_eq!(
-            effective_range(&w, p.index as usize, below, pike),
-            pike,
+            effective_range(&w, p.index as usize, target, below, &pike),
+            pike.range_max,
             "рукопашка прибавки не получает"
         );
         assert_eq!(
-            effective_range(&w, m.index as usize, below, musket),
-            musket + Fx::from_num(4),
+            effective_range(&w, m.index as usize, target, below, &musket),
+            musket.range_max + Fx::from_num(4),
             "мушкету прибавка (2-0)*2 = 4 тайла"
         );
     }

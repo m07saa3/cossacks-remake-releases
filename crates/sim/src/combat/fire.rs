@@ -110,9 +110,7 @@ pub(crate) fn attack(w: &mut World) {
         let Some(target_pos) = w.target_pos(tid) else {
             continue;
         };
-        // Дальность с поправкой на высоту: `dist > radiusmax + rbonus`
-        // (unit.script:8033). На ровной карте поправка нулевая.
-        let rmax = effective_range(w, i, target_pos, wp.range_max);
+        let rmax = effective_range(w, i, tid, target_pos, &wp);
         let my_pos = w.units[i].pos;
         let delta = target_pos - my_pos;
         let d2 = delta.len_sq();
@@ -171,6 +169,10 @@ pub(crate) fn attack(w: &mut World) {
         // ПОСЛЕ гейтов: у оригинала теги атаки взводятся в `else`-ветке
         // (`unit.script:8332-8336`), до которой отказавший не доходит.
         if enter_attack(w, i, slot, &wp) {
+            continue;
+        }
+        if crate::terrain_fire::unit_blocked(w, i, slot, &wp, target_pos, false) {
+            refuse_shot(w, i);
             continue;
         }
         apply_weapon_cost(w, i, &wp);
@@ -427,6 +429,11 @@ fn attack_point(w: &mut World, i: usize, point: V2) {
     // Замах перед первым залпом по точке — тот же вход в состояние `attackN`,
     // взводится только после проверки ресурса (unit.script:7683).
     if enter_attack(w, i, slot, &wp) {
+        return;
+    }
+    if crate::terrain_fire::unit_blocked(w, i, slot, &wp, point, true) {
+        crate::orders::finish(&mut w.units[i]);
+        refuse_shot(w, i);
         return;
     }
     // «Здание на линии» (`:7687-7690`): только для оружия со снарядом и только

@@ -374,7 +374,6 @@ fn flash_mesh(res: &mut ProjRes, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
 pub fn sync_projectiles(
     mut commands: Commands,
     game: Res<Game>,
-    relief: Res<crate::scene::ReliefRes>,
     fow: Res<crate::fow::FowRes>,
     game_dir: Res<GameDirRes>,
     mut res_proj: ResMut<ProjRes>,
@@ -412,7 +411,7 @@ pub fn sync_projectiles(
             }
             continue;
         };
-        let pos = world_position(&relief, s.pos);
+        let pos = Vec3::from_array(s.pos);
         let dir = Vec3::from_array(s.dir);
         // Стрела в тумане не видна: стреляют по нам из темноты, как в
         // оригинале (сам ВЫСТРЕЛ туман не отменяет — он на симуляцию не
@@ -724,20 +723,24 @@ mod tests {
                 target: None,
                 start: V2::from_int(5, 20),
                 dest: V2::from_int(30, 20),
+                start_y: sim::Fx::ZERO,
+                dest_y: sim::Fx::ZERO,
                 fuse: total - tick,
             }];
             let mut interp = ProjInterp::new();
             interp.resync(view(&w));
             w.projectiles[0].fuse -= 1;
             interp.push(view(&w), &[]);
-            let pos = world_position(&relief, interp.sample(0, alpha).unwrap().pos);
-            let a = wt.height_at(dist, tick).to_num::<f32>();
-            let b = wt.height_at(dist, tick + 1).to_num::<f32>();
+            let pos = Vec3::from_array(interp.sample(0, alpha).unwrap().pos);
+            let p = &w.projectiles[0];
+            let height = |t| {
+                p.height_at(&w.weapons, Fx::from_num(t) / Fx::from_num(total))
+                    .to_num::<f32>()
+            };
+            let a = height(tick);
+            let b = height(tick + 1);
             assert!((pos.x - 11.5).abs() < 1e-5 && pos.z == 20.0);
-            assert!(
-                (pos.y - ground - a - (b - a) * alpha).abs() < 1e-5,
-                "{pos:?}"
-            );
+            assert!((pos.y - a - (b - a) * alpha).abs() < 1e-5, "{pos:?}");
             assert_eq!(pos.y < top, weapon == W_NUCL2P, "{pos:?}");
         }
         assert_eq!(

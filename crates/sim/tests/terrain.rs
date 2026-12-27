@@ -123,6 +123,8 @@ fn shooter_on_a_plateau_keeps_target_further_away() {
     fn hold_distance(map: Map) -> Fx {
         let mut w = World::new(1, map, scenario::m1_classes());
         let shooter = w.spawn(0, CLASS_MUSKETEER, V2::new(fx(8, 1), fx(16, 1)));
+        // Зафиксировать личную поправку на ходу для замера только высоты.
+        w.units[shooter.index as usize].uniqrnd = Fx::ZERO;
         let runner = w.spawn(1, scenario::CLASS_DRUMMER, V2::new(fx(20, 1), fx(16, 1)));
         w.step(&[Command::Attack {
             units: vec![shooter],

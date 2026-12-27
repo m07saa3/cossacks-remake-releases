@@ -492,7 +492,7 @@ impl Occupancy {
 
 /// Фаза добычи после движения: выбор цели, удары, сдача.
 /// Порядок обхода — по возрастанию индекса юнита (детерминизм).
-pub(crate) fn run(w: &mut World) {
+pub(crate) fn run(w: &mut World, rejected_builders: &[usize]) {
     let mut occ = Occupancy::take(w);
     // Буфер кандидатов переиспользуется: поиск зовётся каждым добытчиком
     // каждый тик, и аллокация на вызов была бы заметна.
@@ -503,7 +503,8 @@ pub(crate) fn run(w: &mut World) {
     let gatherers = std::mem::take(&mut occ.gatherers);
     for &gi in &gatherers {
         let i = gi as usize;
-        if !w.units[i].alive {
+        // unit.script:9503–9512. Снятие стройки уже заняло проход приказа.
+        if !w.units[i].alive || rejected_builders.binary_search(&i).is_ok() {
             continue;
         }
         let Order::Gather {

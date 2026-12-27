@@ -86,6 +86,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
                 // что: цена клипа `trans{M}{N}` (N-K90) не читается.
                 swap_ticks: [0; 3],
                 range_min: Fx::ZERO,
+                idle_bonus: Fx::ZERO,
                 range_max: ratio(15, 8), // 100 px = 1.875
                 detect: ratio(105, 8),   // search 700 px = 13.125
                 // detectradiusmin = 0 (шестой аргумент SetObjBaseWeapon,
@@ -142,6 +143,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
             // Слот один — список слотов пуст, `slots()` отдаёт `weapon`
             // (см. [`crate::class::UnitClass::weapons`]).
             weapons: Vec::new(),
+            search_min: None,
             // `objprop.vision` = 1, обзор 24 тайлов (unit.script:636).
             vision: 1,
             consume: [0; NUM_RESOURCES],
@@ -185,6 +187,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
                 // что: цена клипа `trans{M}{N}` (N-K90) не читается.
                 swap_ticks: [0; 3],
                 range_min: ratio(15, 2), // 400 px = 7.5
+                idle_bonus: ratio(3, 5), // 32 px, unit.script:779
                 range_max: Fx::from_num(15),
                 detect: Fx::from_num(15),
                 // detectradiusmin = 0 (unit.script:774) — мушкетёр видит цель
@@ -255,6 +258,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
             // Слот один — список слотов пуст, `slots()` отдаёт `weapon`
             // (см. [`crate::class::UnitClass::weapons`]).
             weapons: Vec::new(),
+            search_min: None,
             // `objprop.vision` = 2, обзор 28 тайлов (unit.script:782).
             vision: 2,
             consume: [0; NUM_RESOURCES],
@@ -297,6 +301,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
                 // что: цена клипа `trans{M}{N}` (N-K90) не читается.
                 swap_ticks: [0; 3],
                 range_min: Fx::ZERO,
+                idle_bonus: Fx::ZERO,
                 range_max: ratio(39, 32), // 65 px = 1.21875
                 detect: ratio(75, 8),     // 500 px = 9.375
                 detect_min: Fx::ZERO,     // unit.script:1065
@@ -346,6 +351,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
             // Слот один — список слотов пуст, `slots()` отдаёт `weapon`
             // (см. [`crate::class::UnitClass::weapons`]).
             weapons: Vec::new(),
+            search_min: None,
             // `objprop.vision` = 2, обзор 28 тайлов (unit.script:1068).
             vision: 2,
             consume: [0; NUM_RESOURCES],
@@ -411,6 +417,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
             // Слот один — список слотов пуст, `slots()` отдаёт `weapon`
             // (см. [`crate::class::UnitClass::weapons`]).
             weapons: Vec::new(),
+            search_min: None,
             // `objprop.vision` = 6, обзор 44 тайлов (unit.script:1118).
             vision: 6,
             consume: [0; NUM_RESOURCES],
@@ -455,6 +462,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
                 // что: цена клипа `trans{M}{N}` (N-K90) не читается.
                 swap_ticks: [0; 3],
                 range_min: ratio(15, 2), // 400 px
+                idle_bonus: ratio(3, 5), // 32 px, unit.script:1002
                 range_max: Fx::from_num(15),
                 detect: Fx::from_num(15), // searchradius 800 px
                 // detectradiusmin = 0 (unit.script:999) — мёртвой зоны нет.
@@ -519,6 +527,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
             // Слот один — список слотов пуст, `slots()` отдаёт `weapon`
             // (см. [`crate::class::UnitClass::weapons`]).
             weapons: Vec::new(),
+            search_min: None,
             // `objprop.vision` = 2, обзор 28 тайлов (unit.script:1015).
             vision: 2,
             consume: [0; NUM_RESOURCES],
@@ -566,6 +575,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
                 swap_ticks: [0; 3],
                 // radiusmin 20 px < 3.5 тайла обнуляется движком.
                 range_min: Fx::ZERO,
+                idle_bonus: Fx::ZERO,
                 range_max: ratio(65 * 3, 160), // 65 px = 1.21875
                 detect: ratio(500 * 3, 160),   // searchradius 500 px = 9.375
                 detect_min: Fx::ZERO,
@@ -601,6 +611,7 @@ pub fn m1_classes() -> Vec<UnitClass> {
             // Слот один — список слотов пуст, `slots()` отдаёт `weapon`
             // (см. [`crate::class::UnitClass::weapons`]).
             weapons: Vec::new(),
+            search_min: None,
             // `objprop.vision` = 1, обзор 24 тайлов (unit.script:1426).
             vision: 1,
             // Рейтар — тяжёлая конница: в оригинале `consume[food] = 75`
@@ -660,6 +671,7 @@ pub fn m1_tower_class() -> BuildingClass {
         // что: цена клипа `trans{M}{N}` (N-K90) не читается.
         swap_ticks: [0; 3],
         range_min: ratio(550 * 3, 160),
+        idle_bonus: Fx::ZERO,
         range_max: ratio(1500 * 3, 160),
         detect: ratio(1400 * 3, 160),
         // detectradiusmin = 550 px = 10.3125 тайла (шестой аргумент

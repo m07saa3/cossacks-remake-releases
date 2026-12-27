@@ -54,6 +54,7 @@ fn unit_class(sid: &str, usage: i64, artind: i8) -> UnitClass {
         bturnoff: false,
         score: 0,
         weapons: Vec::new(),
+        search_min: None,
         vision: 0,
         consume: [0; sim::NUM_RESOURCES],
         nohungry: false,

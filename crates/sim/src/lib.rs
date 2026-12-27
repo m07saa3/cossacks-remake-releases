@@ -61,6 +61,7 @@ pub mod snapshot;
 pub mod squad;
 pub mod start;
 pub mod stats;
+mod terrain_fire;
 pub mod territory;
 pub mod topology;
 pub mod transport;

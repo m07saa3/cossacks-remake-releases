@@ -59,6 +59,7 @@ fn classes() -> Vec<UnitClass> {
             pause_ticks: 25,
             windup_ticks: 0,
             range_min: Fx::ZERO,
+            idle_bonus: Fx::ZERO,
             range_max: px(400),
             detect: px(400),
             detect_min: Fx::ZERO,
@@ -67,6 +68,7 @@ fn classes() -> Vec<UnitClass> {
             ..pike
         }),
         weapons: Vec::new(),
+        search_min: None,
         ..base
     });
     cs

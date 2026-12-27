@@ -84,8 +84,8 @@ const TICK_16: u16 = 16;
 pub const REPAIR_HP: i32 = 20;
 
 /// Насколько близко к точке строителя надо подойти, чтобы начать бить.
-/// `GetGameObjectEpsilonDistanceByHandle` (unit.script:9491) живёт в движке и
-/// числом нигде не задан; берём четверть тайла = половину клетки коллизий.
+/// `GetGameObjectEpsilonDistanceByHandle` (unit.script:9491) — четверть
+/// тайла для стандартного юнита (objects/ref/refunit.prop:178).
 /// Обычно не срабатывает вовсе: движение доводит юнита ТОЧНО в цель.
 fn reach_eps() -> Fx {
     Fx::ONE / 4
@@ -498,29 +498,12 @@ fn get_build_points(
     let aligned = b.aligned_pos(bc);
     let points: Vec<V2> = offsets.iter().map(|p| aligned + *p).collect();
 
-    // Точки, занятые уже строящими это здание (unit.script:9319-9333).
-    // Занятость считается ПО ТИПУ ПРИКАЗА (`:9322`): стройка мешает стройке,
-    // ремонт — ремонту, а между собой они не пересекаются.
+    // Таблица только этой выдачи (player.script:1137-1159). Снаружи точку
+    // занимает лишь action_build того же типа с точным STP (unit.script:9319-9333).
     let mut taken = vec![false; n_points];
-    let mut taken_goals = Vec::new();
-    for u in w.units.iter() {
-        if !u.alive {
-            continue;
-        }
-        if let Order::Build {
-            target: t,
-            point,
-            repair: r,
-            goal,
-            ..
-        } = u.order
-        {
-            if t == target && r == repair && (point as usize) < n_points {
-                taken[point as usize] = true;
-                taken_goals.push(goal);
-            }
-        }
-    }
+    let mut taken_goals: Vec<_> = working_goals(w, target)
+        .filter_map(|(goal, r)| (r == repair).then_some(goal))
+        .collect();
 
     // unit.script:9313 — регион именно мировой точки строителя.
     let mut topo = std::mem::take(&mut w.scratch.topology);
@@ -539,11 +522,6 @@ fn get_build_points(
         };
         gen.push((id.index, id.generation));
         if u.owner != owner || !w.classes[u.class as usize].is_peasant() {
-            continue;
-        }
-        // Уже строит это здание — приказ не переставляем (needOrder := false,
-        // player.script:1204).
-        if matches!(u.order, Order::Build { target: t, .. } if t == target) {
             continue;
         }
         // Один и тот же юнит в списке дважды не должен занять две точки
@@ -569,6 +547,26 @@ fn get_build_points(
             continue;
         };
         let pos = u.pos;
+        // Повторный щелчок сохраняет голову и хвост. При совпадении двух
+        // STP второй занимает первую свободную запись (player.script:1183-1204).
+        let existing = match u.order {
+            Order::Build {
+                target: t, goal, ..
+            } if t == target => reachable
+                .iter()
+                .position(|entry| entry.is_some_and(|(p, _)| within_builder_eps(p, goal)))
+                .map(|i| (i, goal)),
+            _ => None,
+        };
+        if let Some((i, goal)) = existing {
+            if !taken[i] {
+                taken[i] = true;
+            } else if let Some(free) = taken.iter_mut().find(|slot| !**slot) {
+                *free = true;
+            }
+            taken_goals.push(goal);
+            continue;
+        }
         // Ближайшая свободная точка, строгое `<` — первый индекс при равенстве
         // (unit.script:9355-9360).
         let mut best: Option<(Fx, usize)> = None;
@@ -601,8 +599,9 @@ fn get_build_points(
         taken[i] = true;
         let goal = reachable[i].unwrap().0;
         taken_goals.push(goal);
-        crate::orders::add(
-            &mut w.units[index as usize],
+        let unit = &mut w.units[index as usize];
+        if crate::orders::add(
+            unit,
             Order::Build {
                 target,
                 point: i as u16,
@@ -613,9 +612,10 @@ fn get_build_points(
             },
             clear,
             false,
-        );
-        w.units[index as usize].chase = None;
-        w.units[index as usize].stand_ground = false;
+        ) {
+            unit.chase = None;
+            unit.stand_ground = false;
+        }
     }
     w.scratch.topology = topo;
     leftover
@@ -642,15 +642,94 @@ fn builder_goal(
     Some((goal, region))
 }
 
+/// STO цели и действие build представлены активной головой с working=true.
+fn working_goals(w: &World, target: BuildingId) -> impl Iterator<Item = (V2, bool)> + '_ {
+    w.units.iter().filter_map(move |u| match u.order {
+        Order::Build {
+            target: t,
+            goal,
+            repair,
+            working: true,
+            ..
+        } if u.alive && t == target => Some((goal, repair)),
+        _ => None,
+    })
+}
+
+fn within_builder_eps(a: V2, b: V2) -> bool {
+    (a - b).len_sq() < reach_eps() * reach_eps()
+}
+
+/// На подходе и при одновременном приходе сравниваем STP действующих
+/// строителей без фильтра по типу приказа (unit.script:9484-9495).
+fn occupied_by_worker(w: &World, target: BuildingId, goal: V2) -> bool {
+    working_goals(w, target).any(|(other, _)| within_builder_eps(other, goal))
+}
+
+/// Готовую цель передаём обычному завершению, включая шахты и стены
+/// (unit.script:9416-9455). Уже работающий остаётся на своей точке.
+pub(crate) fn check_approach(w: &mut World, index: usize) -> bool {
+    let Order::Build {
+        target,
+        goal,
+        repair,
+        working: false,
+        ..
+    } = w.units[index].order
+    else {
+        return false;
+    };
+    let Some(b) = w.building(target) else {
+        return false;
+    };
+    !work_done(w, b, repair)
+        && (w.map.blocked_at(goal) || occupied_by_worker(w, target, goal))
+        && retarget_build(w, index)
+}
+
+fn work_done(w: &World, b: &crate::building::Building, repair: bool) -> bool {
+    if repair {
+        b.hp >= w.building_classes[b.class as usize].maxhp
+    } else {
+        b.built
+    }
+}
+
+/// unit.script:9436–9437,9453–9454,9503–9512, miscext.script:339–350.
+/// Завершение и отказ на подходе к стене передают один и тот же результат.
+/// Только при найденном сегменте выдаём приказ с очисткой очереди.
+fn finish_build(w: &mut World, index: usize, target: BuildingId, repair: bool) {
+    crate::orders::finish(&mut w.units[index]);
+    let wall = w
+        .building(target)
+        .is_some_and(|b| w.building_classes[b.class as usize].is_wall());
+    if wall {
+        let me = UnitId {
+            index: index as u32,
+            generation: w.units[index].generation,
+        };
+        if let Some(next) = crate::wall::next_for_work_for_builders(w, target, repair, &[me]) {
+            order_units(w, next, &[me], repair, true);
+        }
+    }
+}
+
 /// Перевыбор на свободную мировую точку (unit.script:9484-9519).
 /// Сохраняем хвост очереди: меняется STP текущего приказа.
-pub(crate) fn retarget_build(w: &mut World, index: usize) {
-    let Order::Build { target, repair, .. } = w.units[index].order else {
-        return;
+/// Возвращает true, если места не нашлось и голову сняли.
+fn retarget_build(w: &mut World, index: usize) -> bool {
+    let Order::Build {
+        target,
+        repair,
+        working: false,
+        ..
+    } = w.units[index].order
+    else {
+        return false;
     };
     let Some(b) = w.building(target) else {
         crate::orders::finish(&mut w.units[index]);
-        return;
+        return true;
     };
     let bc = &w.building_classes[b.class as usize];
     let aligned = b.aligned_pos(bc);
@@ -660,28 +739,7 @@ pub(crate) fn retarget_build(w: &mut World, index: usize) {
     let mut topo = std::mem::take(&mut w.scratch.topology);
     topo.ensure(&w.map);
     let region = topo.region_at(pos);
-    let occupied: Vec<_> = w
-        .units
-        .iter()
-        .enumerate()
-        .filter_map(|(i, u)| match u.order {
-            Order::Build {
-                target: t,
-                repair: r,
-                point,
-                goal,
-                working,
-                ..
-            } if i != index
-                && u.alive
-                && t == target
-                && (custom_wall && working || !custom_wall && r == repair) =>
-            {
-                Some((point, goal))
-            }
-            _ => None,
-        })
-        .collect();
+    let occupied: Vec<_> = working_goals(w, target).map(|(goal, _)| goal).collect();
     let mut best = None;
     for (i, p) in offsets.iter().enumerate() {
         let point = i as u16;
@@ -689,16 +747,8 @@ pub(crate) fn retarget_build(w: &mut World, index: usize) {
         let Some((goal, point_region)) = builder_goal(&w.map, &topo, world, custom_wall) else {
             continue;
         };
-        if Some(point_region) != region
-            || occupied.iter().any(|(p, g)| {
-                if custom_wall {
-                    // unit.script:8656-8669 — расстояние до цели действия build.
-                    (*g - world).len_sq() < reach_eps() * reach_eps()
-                } else {
-                    *p == point || *g == goal
-                }
-            })
-        {
+        // unit.script:8656-8669 — сравниваем фактические цели после проекции.
+        if Some(point_region) != region || occupied.iter().any(|g| within_builder_eps(*g, goal)) {
             continue;
         }
         let dist = (world - pos).len_sq();
@@ -716,8 +766,11 @@ pub(crate) fn retarget_build(w: &mut World, index: usize) {
             cooldown: 0,
             working: false,
         };
+        w.units[index].track_end = None;
+        false
     } else {
-        crate::orders::finish(&mut w.units[index]);
+        finish_build(w, index, target, repair);
+        true
     }
 }
 // ---- Фаза тика ----------------------------------------------------------
@@ -725,7 +778,10 @@ pub(crate) fn retarget_build(w: &mut World, index: usize) {
 /// Стройка: удары строителей, затем `_unit_ControlBuildProgress` по каждому
 /// недострою (units/building.inc/nothing.inc:293-307). Обход — по возрастанию
 /// индекса (детерминизм).
-pub(crate) fn run(w: &mut World) {
+pub(crate) fn run(w: &mut World, rejected: &mut Vec<usize>) {
+    // Движение уже собрало отсортированные индексы. Отказы при самом
+    // прибытии тоже нужно передать фазе посадки (miscext.script:339–350).
+    let approaching = rejected.len();
     for i in 0..w.units.len() {
         if !w.units[i].alive {
             continue;
@@ -741,6 +797,11 @@ pub(crate) fn run(w: &mut World) {
         else {
             continue;
         };
+        // unit.script:9503-9515 — после отказа на подходе новый приказ
+        // получит свой проход на следующем тике.
+        if rejected[..approaching].binary_search(&i).is_ok() {
+            continue;
+        }
         // Цель исчезла — приказ снимается (gc_result_trybuild_targetnotvalid,
         // unit.script:9406).
         let Some(b) = w.building(target) else {
@@ -748,15 +809,13 @@ pub(crate) fn run(w: &mut World) {
             continue;
         };
         let class = b.class;
-        let maxhp = w.building_classes[class as usize].maxhp;
         // Конец работы — две ветки `_unit_TryBuild` (unit.script:9416-9455):
         // приказ `build` кончается по `bbuilt` (:9416), приказ `repair` — по
         // `hp >= maxhp` (:9443). Всё остальное продолжает бить — в том числе
         // приказ `repair` на НЕДОСТРОЕ, который просто строит (§12.8 п.25).
         // Шахта — третья ветка: достроивший её крестьянин СРАЗУ идёт
         // внутрь работать (:9418-9423), см. ниже.
-        let done = if repair { b.hp >= maxhp } else { b.built };
-        if done {
+        if work_done(w, b, repair) {
             // Стена — особый случай: `_unit_TryBuild` возвращает
             // `gc_result_trybuild_buildwall` (unit.script:9436-9437 у стройки и
             // :9453-9454 у ремонта), и обработчик приказа сразу ищет следующий
@@ -766,7 +825,6 @@ pub(crate) fn run(w: &mut World) {
             // `repair-chain-damaged-segment` (описка `maxhp < hp`,
             // unit.script:9156, спека §12.5); цепочка стройки, как и в
             // оригинале, берёт только недострой (`wall::next_for_work`).
-            let wall = w.building_classes[class as usize].is_wall();
             let me = crate::world::UnitId {
                 index: i as u32,
                 generation: w.units[i].generation,
@@ -784,14 +842,7 @@ pub(crate) fn run(w: &mut World) {
                 crate::mine::order_go_inside(w, &[me], target, true);
                 continue;
             }
-            crate::orders::finish(&mut w.units[i]);
-            if wall {
-                if let Some(next) =
-                    crate::wall::next_for_work_for_builders(w, target, repair, &[me])
-                {
-                    order_units(w, next, &[me], repair, true);
-                }
-            }
+            finish_build(w, i, target, repair);
             continue;
         }
         let pos = w.units[i].pos;
@@ -800,10 +851,10 @@ pub(crate) fn run(w: &mut World) {
             if (goal - pos).len_sq() > eps * eps {
                 continue; // идём (движение отработало по goal)
             }
-            if w.map.blocked_at(pos) || w.units.iter().enumerate().any(|(j, u)| {
-                i != j && u.alive && matches!(u.order, Order::Build {target: t, goal: g, repair: r, working: true, ..} if t == target && r == repair && g == goal)
-            }) {
-                retarget_build(w, i);
+            if w.map.blocked_at(pos) || occupied_by_worker(w, target, goal) {
+                if retarget_build(w, i) {
+                    rejected.push(i);
+                }
                 continue;
             }
             // Пришёл: `action_build`, накопитель стартует с полного периода —
@@ -834,6 +885,9 @@ pub(crate) fn run(w: &mut World) {
         };
     }
 
+    if rejected.len() != approaching {
+        rejected.sort_unstable();
+    }
     for bi in 0..w.buildings.len() {
         if w.buildings[bi].alive && !w.buildings[bi].built {
             control_build_progress(w, bi);

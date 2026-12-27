@@ -379,11 +379,12 @@ pub(crate) fn post(w: &mut World) {
             disband(w, s);
             continue;
         }
-        // aggressive держится, пока хоть у кого-то есть цель.
+        // miscext.script:19–35: у движущегося отряда проверка агрессии
+        // может предшествовать первому приказу Attack на целый период.
         let any_chase = w.squads[s]
             .members(w)
             .any(|id| w.unit(id).is_some_and(|u| u.chase.is_some()));
-        if !any_chase {
+        if !any_chase && !w.squads[s].moving {
             w.squads[s].aggressive = false;
         }
         // Hold: стоим смирно, не в бою, никто не движется — и сама маска

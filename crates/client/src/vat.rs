@@ -77,6 +77,52 @@ pub fn to_world(p: [f32; 3], scale: [f32; 3]) -> [f32; 3] {
     to_bevy(scaled(p, scale))
 }
 
+/// M4-shot-timing §5. Только проверенные модели и стволы. У дип-вариантов
+/// имя класса может отличаться от имени реально загруженной геометрии.
+pub fn attach_musket(model: &importer::UnitModel, cycles: &mut crate::logic::anim::ClassCycles) {
+    let Some(mesh) = model.mesh_path.file_stem().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let slot = match mesh {
+        "musketeerspa" | "musketeeraus" | "strelet" | "dragoon" | "kingmusketeer"
+        | "dragoon18fra" | "dragoonpol" | "dragoon18" | "dragoon18net" | "dragoon18pie"
+        | "dragoon18dip" | "lightcavalry" | "lightcavalrydip" => 0,
+        "musketeer" | "musketeerpol" | "musketeernet" | "pandur" | "chasseur" | "highlander"
+        | "serdiuk" | "jannisary" | "musketeersco" | "gauduk" | "pandurhun" | "jagerpor"
+        | "jagerswi" | "musketeer18" | "musketeer18pru" | "musketeer18bav" | "musketeer18den"
+        | "musketeer18sax" | "grenadier" | "grenadierpru" | "grenadiersax" | "grenadierhun"
+        | "grenadierden" | "grenadierbav" => 1,
+        _ => return,
+    };
+    let name = if slot == 0 { "attack0" } else { "attack1" };
+    let Some(clip) = model.cycles.iter().find(|c| c.name == name) else {
+        return;
+    };
+    if clip.start > clip.end || clip.end as usize >= model.frames.len() {
+        return;
+    }
+    cycles.musket_clip = Some((
+        slot,
+        crate::logic::anim::CycleRange {
+            start: clip.start,
+            len: clip.end - clip.start + 1,
+        },
+    ));
+    cycles.muzzle_track = front_cap_track(model, clip.start as usize).or_else(|| {
+        // У этих шести мешей торец в кадре 99 представлен 1–2 вершинами.
+        let center = match (mesh, clip.start) {
+            ("musketeer18pru", 99) => [0.06726, 0.77246, -1.06445],
+            ("musketeer18bav", 99) => [0.09290, 0.79541, -1.02539],
+            ("musketeer18den", 99) => [0.09454, 0.77002, -1.02637],
+            ("musketeer18sax", 99) => [0.08386, 0.78247, -1.06934],
+            ("grenadierden", 99) => [0.09094, 0.77148, -1.02539],
+            ("grenadierbav", 99) => [0.08710, 0.79688, -1.05469],
+            _ => return None,
+        };
+        Some(vec![center; model.frames.len()])
+    });
+}
+
 /// Track a compact front cap on a validated weapon mesh. The vertex set is
 /// selected once in the firing pose, then follows the same vertices through
 /// every morph. Quantize like VAT so the anchor follows rendered positions.
@@ -245,6 +291,46 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             indices: vec![0, 1, 2],
             colors: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "требует установленную игру"]
+    fn installed_musket_caps_follow_the_actual_attack_slots() {
+        let dir = importer::find_game_dir(None).unwrap();
+        for (sid, slot, frame) in [
+            ("jannisary", 1, 99),
+            ("musketeer", 1, 99),
+            ("musketeeraus", 0, 32),
+            ("strelet", 0, 32),
+            ("dragoon", 0, 592),
+            ("grenadier", 1, 99),
+            ("musketeer18pru", 1, 99),
+        ] {
+            let model = importer::load_unit(&dir, sid).unwrap();
+            let (mut cycles, _) = crate::logic::anim::resolve_cycles(
+                sid,
+                &model.cycles,
+                model.frame_count() as u32,
+                model.fps,
+            );
+            attach_musket(&model, &mut cycles);
+            let (weapon, clip) = cycles
+                .musket_clip
+                .unwrap_or_else(|| panic!("{sid}: нет клипа"));
+            assert_eq!((weapon, clip.start), (slot, frame), "{sid}");
+            let track = cycles
+                .muzzle_track
+                .unwrap_or_else(|| panic!("{sid}: нет трека"));
+            let p = track[frame as usize];
+            println!("{sid}: slot={weapon} row={frame} tip={p:?}");
+            assert!(p[2] < -0.5 && p[1] > 0.5, "{sid}: {p:?}");
+            if sid == "jannisary" {
+                for (value, expected) in p.into_iter().zip([0.10724, 0.79578, -0.82996]) {
+                    assert!((value - expected).abs() < 0.001);
+                }
+                assert!((track[102][2] + 0.769).abs() < 0.01);
+            }
         }
     }
 

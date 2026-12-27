@@ -34,6 +34,7 @@ pub(crate) mod acquire;
 pub(crate) mod damage;
 pub(crate) mod deaths;
 pub(crate) mod fire;
+mod march;
 pub(crate) mod priest;
 pub(crate) mod range;
 mod ships;

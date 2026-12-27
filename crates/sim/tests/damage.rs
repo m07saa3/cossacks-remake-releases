@@ -51,6 +51,7 @@ fn fire_archer() -> UnitClass {
         windup_ticks: 0,
         swap_ticks: [0; 3],
         range_min: ratio(15, 2), // 400 px
+        idle_bonus: Fx::ZERO,
         range_max: ratio(600 * 3, 160),
         detect: Fx::from_num(15),
         detect_min: Fx::ZERO, // unit.script:1005 — шестой аргумент 0
@@ -193,6 +194,8 @@ fn arrow_flies_and_hits_only_on_arrival() {
     let mut w = World::new(1, Map::open(64, 64), classes);
     rich(&mut w); // дерево на стрелы (unit.script:1003)
     let archer = w.spawn(0, CLASS_ARCHER, tenths(100, 100));
+    // unit.script:8017–8022: при u=0 дальность на ходу ровно 15.
+    w.units[archer.index as usize].uniqrnd = Fx::ZERO;
     w.units[archer.index as usize].search_timer = 0;
     w.units[archer.index as usize].facing = V2::from_int(1, 0);
     let victim = w.spawn(1, CLASS_PIKEMAN, tenths(250, 100));
@@ -952,6 +955,7 @@ fn framegun_grenade_spawns_its_fragment_chain() {
         windup_ticks: 0,
         swap_ticks: [0; 3],
         range_min: Fx::ZERO,
+        idle_bonus: Fx::ZERO,
         range_max: Fx::from_num(15),
         detect: Fx::from_num(15),
         detect_min: Fx::ZERO,
@@ -1000,6 +1004,7 @@ fn organ_gun_canister_has_an_outer_ring() {
         windup_ticks: 0,
         swap_ticks: [0; 3],
         range_min: Fx::ZERO,
+        idle_bonus: Fx::ZERO,
         range_max: Fx::from_num(15),
         detect: Fx::from_num(15),
         detect_min: Fx::ZERO,
@@ -1045,6 +1050,7 @@ fn organ_gun_canister_has_an_outer_ring() {
 fn projectiles_survive_snapshot_and_change_the_hash() {
     let mut w = world();
     let archer = w.spawn(0, CLASS_ARCHER, tenths(100, 100));
+    w.units[archer.index as usize].uniqrnd = Fx::ZERO;
     w.units[archer.index as usize].search_timer = 0;
     w.units[archer.index as usize].facing = V2::from_int(1, 0);
     w.spawn(1, CLASS_PIKEMAN, tenths(250, 100));
@@ -1161,6 +1167,8 @@ fn buildings_never_take_headshots() {
         let wall = w.place_building(1, 0, tenths(200, 100)).unwrap();
         let hp0 = w.building(wall).unwrap().hp;
         let a = w.spawn(0, siege, tenths(100, 100));
+        // Во всей выборке проверяем урон по стене из окна огня.
+        w.units[a.index as usize].uniqrnd = Fx::ONE / 4;
         w.step(&[Command::Attack {
             units: vec![a],
             target: Target::Building(wall),

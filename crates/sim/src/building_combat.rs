@@ -14,6 +14,9 @@ use crate::class::mmask;
 use crate::fx::{Fx, V2};
 use crate::world::{Target, UnitId, World};
 
+mod blockhouse;
+pub use blockhouse::BlockhouseShot;
+
 /// `gc_BuildingSlowDeathHP` (dmscript.global:129) — порог, ниже которого
 /// здание догорает само.
 pub const SLOW_DEATH_HP: i32 = 1999;
@@ -81,7 +84,7 @@ pub(crate) fn run(w: &mut World) {
 ///
 /// Найденная цель принимается, только если `_unit_CanKill` (unit.script:7332):
 /// башня бьёт по телам, дереву, деревянной и каменной стене и зданиям
-/// (unit.script:2233), блокгауз — только по телам (unit.script:2551).
+/// (unit.script:2233), блокгауз — только по телам (unit.script:2548).
 ///
 /// **Ближняя граница окна поиска — `detectradiusmin`, а не `radiusmin`.**
 /// `_unit_GetWeaponToAttackIndex` рассматривает слот только при
@@ -108,15 +111,10 @@ fn acquire(
         return;
     }
     let class = w.buildings[i].class as usize;
-    let (search, kmask, detect_min) = {
-        let bc = &w.building_classes[class];
-        (
-            bc.search_radius,
-            bc.kmask,
-            bc.weapon.as_ref().map_or(Fx::ZERO, |wp| wp.detect_min),
-        )
-    };
-    if search <= Fx::ZERO || kmask == 0 || w.building_classes[class].weapon.is_none() {
+    let bc = &w.building_classes[class];
+    let Some(wp) = &bc.weapon else { return };
+    let (search, kmask, detect_min) = (bc.search_radius, bc.kmask, wp.detect_min);
+    if search <= Fx::ZERO || kmask == 0 {
         return;
     }
     let my_pos = w.buildings[i].pos();
@@ -133,15 +131,16 @@ fn acquire(
     // searchradius]. Цель, вошедшая в мёртвую зону, сбрасывается — иначе она
     // так же намертво заняла бы слот.
     if let Some(t) = w.buildings[i].chase {
-        let keep = w
-            .target_owner(t)
-            .zip(w.target_pos(t))
-            .is_some_and(|(owner, pos)| {
-                let d2 = (pos - my_pos).len_sq();
-                w.is_enemy(my_owner, owner)
-                    && d2 <= search * search
-                    && d2 >= detect_min * detect_min
-            });
+        let keep = w.target_playable(t)
+            && kmask & mmask(w.target_material(t)) != 0
+            && w.target_owner(t)
+                .zip(w.target_pos(t))
+                .is_some_and(|(owner, pos)| {
+                    let d2 = (pos - my_pos).len_sq();
+                    w.is_enemy(my_owner, owner)
+                        && d2 <= search * search
+                        && d2 >= detect_min * detect_min
+                });
         if keep {
             return;
         }
@@ -177,6 +176,12 @@ fn acquire(
     let (cx0, cy0, cx1, cy1) = sg.window(bcx, bcy, r1);
     let search_sq = search * search;
     let detect_min_sq = detect_min * detect_min;
+    let bc = &w.building_classes[class];
+    let direct = bc
+        .weapon
+        .as_ref()
+        .is_some_and(|wp| crate::terrain_fire::immediate(w, wp));
+    let visible = |pos| !direct || blockhouse::can_acquire(w, &bc.sid, my_pos, pos);
     let mut best: Option<(Fx, u32)> = None;
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
@@ -203,7 +208,7 @@ fn acquire(
                 if peace && !w.peace_cell_ok(my_owner, u.pos) {
                     continue;
                 }
-                if best.is_none_or(|prev| (d2, j as u32) < prev) {
+                if best.is_none_or(|prev| (d2, j as u32) < prev) && visible(u.pos) {
                     best = Some((d2, j as u32));
                 }
             }
@@ -213,7 +218,15 @@ fn acquire(
     {
         assert_eq!(
             best,
-            acquire_by_full_scan(w, my_owner, my_pos, kmask, search, detect_min, peace),
+            acquire_by_full_scan(
+                w,
+                my_owner,
+                my_pos,
+                kmask,
+                detect_min..=search,
+                peace,
+                visible
+            ),
             "выбор цели по решётке обязан совпасть с полным перебором юнитов"
         );
     }
@@ -235,9 +248,9 @@ fn acquire_by_full_scan(
     my_owner: u8,
     my_pos: V2,
     kmask: u32,
-    search: Fx,
-    detect_min: Fx,
+    range: std::ops::RangeInclusive<Fx>,
     peace: bool,
+    visible: impl Fn(V2) -> bool,
 ) -> Option<(Fx, u32)> {
     let mut best: Option<(Fx, u32)> = None;
     for j in 0..w.units.len() {
@@ -249,13 +262,13 @@ fn acquire_by_full_scan(
             continue;
         }
         let d2 = (u.pos - my_pos).len_sq();
-        if d2 > search * search || d2 < detect_min * detect_min {
+        if d2 > *range.end() * *range.end() || d2 < *range.start() * *range.start() {
             continue;
         }
         if peace && !w.peace_cell_ok(my_owner, u.pos) {
             continue;
         }
-        if best.is_none_or(|prev| (d2, j as u32) < prev) {
+        if best.is_none_or(|prev| (d2, j as u32) < prev) && visible(u.pos) {
             best = Some((d2, j as u32));
         }
     }
@@ -298,8 +311,8 @@ fn acquire_by_full_scan(
 /// воспроизводится — гейт обязан быть чистой функцией от `World`
 /// (`nr1f-friendly-fire.md` §5 п. 3).
 ///
-/// НЕ перенесено (долг, `ya2-damage.md` §7, `nk84-building-attack-point.md`
-/// §4): сектор обстрела `ShotPoints` (`bld/ontagstates.inc:388`, `:430`).
+/// Сектор обстрела ShotPoints блокгауза — на теге атаки
+/// (bld/ontagstates.inc:388,430), после оплаты.
 fn try_attack(w: &mut World, i: usize, sg: &mut crate::grid::ScanGrid, sg_ready: &mut bool) {
     // Что исполняем. Приказ обстрела точки старше автоприцела: пока он стоит,
     // `acquire` цель не ищет (`bld/nothing.inc:429`), а сам приказ гасит STO
@@ -335,24 +348,30 @@ fn try_attack(w: &mut World, i: usize, sg: &mut crate::grid::ScanGrid, sg_ready:
     };
     let my_pos = w.buildings[i].pos();
     let dist = (aim - my_pos).len();
-    // Ствол ПОД ТОЧКУ выбирает отдельная функция оригинала
-    // (`_unit_GetWeaponToAttackIndexByPoint`, unit.script:8474): у неё СВОЙ
-    // бонус высоты — `(py − dstHeight)*2`, БЕЗ клипа нулём (:6339) — и своё
-    // окно детекта (:6353). Слот у здания один, поэтому ответ здесь ровно
-    // «слот годен» либо «ствола нет вовсе» (`weapon = -1`, :6368 ⇒ res := 2 и
-    // снятие приказа). Ветка по ЦЕЛИ идёт через `_unit_GetWeaponToAttackIndex`
-    // (:8471), и её окно детекта у нас проверяет `acquire`.
-    if target.is_none() {
-        let bonus = (w.map.height_at(my_pos) - w.map.height_at(aim)) * 2;
-        if crate::class::select_weapon_by_point(std::slice::from_ref(&wp), dist, bonus).is_none() {
-            drop_attack_order(w, i);
-            return;
-        }
+    // Выбор по объекту и точке проверяет окно детекта с подписанным
+    // бонусом (py − ty)*2, unit.script:6327–6357,6376–6417,8471–8474.
+    let height_delta = w.map.surface_height_at(my_pos) - w.map.surface_height_at(aim);
+    let slots = std::slice::from_ref(&wp);
+    let selected = if let Some(t) = target {
+        crate::class::select_weapon(
+            slots,
+            mmask(w.target_material(t)),
+            w.building_classes[class].kmask,
+            dist,
+            height_delta * 2,
+            true,
+        )
+    } else {
+        crate::class::select_weapon_by_point(slots, dist, height_delta * 2)
+    };
+    if selected.is_none() {
+        drop_attack_order(w, i);
+        return;
     }
     // bonusrng := (py-ty)*3 (unit.script:8497). Знак НЕ проверяется: цель выше
     // башни даёт ОТРИЦАТЕЛЬНЫЙ бонус — буквальность оригинала.
     let rbonus = if wp.range_max > crate::combat::melee_radius() {
-        (w.map.height_at(my_pos) - w.map.height_at(aim)) * 3
+        height_delta * 3
     } else {
         Fx::ZERO
     };
@@ -426,20 +445,42 @@ fn try_attack(w: &mut World, i: usize, sg: &mut crate::grid::ScanGrid, sg_ready:
             return;
         }
     }
+    let id = BuildingId {
+        index: i as u32,
+        generation: w.buildings[i].generation,
+    };
+    let shot = if crate::terrain_fire::immediate(w, &wp) {
+        blockhouse::prepare(w, id, aim, target.is_none())
+    } else {
+        blockhouse::Shot::Ordinary
+    };
+    if matches!(shot, blockhouse::Shot::Blocked) {
+        w.buildings[i].cooldown = OBSTACLE_TICKS;
+        drop_attack_order(w, i);
+        return;
+    }
     if pays && !w.try_pay_price(owner, wp.shot_cost) {
         return;
     }
-    let me = Target::Building(BuildingId {
-        index: i as u32,
-        generation: w.buildings[i].generation,
-    });
+    let me = Target::Building(id);
+    if matches!(shot, blockhouse::Shot::OutsideSector) {
+        // ontagstates.inc:401–414. Цена уже списана, пауза остаётся нулевой.
+        drop_attack_order(w, i);
+        return;
+    }
     match target {
         // Выстрел по цели (`bld/ontagstates.inc:398`).
         Some(t) => crate::combat::shoot(w, me, owner, &wp, my_pos, aim, t),
         // Выстрел по ТОЧКЕ: снаряд без цели, `_unit_DoProjectile(myHnd, 0,
         // False, …)` (`bld/ontagstates.inc:434`). Мгновенного урона в этой
         // ветке у оригинала нет вовсе — в отличие от ветки по цели (:393-397).
-        None => crate::combat::shoot_point(w, me, owner, &wp, my_pos, aim),
+        None if !matches!(shot, blockhouse::Shot::Ports(_)) => {
+            crate::combat::shoot_point(w, me, owner, &wp, my_pos, aim)
+        }
+        None => {}
+    }
+    if let blockhouse::Shot::Ports(mask) = shot {
+        blockhouse::emit(w, id, aim, target.is_none(), wp.dispersion, mask);
     }
     // `attpause := attpause*individual.attackrate` (unit.script:10760-10761):
     // индивидуальный `single_attpauseperc` башни — множитель ПАУЗЫ этого

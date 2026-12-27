@@ -362,9 +362,15 @@ fn auto_acquired_attack_order_chases_new_and_stationary_target_beyond_search_rad
     }
     assert_eq!(w.unit(a).unwrap().chase, Some(Target::Unit(b)));
     assert!(w.unit(a).unwrap().pos.x > x0);
-    // Удалённая цель пошла: без сохранённой координаты трека walking
-    // служит приближением изменения конца пути.
+    // unit.script:8094–8100: сравниваются конечные точки пути.
+    // Один walking при том же конце его не меняет.
     w.units[b.index as usize].walking = true;
+    w.step(&[]);
+    assert_eq!(w.unit(a).unwrap().chase, Some(Target::Unit(b)));
+    w.units[b.index as usize].pos.x += Fx::ONE / 8;
+    w.step(&[]);
+    assert_eq!(w.unit(a).unwrap().chase, Some(Target::Unit(b)));
+    w.units[b.index as usize].pos.x += Fx::ONE / 4;
     w.step(&[]);
     assert!(matches!(w.unit(a).unwrap().order, Order::Idle));
 }

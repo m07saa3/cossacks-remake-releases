@@ -73,6 +73,7 @@ fn world(defs: Vec<UpgradeDef>, buildings: Vec<BuildingClass>) -> World {
             bturnoff: false,
             score: 0,
             weapons: Vec::new(),
+            search_min: None,
             vision: 0,
             consume: [0; NUM_RESOURCES],
             nohungry: false,

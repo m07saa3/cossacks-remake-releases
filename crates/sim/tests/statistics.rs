@@ -42,6 +42,7 @@ fn unit(sid: &str, score: i64, price: [i64; NUM_RESOURCES]) -> UnitClass {
         bturnoff: false,
         score,
         weapons: Vec::new(),
+        search_min: None,
         vision: 0,
         consume: [0; NUM_RESOURCES],
         nohungry: false,

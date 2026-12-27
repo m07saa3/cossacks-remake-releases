@@ -3,11 +3,10 @@
 //!
 //! Для столкновений ядро проверяет отрезок между двумя тиками
 //! (`sim/src/projectile.rs:331–343`). В снимок кладём высоту конца
-//! отрезка над местной землёй из [`sim::weapon::WeaponType::height_at`]. Между
-//! тиками интерполируем координаты отрезка, а рельеф прибавляет рендер
-//! в полученной точке. Взрыватель картечи обрывает полёт в
-//! [`sim::Projectile::burst`], но высота считается для полной дистанции
-//! прицеливания. Для стрел и картечи остаётся смещение точки вылета.
+//! отрезка по абсолютной дуге [`sim::Projectile::height_at`]. Между тиками
+//! интерполируем концы отрезка. Для короткого взрывателя ядро ограничивает
+//! путь точкой [`sim::Projectile::burst`]. У стрел и пушек отдельно учитываем
+//! сдвиг отображаемого дула при первом показе.
 
 use sim::{Projectile, Propagation, World};
 use std::path::{Path, PathBuf};
@@ -23,10 +22,9 @@ use std::path::{Path, PathBuf};
 /// картечи. Наши 0.8 и [`MUZZLE_BUILDING`] — приближение до импорта объектных
 /// точек из `.osm`.
 const MUZZLE_UNIT: f32 = 0.8;
-/// Высота вылета у здания-стрелка (бойница башни). Тот же долг, что у
-/// [`MUZZLE_UNIT`]: у оригинала это объектная точка модели башни.
+#[cfg(test)]
 const MUZZLE_BUILDING: f32 = 2.0;
-/// Высота точки попадания: корпус цели, а не земля.
+#[cfg(test)]
 const IMPACT_H: f32 = 0.15;
 /// Срок жизни вспышки разрыва, сек (6 тиков — «несколько тиков» спеки задачи).
 pub const BURST_SECS: f32 = 0.3;
@@ -306,7 +304,7 @@ pub struct ProjectileView {
     pub burst: [f32; 2],
     /// Доля пути 0..1 ([`sim::Projectile::progress`]).
     pub progress: f32,
-    /// Высота над местной землёй в текущем тике.
+    /// Абсолютная высота в текущем тике.
     pub height: f32,
     /// Производная высоты по доле пути для наклона стрелы.
     pub slope: f32,
@@ -336,6 +334,7 @@ pub struct ArrowRelease {
     strike_seq: u16,
     root: Option<(f32, f32)>,
     local: [f32; 3],
+    start_y: f32,
     slope: f32,
     offset: Option<[f32; 3]>,
     cannon: Option<(u8, f32)>,
@@ -419,7 +418,7 @@ impl ProjectileView {
 /// Кадровая выборка снаряда для рендера.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjSample {
-    /// (x, высота над землёй, z) — сим (x, y) лежит на плоскости XZ.
+    /// (x, абсолютная высота, z) — сим (x, y) лежит на плоскости XZ.
     pub pos: [f32; 3],
     /// Uncorrected position for visibility checks.
     pub base_pos: [f32; 3],
@@ -496,60 +495,43 @@ fn build(w: &World, p: &Projectile) -> ProjectileView {
     let total = wt.flight_ticks(aim_dist);
     let burst = p.burst(&w.weapons);
     let flown = total.saturating_sub(p.fuse);
-    let lift = wt.height_at(aim_dist, flown).to_num::<f32>();
-    // Обычная дуга совпадает с проверкой стены, без добавки «от плеча»,
-    // иначе низкий выстрел рисуется выше стены, в которую попадает.
-    // Смещение модели нужно для стрел и короткой картечи у бойницы.
-    let (height, slope) = if wt.propagation == Propagation::Fly
-        && (!wt.collision_detection() || matches!(wt.life, sim::weapon::Life::Ticks(_)))
-    {
-        let muzzle = match p.owner {
-            Some(sim::Target::Building(_)) => MUZZLE_BUILDING,
-            _ => MUZZLE_UNIT,
-        };
-        let full = wt.full_flight_ticks(aim_dist);
-        let f = if full == 0 {
-            1.0
-        } else {
-            flown.min(full) as f32 / full as f32
-        };
-        let base = muzzle + (IMPACT_H - muzzle) * f;
-        let slope = if full == 0 || flown > full {
-            0.0
-        } else {
-            (IMPACT_H - muzzle + 4.0 * wt.apex(aim_dist).to_num::<f32>() * (1.0 - 2.0 * f))
-                * total as f32
-                / full as f32
-        };
-        (base + lift, slope)
+    let progress = p.progress(total);
+    let height = p.height_at(&w.weapons, progress).to_num::<f32>();
+    // Производная квадратичной дуги из трёх отсчётов по тому же пути.
+    // Нужна только для наклона стрел, в том числе на первом кадре.
+    let tangent = rotate_to_tangent(&wt.sid, wt.propagation);
+    let slope_at = |f: f32| {
+        let start = p.start_y.to_num::<f32>();
+        let end = p.height_at(&w.weapons, sim::Fx::ONE).to_num::<f32>();
+        let middle = p.height_at(&w.weapons, sim::Fx::ONE / 2).to_num::<f32>();
+        end - start + 4.0 * (middle - (start + end) * 0.5) * (1.0 - 2.0 * f)
+    };
+    let slope = if tangent {
+        slope_at(progress.to_num())
     } else {
-        (lift, 0.0)
+        0.0
     };
     // Вид снаряда — по `projbasename` ТИПА СНАРЯДА, а не по виду урона слота
     // стрелка: у башни вся цепочка `PPOINTTTOW` идёт как `KIND_CANNONBALL`, но
     // рисуются в ней разные вещи — ядро `projcannonball` и картечь-точка.
     let obj = proj_object(&wt.sid);
-    let mut release = if flown == 1 && rotate_to_tangent(&wt.sid, wt.propagation) {
+    let mut release = if flown == 1 && tangent {
         match p.owner {
             Some(sim::Target::Unit(owner)) => w
                 .units
                 .get(owner.index as usize)
                 .filter(|u| u.generation == owner.generation)
-                .map(|u| {
-                    let full = wt.full_flight_ticks(aim_dist).max(1);
-                    ArrowRelease {
-                        owner,
-                        class: u.class,
-                        facing: (u.facing.x.to_num(), u.facing.y.to_num()),
-                        strike_seq: u.strike_seq,
-                        root: None,
-                        local: arrow_anchor(&w.classes[u.class as usize].sid),
-                        slope: (IMPACT_H - MUZZLE_UNIT + 4.0 * wt.apex(aim_dist).to_num::<f32>())
-                            * total as f32
-                            / full as f32,
-                        offset: None,
-                        cannon: None,
-                    }
+                .map(|u| ArrowRelease {
+                    owner,
+                    class: u.class,
+                    facing: (u.facing.x.to_num(), u.facing.y.to_num()),
+                    strike_seq: u.strike_seq,
+                    root: None,
+                    local: arrow_anchor(&w.classes[u.class as usize].sid),
+                    start_y: p.start_y.to_num(),
+                    slope: slope_at(0.),
+                    offset: None,
+                    cannon: None,
                 }),
             _ => None,
         }
@@ -574,6 +556,7 @@ fn build(w: &World, p: &Projectile) -> ProjectileView {
                         strike_seq: u.strike_seq,
                         root: None,
                         local: [0., 0.5625, -0.4],
+                        start_y: p.start_y.to_num(),
                         slope: 0.,
                         offset: None,
                         cannon: Some((slot, p.progress(total).to_num())),
@@ -588,10 +571,10 @@ fn build(w: &World, p: &Projectile) -> ProjectileView {
         trail: trail_kind(&wt.sid),
         obj,
         shape: obj.fallback(),
-        tangent: rotate_to_tangent(&wt.sid, wt.propagation),
+        tangent,
         start: [p.start.x.to_num::<f32>(), p.start.y.to_num::<f32>()],
         burst: [burst.x.to_num::<f32>(), burst.y.to_num::<f32>()],
-        progress: p.progress(total).to_num::<f32>(),
+        progress: progress.to_num::<f32>(),
         height,
         slope,
         blast: wt.radius.to_num::<f32>(),
@@ -788,9 +771,7 @@ impl ProjInterp {
             let z = root.1 - sin * lx + cos * lz;
             r.offset = Some([
                 x - p.start[0],
-                ground(root.0, root.1) + ly
-                    - ground(x, z)
-                    - if r.cannon.is_some() { 0.0 } else { MUZZLE_UNIT },
+                ground(root.0, root.1) + ly - r.start_y,
                 z - p.start[1],
             ]);
         }
@@ -816,11 +797,7 @@ impl ProjInterp {
         if let Some(release) = c.release.filter(|_| std::ptr::eq(prev, c)) {
             let start = ProjectileView {
                 progress: 0.0,
-                height: if release.cannon.is_some() {
-                    0.0
-                } else {
-                    MUZZLE_UNIT
-                },
+                height: release.start_y,
                 slope: release.slope,
                 ..*c
             };
@@ -863,6 +840,11 @@ mod tests {
         let mut w = World::new(1, Map::open(64, 64), Vec::new());
         let wt = &w.weapons[weapon as usize];
         let fuse = wt.flight_ticks((dest - from).len());
+        let elevated = weapon == W_STRELA || weapon == W_PUSSTRELA;
+        let start_y = match owner {
+            Target::Building(_) => MUZZLE_BUILDING,
+            _ => MUZZLE_UNIT,
+        };
         w.projectiles.push(Projectile {
             generation: 0,
             alive: true,
@@ -874,6 +856,16 @@ mod tests {
             target: None,
             start: from,
             dest,
+            start_y: if elevated {
+                Fx::from_num(start_y)
+            } else {
+                Fx::ZERO
+            },
+            dest_y: if elevated {
+                Fx::from_num(IMPACT_H)
+            } else {
+                Fx::ZERO
+            },
             fuse,
         });
         w
@@ -957,6 +949,28 @@ mod tests {
     /// Наклон: на вылете вверх, на приходе вниз, в высшей точке — почти
     /// горизонтально.
     #[test]
+    fn projectile_y_uses_the_absolute_start_and_end_through_a_ridge() {
+        let mut world = world_with(
+            W_NUCL2P,
+            sim::class::KIND_CANNONBALL,
+            V2::from_int(5, 20),
+            V2::from_int(30, 20),
+        );
+        world.map.set_height(17, 20, Fx::from_num(14));
+        let p = &mut world.projectiles[0];
+        p.start_y = Fx::from_num(3);
+        p.dest_y = Fx::from_num(7);
+        assert_eq!(sample_at(&world, 0.).pos[1], 3.);
+        assert_eq!(sample_at(&world, 1.).pos[1], 7.);
+        let middle = sample_at(&world, 0.5).pos;
+        let expected = world.projectiles[0]
+            .height_at(&world.weapons, Fx::ONE / 2)
+            .to_num::<f32>();
+        assert!((middle[1] - expected).abs() < 0.01);
+        assert!(middle[1] < 8.);
+    }
+
+    #[test]
     fn tilt_follows_tangent() {
         let w = arrow_at(15);
         assert!(
@@ -990,11 +1004,12 @@ mod tests {
         // Взрыватель короче полёта до цели: дуга — обрывок начального подъёма.
         let wt = &w.weapons[W_PUSSTRELA as usize];
         let dist = Fx::from_num(10);
-        let full = wt.full_flight_ticks(dist);
         let fuse = w.projectiles[0].fuse;
-        assert!(fuse < full);
-        let base = MUZZLE_UNIT + (IMPACT_H - MUZZLE_UNIT) * fuse as f32 / full as f32;
-        assert!((end[1] - base - wt.height_at(dist, fuse).to_num::<f32>()).abs() < 1e-6);
+        assert!(fuse < wt.full_flight_ticks(dist));
+        let expected = w.projectiles[0]
+            .height_at(&w.weapons, Fx::ONE)
+            .to_num::<f32>();
+        assert!((end[1] - expected).abs() < 1e-6);
         assert!(sample_at(&w, 0.5).pos[1] > 0.02);
     }
 
@@ -1218,6 +1233,7 @@ mod tests {
                 strike_seq: 0,
                 root: None,
                 local: arrow_anchor("archer"),
+                start_y: MUZZLE_UNIT,
                 slope: 5.0,
                 offset: None,
                 cannon: None,
@@ -1238,9 +1254,7 @@ mod tests {
         let start = interp.sample(0, 0.).unwrap().pos;
         assert!((start[0] - born.start[0]).abs() < 1e-5);
         assert!((start[2] - born.start[1] + 0.4).abs() < 1e-5);
-        assert!(
-            (start[1] + start[0] + start[2] - born.start[0] - born.start[1] - 0.5625).abs() < 1e-5
-        );
+        assert!((start[1] - born.start[0] - born.start[1] - 0.5625).abs() < 1e-5);
         assert_eq!(interp.sample(0, 1.).unwrap().pos, expected);
         assert!(interp.take_births().is_empty());
         born.progress += 0.05;
@@ -1507,6 +1521,8 @@ mod tests {
             target: None,
             start: V2::from_int(0, 0),
             dest: V2::from_int(1, 1),
+            start_y: sim::Fx::ZERO,
+            dest_y: sim::Fx::ZERO,
             fuse: 0,
         });
         let snap = view(&w);

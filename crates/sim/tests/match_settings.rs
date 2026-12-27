@@ -23,6 +23,7 @@ fn class(sid: &str, price: [i64; NUM_RESOURCES], artind: i8, mercenary: bool) ->
         price,
         weapon: None,
         weapons: Vec::new(),
+        search_min: None,
         build_ticks: 0,
         cost_percent: COST_PERCENT_BASE,
         fishing: Default::default(),

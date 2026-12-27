@@ -47,11 +47,8 @@ pub struct ProjectileImpact {
 
 /// Снаряд в полёте — часть состояния мира (снапшот и state-hash).
 ///
-/// Траектории здесь нет намеренно: `TXThrowBehaviour` оригинала — нативное
-/// поведение движка, формулы в скриптах отсутствуют (`projectiles.md` §9.1).
-/// Мы храним начало, точку ПРИЦЕЛИВАНИЯ и остаток времени полёта; сама дуга —
-/// дело клиента. Геймплейно наблюдаемы ровно две вещи: КОГДА снаряд взорвётся
-/// и ГДЕ.
+/// Высоты концов фиксируются при выпуске. Дуга по модели WeaponType
+/// проверяется на каждом шаге и используется клиентом (M4-ridge-fire §4.2).
 ///
 /// **«Где» — это НЕ всегда `dest`.** Снаряд с конечным временем жизни
 /// (`Life::Ticks`, `time > 0` у оригинала, `weapon.script:984-985`)
@@ -92,6 +89,9 @@ pub struct Projectile {
     /// бесконечным временем жизни взорвётся именно здесь; снаряд с конечным
     /// (картечь) — раньше, см. док структуры и [`Projectile::burst`].
     pub dest: V2,
+    /// Абсолютные Y начала и конца полного пути, включая смещение дула.
+    pub start_y: Fx,
+    pub dest_y: Fx,
     /// Тиков до взрыва.
     pub fuse: u32,
 }
@@ -103,6 +103,33 @@ impl Projectile {
         catalog
             .get(self.weapon as usize)
             .map_or(self.dest, |wt| wt.burst_point(self.start, self.dest))
+    }
+
+    /// Высота над нулевой отметкой карты. progress — доля пути до burst,
+    /// в том числе при коротком взрывателе картечи.
+    pub fn height_at(&self, catalog: &[crate::weapon::WeaponType], progress: Fx) -> Fx {
+        self.arc(catalog, self.burst(catalog)).height(progress)
+    }
+
+    fn arc(&self, catalog: &[crate::weapon::WeaponType], burst: V2) -> crate::terrain_fire::Arc {
+        let dist = (self.dest - self.start).len();
+        let fraction = if burst == self.dest || dist == Fx::ZERO {
+            Fx::ONE
+        } else {
+            ((burst - self.start).len() / dist).min(Fx::ONE)
+        };
+        let full = crate::terrain_fire::Arc {
+            start: self.start_y,
+            end: self.dest_y,
+            apex: catalog
+                .get(self.weapon as usize)
+                .map_or(Fx::ZERO, |wt| wt.apex(dist)),
+        };
+        crate::terrain_fire::Arc {
+            start: full.start,
+            end: full.height(fraction),
+            apex: full.apex * fraction * fraction,
+        }
     }
 
     /// Доля пути 0..1 для интерполяции на клиенте: `1 - fuse/total`.
@@ -209,6 +236,25 @@ pub(crate) fn fire(
 /// быть — каталог редактируется руками.
 const MAX_SYNC_DEPTH: u32 = 4;
 
+/// Высоты ShotPoints в тайлах (game/var/objcustom.cfg:26139,26150,26161).
+/// weapon.script:508–520,525–535,1119–1129. Точку используют летящие
+/// потомки залпа, в том числе три первых снаряда картечи пушки.
+fn artillery_height(w: &World, owner: Target, weapon: u16) -> Option<Fx> {
+    let unit = w.unit(owner.unit()?)?;
+    match (w.class_of(unit).sid.as_str(), weapon) {
+        (
+            "cannon",
+            weapon::W_NUCL2P
+            | weapon::W_PUSSTRELAPUS
+            | weapon::W_PUSSTRELA1PUS
+            | weapon::W_PUSSTRELA2PUS,
+        ) => Some(Fx::lit("0.5625")),
+        ("howitzer", weapon::W_NUCL3M) => Some(Fx::lit("0.7125")),
+        ("mortar", weapon::W_NUCL3MONONEW | weapon::W_NUCL3MONO) => Some(Fx::lit("0.4375")),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch(
     w: &mut World,
@@ -292,6 +338,24 @@ fn launch(
     }
     let dest = if flying { dest } else { from };
     let fuse = wt.flight_ticks((dest - from).len());
+    let mut start_y = w.map.surface_height_at(from);
+    let mut dest_y = w.map.surface_height_at(dest);
+    // M4-ridge-fire §4.2, client/src/logic/projectiles.rs:23–30,503–527.
+    // Стрелы и короткая картечь летят от дула к точке над поверхностью.
+    let short_flight = wt.propagation == Propagation::Fly
+        && (matches!(weapon, crate::weapon::W_STRELA | crate::weapon::W_OSTRELA)
+            || matches!(wt.life, crate::weapon::Life::Ticks(_)));
+    if let Some(height) = artillery_height(w, owner, weapon) {
+        start_y += height;
+    } else if short_flight {
+        start_y += match owner {
+            Target::Unit(_) => Fx::lit("0.8"),
+            Target::Building(_) => Fx::from_num(2),
+        };
+    }
+    if short_flight {
+        dest_y += Fx::lit("0.15");
+    }
     insert(
         w,
         Projectile {
@@ -305,6 +369,8 @@ fn launch(
             target: trg,
             start: from,
             dest,
+            start_y,
+            dest_y,
             fuse,
         },
     );
@@ -347,21 +413,33 @@ pub(crate) fn run(w: &mut World) {
             // полёта шаг один, в момент взрыва.
             if flying || total == 0 {
                 let (a, b) = tick_segment(p, total, burst);
-                // Высота над землёй на концах шага. Дуга считается по ПОЛНОМУ
-                // полёту в точку прицеливания `dest`, а не в `burst`: картечь
-                // рвётся, не долетев, но летит она по дуге, ведущей в цель
-                // (`weapon.script:826-832`, [`weapon::WeaponType::height_at`]).
-                let aim = (p.dest - p.start).len();
-                let flown = total.saturating_sub(p.fuse);
-                let (ya, yb) = if total == 0 {
-                    (Fx::ZERO, Fx::ZERO)
+                let arc = p.arc(&w.weapons, burst);
+                let end = if total == 0 || p.fuse <= 1 {
+                    Fx::ONE
                 } else {
-                    (wt.height_at(aim, flown), wt.height_at(aim, flown + 1))
+                    Fx::ONE - Fx::from_num(p.fuse - 1) / Fx::from_num(total)
                 };
-                let st = crate::impact::step(w, p, a, b, ya, yb);
+                let start = if total == 0 {
+                    Fx::ZERO
+                } else {
+                    p.progress(total)
+                };
+                let span = end - start;
+                let segment = crate::terrain_fire::Arc {
+                    start: arc.height(start),
+                    end: arc.height(end),
+                    apex: arc.apex * span * span,
+                };
+                let st = crate::impact::step(w, p, a, b, segment.start, segment.end);
+                let ground = crate::terrain_fire::contact(&w.map, a, b, segment, true);
+                if let Some(t) = ground.filter(|&t| st.snap.is_none_or(|body| t < body)) {
+                    w.projectiles[i].target = None;
+                    exploded.push((i as u32, Some(a + (b - a).scale(t))));
+                    continue;
+                }
                 w.projectiles[i].target = st.trg;
-                if let Some(snap) = st.snap {
-                    exploded.push((i as u32, Some(snap)));
+                if let Some(t) = st.snap {
+                    exploded.push((i as u32, Some(a + (b - a).scale(t))));
                     continue;
                 }
             }
@@ -1573,6 +1651,187 @@ mod tests {
             assert!(n < 400, "снаряд не взорвался");
         }
         n
+    }
+
+    fn ridge_shot(weapon: u16, peak: i32, height: i32) -> World {
+        let mut w = World::new(7, Map::open(32, 32), scenario::m1_classes());
+        let from = V2::from_int(2, 5);
+        let aim = V2::from_int(14, 5);
+        let gun = w.spawn(0, scenario::CLASS_PIKEMAN, from);
+        let target = w.spawn(1, scenario::CLASS_PIKEMAN, aim);
+        w.units[target.index as usize].search_enemy = false;
+        w.map.set_height(peak, 5, Fx::from_num(height));
+        launch(
+            &mut w,
+            weapon,
+            Target::Unit(gun),
+            0,
+            100,
+            crate::class::KIND_CANNONBALL,
+            from,
+            aim,
+            Some(Target::Unit(target)),
+            0,
+        );
+        w
+    }
+
+    #[test]
+    fn ridge_fire_artillery_uses_real_shot_points() {
+        use crate::classgen::{self, SpecDb};
+        use crate::weapon::*;
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted/units.ron");
+        if !path.exists() {
+            eprintln!("ПРОПУСК: отсутствует extracted/units.ron");
+            return;
+        }
+        let spec = SpecDb::load(&path).unwrap();
+        let classes = classgen::build(&spec);
+        for (sid, slot, height, expected) in [
+            ("cannon", 0, "0.5625", &[W_NUCL2P][..]),
+            (
+                "cannon",
+                1,
+                "0.5625",
+                &[W_PUSSTRELAPUS, W_PUSSTRELA1PUS, W_PUSSTRELA2PUS],
+            ),
+            ("howitzer", 0, "0.7125", &[W_NUCL3M]),
+            ("mortar", 0, "0.4375", &[W_NUCL3MONONEW]),
+        ] {
+            let class = classgen::class_index(&classes, sid).unwrap();
+            let wp = &classes[class as usize].slots()[slot];
+            let mut w = World::new(7, Map::open(64, 64), classes.clone());
+            let from = V2::from_int(8, 8);
+            let gun = w.spawn(0, class, from);
+            w.map.set_height(8, 8, Fx::from_num(3));
+            let aim = from + V2::from_int(if slot == 1 { 7 } else { 26 }, 0);
+            fire(
+                &mut w,
+                wp.weapon_type,
+                Target::Unit(gun),
+                0,
+                wp.damage,
+                wp.kind,
+                Fx::ZERO,
+                from,
+                aim,
+                None,
+            );
+            for &id in expected {
+                let p = w.projectiles.iter().find(|p| p.weapon == id).unwrap();
+                assert_eq!(p.start_y, Fx::from_num(3) + Fx::lit(height), "{sid} {id}");
+                assert_eq!(p.height_at(&w.weapons, Fx::ZERO), p.start_y);
+                assert_eq!(p.dest_y, if slot == 1 { Fx::lit("0.15") } else { Fx::ZERO });
+            }
+        }
+    }
+
+    #[test]
+    fn ridge_fire_low_and_high_arcs_use_absolute_heights() {
+        use crate::weapon::*;
+        for (weapon, peak, blocked) in [
+            (W_NUCL2P, 3, true),
+            (W_NUCL3M, 3, false),
+            (W_NUCL3MONONEW, 3, false),
+            (W_NUCL3M, 10, true),
+            (W_NUCL3MONONEW, 10, true),
+            (W_NUCL2P, 10, true),
+            (W_STRELA, 3, true),
+        ] {
+            let mut w = ridge_shot(weapon, 8, peak);
+            let hp = w.units[1].hp;
+            let p = &w.projectiles[0];
+            assert_eq!(p.height_at(&w.weapons, Fx::ZERO), p.start_y);
+            assert_eq!(p.height_at(&w.weapons, Fx::ONE), p.dest_y);
+            w.step(&[]);
+            let mut restored = crate::snapshot::load(&crate::snapshot::save(&w).unwrap()).unwrap();
+            loop {
+                if let Some(hit) = w
+                    .projectile_impacts
+                    .iter()
+                    .find(|hit| hit.source == Some((0, 0)))
+                {
+                    if blocked {
+                        assert!(
+                            hit.at.x >= Fx::from_num(7) && hit.at.x < Fx::from_num(8),
+                            "{weapon}"
+                        );
+                        assert_eq!(w.units[1].hp, hp);
+                    } else {
+                        assert_eq!(hit.at, V2::from_int(14, 5));
+                    }
+                    break;
+                }
+                assert!(w.tick < 200);
+                w.step(&[]);
+                restored.step(&[]);
+            }
+            assert_eq!(
+                crate::snapshot::state_hash(&w),
+                crate::snapshot::state_hash(&restored)
+            );
+        }
+    }
+
+    #[test]
+    fn ridge_fire_short_fuse_checks_only_travelled_distance() {
+        use crate::weapon::W_PUSSTRELA;
+        for peak in [3, 8] {
+            let mut w = ridge_shot(W_PUSSTRELA, peak, 3);
+            // Штатная картечь получает точку без цели. При раннем
+            // столкновении проверяем также очистку сохранённого ID.
+            if peak == 8 {
+                w.projectiles[0].target = None;
+            }
+            let p = &w.projectiles[0];
+            let burst = p.burst(&w.weapons);
+            assert!(p.height_at(&w.weapons, Fx::ONE) > p.dest_y);
+            let hp = w.units[1].hp;
+            fly(&mut w);
+            let hit = w
+                .projectile_impacts
+                .iter()
+                .find(|hit| hit.source == Some((0, 0)))
+                .unwrap();
+            if peak == 3 {
+                assert!(hit.at.x < Fx::from_num(3));
+            } else {
+                assert_eq!(hit.at, burst);
+            }
+            assert_eq!(w.units[1].hp, hp);
+        }
+    }
+
+    #[test]
+    fn ridge_fire_first_contact_wins_against_a_building() {
+        for peak in [19, 20] {
+            let (mut w, b, gun) = ball_world();
+            w.map.set_height(peak, 20, Fx::from_num(2));
+            let from = V2::from_int(5, 20);
+            let aim = V2::from_int(30, 20);
+            fire(
+                &mut w,
+                1,
+                gun,
+                0,
+                0,
+                crate::class::KIND_CANNONBALL,
+                Fx::ZERO,
+                from,
+                aim,
+                Some(Target::Building(b)),
+            );
+            fly(&mut w);
+            let hit = w.projectile_impacts[0].at;
+            if peak == 19 {
+                assert!(hit.x < Fx::from_num(19));
+                assert_eq!(w.buildings[b.index as usize].hp, 1000);
+            } else {
+                assert!((hit.x - Fx::from_num(19)).abs() <= Fx::DELTA);
+                assert_eq!(w.buildings[b.index as usize].hp, 900);
+            }
+        }
     }
 
     /// Ядро без `trg` (`onaclanimationreachedattack.inc:100-103` ставит цель

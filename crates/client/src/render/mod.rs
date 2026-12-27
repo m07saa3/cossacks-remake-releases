@@ -1312,15 +1312,7 @@ fn bake_class(dir: &std::path::Path, sid: &str, idx: u16, shared: &Shared) -> Ba
     }
     // Темп ходьбы — из спека юнита, а не из `.aaf` (см. `ClassCycles::walk_factor`).
     cycles.walk_factor = shared.walk.get(sid).copied().unwrap_or(WALK_FACTOR_DEFAULT);
-    // The plain rifle has a verified compact barrel cap in the firing clip.
-    // Other weapons keep their authored fallback until their mesh is checked.
-    if sid == "musketeer" {
-        cycles.muzzle_track = main
-            .cycles
-            .iter()
-            .find(|c| c.name == "attack1")
-            .and_then(|c| vat::front_cap_track(main, c.start as usize));
-    }
+    vat::attach_musket(main, &mut cycles);
     let states = compile_states(&shared.binder, sid);
     let wreck = wreck::sid(sid).and_then(|name| {
         // load_unit загружает только корпус. Новый .prop задаёт свой

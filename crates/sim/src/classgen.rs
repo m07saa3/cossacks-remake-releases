@@ -634,6 +634,7 @@ fn convert_weapon(
         windup_ticks,
         swap_ticks,
         range_min,
+        idle_bonus: Fx::ZERO,
         range_max,
         // Автопоиск целей — searchradius юнита (как в m1), не detectradius.
         detect: px_to_tiles(search_px.max(0)),
@@ -713,6 +714,8 @@ fn convert(spec: &UnitSpec) -> UnitClass {
     // нет: выключенный слот в оригинале пропускается проверкой `enabled`
     // (unit.script:7864, 7890), а у нас его просто нет в списке — на выбор
     // ствола это не влияет, потому что оба прохода идут по порядку.
+    let mut search_min = None;
+    let mut previous_min = Fx::MAX;
     let weapons: Vec<WeaponClass> = spec
         .weapons
         .iter()
@@ -720,6 +723,18 @@ fn convert(spec: &UnitSpec) -> UnitClass {
         .filter_map(|(i, w)| {
             let ix = slot_of(i, w);
             let mut wc = convert_weapon(w, search_px, true, &anim)?;
+            // SetObjBaseWeapon пересчитывает минимум только по запросу,
+            // до обнуления текущего слота (unit.script:272–285,541–545).
+            if w.flag {
+                search_min = Some(previous_min.min(px_to_tiles(w.args[3].max(0))));
+            }
+            previous_min = previous_min.min(wc.range_min);
+            wc.idle_bonus = px_to_tiles(
+                spec.extra
+                    .get(&format!("weapon[{ix}].addradius_px"))
+                    .copied()
+                    .unwrap_or(0),
+            );
             // `objprop.weapon[i].attmask` — накопленная маска материалов
             // (unit.script:944-945 и др.); экстрактор кладёт её числом с
             // 2026-08-12 (см. `docs/design/m5-perception-weapons.md` §2).
@@ -756,6 +771,12 @@ fn convert(spec: &UnitSpec) -> UnitClass {
         }
     }
     let weapon = chosen.map(|(i, mut wc)| {
+        wc.idle_bonus = px_to_tiles(
+            spec.extra
+                .get(&format!("weapon[{i}].addradius_px"))
+                .copied()
+                .unwrap_or(0),
+        );
         attach_projectile(&mut wc, i, &spec.extra, &spec.extra_named);
         wc
     });
@@ -789,6 +810,7 @@ fn convert(spec: &UnitSpec) -> UnitClass {
         price,
         weapon,
         weapons,
+        search_min,
         build_ticks: hire_ticks(spec.extra.get("buildtime").copied().unwrap_or(0)),
         cost_percent: cost_percent(spec),
         // unit.script:1865–1866, значения уже вычислены экстрактором.

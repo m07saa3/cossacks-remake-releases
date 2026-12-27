@@ -35,6 +35,7 @@ fn class(
         price: [0; NUM_RESOURCES],
         weapon: None,
         weapons: Vec::new(),
+        search_min: None,
         build_ticks: 0,
         cost_percent: COST_PERCENT_BASE,
         fishing: Default::default(),

@@ -127,6 +127,7 @@ fn counterattack_allowed_in_same_region() {
     // 14 тайлов: вне searchradius пикинёра (13.125), внутри окна мушкета.
     // Потому приказ ответа мог возникнуть только от нелетального выстрела.
     let pike = w.spawn(1, CLASS_PIKEMAN, tc(17, 4));
+    w.units[musket.index as usize].uniqrnd = sim::Fx::ONE / 4; // 14 < 15 − 3·u
     w.units[musket.index as usize].facing = V2::from_int(1, 0);
     // Фаза рождения самопоиска (N-K126) снята: тест про контратаку.
     for u in w.units.iter_mut() {

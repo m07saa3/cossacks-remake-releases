@@ -226,6 +226,8 @@ pub struct ClassCycles {
     pub fps: f32,
     /// Optional visual attachment sampled from the same morph rows as VAT.
     pub muzzle_track: Option<Vec<[f32; 3]>>,
+    /// Номер оружия и клип для прямого пути при пропуске перехода ACL.
+    pub musket_clip: Option<(u8, CycleRange)>,
     /// Unique numbered attack clip, for compact legacy single-weapon classes.
     single_attack_slot: Option<u8>,
     /// Темп проигрывания ТОЛЬКО walk-цикла — `walkintervalfactor` объекта
@@ -278,6 +280,13 @@ pub struct ClassCycles {
 }
 
 impl ClassCycles {
+    fn attack_for(&self, weapon_slot: u8) -> Option<CycleRange> {
+        self.musket_clip
+            .filter(|(weapon, _)| weapon_slot == *weapon)
+            .map(|(_, clip)| clip)
+            .or(self.attack)
+    }
+
     /// Цикл работы по её виду; None — этого цикла у класса нет.
     pub fn work_cycle(&self, kind: WorkKind) -> Option<CycleRange> {
         match kind {
@@ -492,6 +501,7 @@ pub fn resolve_cycles(
         ClassCycles {
             fps: fps.max(1) as f32,
             muzzle_track: None,
+            musket_clip: None,
             single_attack_slot,
             // Резолв читает только `.aaf`; темп ходьбы живёт в спеке юнита и
             // приезжает отдельно (`render::setup_vat` → [`walk_factors`]).
@@ -544,6 +554,7 @@ enum Mode {
 struct Slot {
     id: UnitId,
     class: u16,
+    weapon_slot: u8,
     blend: Option<Blend>,
     mode: Mode,
     /// Ноша, КОТОРУЮ ВИДНО (`Carry::shown`, `settagstates.inc:123`): от неё
@@ -865,6 +876,7 @@ impl Animator {
                 (c.alive && !c.hidden).then_some(Slot {
                     id: c.id,
                     class: c.class,
+                    weapon_slot: c.weapon_slot,
                     blend: None,
                     mode: Mode::Idle,
                     carried: carried_res(c),
@@ -1024,6 +1036,7 @@ impl Animator {
                 (state, cursor)
             };
             let next = Slot {
+                weapon_slot: c.weapon_slot,
                 id: c.id,
                 class: c.class,
                 blend: None,
@@ -1218,7 +1231,7 @@ impl Animator {
             });
         acl.or_else(|| {
             let cc = self.class(class)?;
-            cc.attack
+            cc.attack_for(carried?.weapon_slot)
                 .map(|a| (a.len.max(1) - 1) as f32 / cc.attack_fps())
         })
     }
@@ -1319,9 +1332,8 @@ impl Animator {
             // клиента растёт из `UnitId`, а не из `sim::rng`.
             seed: death_seed(c.id),
             // Сдвиг фазы петель по юниту — наследство ADR-0010: толпа не
-            // обязана дышать и шагать одним движением. Замах и работа сдвига
-            // НЕ получают: их нулевой кадр обязан совпасть с событием сима
-            // (удар, выстрел, мах молотком), иначе поедет момент удара.
+            // обязана дышать и шагать одним движением. Для работы меняется
+            // только промежуточная поза молотка в stretched_sample.
             phase01: match mode {
                 Mode::Idle | Mode::Walk => phase_offset(c.id),
                 Mode::Attack { .. } | Mode::Work { .. } => 0.0,
@@ -1403,7 +1415,8 @@ impl Animator {
             // Замах — единственный цикл с ПОСТОЯННОЙ поправкой темпа:
             // `animinterval := 0.8` в ветке атаки (`ontagstates.inc:266-270`).
             Mode::Attack { since } => once_sample(
-                cc.attack.unwrap_or(cc.idle),
+                slot.and_then(|s| cc.attack_for(s.weapon_slot))
+                    .unwrap_or(cc.idle),
                 cc.attack_fps(),
                 self.clock - since,
             ),
@@ -1415,6 +1428,8 @@ impl Animator {
                 cc.work_cycle(kind).unwrap_or(cc.idle),
                 self.clock - since,
                 period,
+                kind,
+                id,
             ),
         })
     }
@@ -1432,7 +1447,12 @@ impl Animator {
         let cs = self.states(class)?;
         let slot = slot?;
         let cur = slot.cursor?;
-        if let Mode::Work { since, period, .. } = mode {
+        if let Mode::Work {
+            kind,
+            since,
+            period,
+        } = mode
+        {
             let t = cs.transition(cur.trans)?;
             let step = t.steps.iter().find(|s| s.len > 0)?;
             let s = stretched_sample(
@@ -1442,6 +1462,8 @@ impl Animator {
                 },
                 self.clock - since,
                 period,
+                kind,
+                slot.id,
             );
             return Some(aclplay::Sample {
                 trans: cur.trans,
@@ -1590,12 +1612,25 @@ fn once_at_phase(r: CycleRange, frames: f32) -> CycleSample {
 /// ровно один раз, то есть последний кадр приходится на удар. Собственный fps
 /// модели здесь не при чём — темп задаёт сим (см. [`Mode::Work`]).
 /// Период кончился, а удара нет — держим конец цикла, а не начинаем второй.
-fn stretched_sample(r: CycleRange, elapsed_secs: f32, period: f32) -> CycleSample {
+fn stretched_sample(
+    r: CycleRange,
+    elapsed_secs: f32,
+    period: f32,
+    kind: WorkKind,
+    id: UnitId,
+) -> CycleSample {
     let len = r.len.max(1);
     let u = if period > 1e-4 {
         (elapsed_secs.max(0.0) / period).clamp(0.0, 1.0)
     } else {
         0.0
+    };
+    // M4-build-queue §9. Разводим позы строителей внутри маха. У начала
+    // и конца поправка нулевая, выборка тела и инструмента общая.
+    let u = if kind == WorkKind::Construct {
+        u + phase_offset(id) * u * (1.0 - u)
+    } else {
+        u
     };
     // Верхний край (u = 1) — это уже начало следующего цикла, поэтому фаза
     // прижимается изнутри: сэмпл остаётся в [0, len).
@@ -2381,6 +2416,28 @@ mod tests {
     }
 
     #[test]
+    fn direct_attack_uses_musket_clip_only_for_the_firing_slot() {
+        let mut cycles = pikeman_like();
+        cycles.push(cyc("attack1", 99, 124));
+        let (mut cc, _) = resolve_cycles("musketeer", &cycles, 312, 30);
+        cc.musket_clip = Some((1, CycleRange { start: 99, len: 26 }));
+        cc.muzzle_track = Some((0..312).map(|row| [row as f32, 0., 0.]).collect());
+        let mut a = Animator::new();
+        a.install_class(0, cc);
+        let idle = uv(0, 0., 0., 0);
+        let mut strike = uv(0, 0., 0., 1);
+        strike.weapon_slot = 1;
+        a.on_tick(&[idle], &[strike]);
+        assert_eq!(a.sample(0, 0).unwrap().start, 99);
+        assert_eq!(a.take_hits()[0].muzzle_local, Some([99., 0., 0.]));
+        let mut melee = strike;
+        melee.weapon_slot = 0;
+        melee.strike_seq += 1;
+        a.on_tick(&[strike], &[melee]);
+        assert_eq!(a.sample(0, 0).unwrap().start, 32);
+    }
+
+    #[test]
     fn strike_freezes_the_muzzle_from_its_pose() {
         let mut a = animator_with(pikeman_like(), 312);
         let mut cycles = a.class(0).unwrap().clone();
@@ -2596,6 +2653,89 @@ mod tests {
     /// мах вдвое медленнее, ничего в клиенте не меняя. Ровно это и есть ответ
     /// на открытый вопрос владельца о темпе (`observed-timings.md` §4.1.1):
     /// поменяется `HIT_PERIOD_16` — поедет и картинка.
+    #[test]
+    fn simultaneous_hammers_share_endpoints_but_not_midpoints() {
+        let mut a = animator_with(peasant_like(), 483);
+        let idle = [worker(0, WorkKind::None, 0), worker(1, WorkKind::None, 0)];
+        let start = idle.map(|v| worker(v.id.index, WorkKind::Construct, HIT_PERIOD_16));
+        a.resync(&idle);
+        a.on_tick(&idle, &start);
+        let phases = |a: &Animator| [0, 1].map(|i| a.sample(i, 0).unwrap().phase);
+        assert_eq!(phases(&a), [0.0; 2]);
+        a.advance(HIT_SECS / 2.0);
+        let middle = phases(&a);
+        assert_eq!(middle[0], 6.5);
+        assert_eq!(middle[1], 6.5 + phase_offset(start[1].id) * 3.25);
+        assert!(middle[1] > middle[0]);
+        let mut cues = Vec::new();
+        super::super::work_sound_events(&idle, &start, &mut cues);
+        let before = start.map(|v| worker(v.id.index, WorkKind::Construct, 3));
+        a.on_tick(&start, &before);
+        super::super::work_sound_events(&start, &before, &mut cues);
+        assert_eq!(cues.len(), 2);
+        a.advance(HIT_SECS / 2.0);
+        assert_eq!(phases(&a), [12.999; 2]);
+        a.on_tick(&before, &start);
+        super::super::work_sound_events(&before, &start, &mut cues);
+        assert_eq!(cues.len(), 4);
+        assert_eq!(phases(&a), [0.0; 2]);
+        a.advance(HIT_SECS / 2.0);
+        for (phase, expected) in phases(&a).into_iter().zip(middle) {
+            assert!((phase - expected).abs() < 1e-5);
+        }
+        let mut replaced = start;
+        replaced[0].id.generation += 1;
+        a.on_tick(&start, &replaced);
+        assert_eq!(phases(&a)[0], 0.0);
+        a.advance(HIT_SECS / 2.0);
+        assert!((phases(&a)[0] - middle[1]).abs() < 1e-5);
+        let wood = CycleRange {
+            start: 237,
+            len: 18,
+        };
+        for v in replaced {
+            assert_eq!(
+                stretched_sample(wood, 0.5, 1.0, WorkKind::Wood, v.id).phase,
+                9.0
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "требует установленную игру"]
+    fn installed_peasant_hammer_matches_direct_cycle() {
+        let dir = importer::find_game_dir(None).unwrap();
+        let binding = importer::acl::AnimBinder::load(&dir);
+        let actor = binding.object("peaaus").unwrap();
+        let (states, _) = aclplay::ClassStates::compile(&actor);
+        let mut a = animator_with(peasant_like(), 483);
+        a.install_states(0, states);
+        let idle = [worker(0, WorkKind::None, 0), worker(1, WorkKind::None, 0)];
+        let start = idle.map(|v| worker(v.id.index, WorkKind::Construct, HIT_PERIOD_16));
+        a.resync(&idle);
+        a.on_tick(&idle, &start);
+        a.advance(HIT_SECS / 2.0);
+        for (i, v) in start.iter().enumerate() {
+            let slot = a.slots[i].as_ref().unwrap();
+            let sample = a.acl_sample(0, Some(slot), slot.mode).unwrap();
+            let direct = stretched_sample(
+                CycleRange {
+                    start: 186,
+                    len: 13,
+                },
+                HIT_SECS / 2.0,
+                HIT_SECS,
+                WorkKind::Construct,
+                v.id,
+            );
+            assert_eq!(
+                (sample.start, sample.len, sample.phase),
+                (direct.start, direct.len, direct.phase)
+            );
+            assert_eq!(a.tool(i, 0), Some(TOOL_HAMMER));
+        }
+    }
+
     #[test]
     fn swing_period_follows_the_core_counter() {
         let phase_after = |beat: u16, secs: f32| {

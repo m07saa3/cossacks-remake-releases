@@ -1945,3 +1945,351 @@ fn newly_blocked_work_point_is_reassigned_without_standing_in_collision() {
     assert!(!w.map.blocked_at(u.pos));
     assert!(w.building(target).unwrap().hp > 10);
 }
+
+// M4-build-queue. Узкая площадка с заданными точками позволяет проверить
+// выдачу и подход через обычные команды, не подменяя состояние очереди.
+fn queue_world(offsets: &[V2]) -> (World, sim::BuildingId, sim::BuildingId) {
+    let mut w = world();
+    w.building_classes[CLASS_HALL as usize].builder_points = offsets.to_vec();
+    let a = w
+        .place_foundation(0, CLASS_HALL, Map::tile_center(20, 20))
+        .unwrap();
+    let b = w
+        .place_foundation(0, CLASS_HALL, Map::tile_center(30, 20))
+        .unwrap();
+    (w, a, b)
+}
+
+fn shift_build(p: sim::UnitId, target: sim::BuildingId) -> Command {
+    Command::Enqueue {
+        units: vec![p],
+        order: sim::OrderRequest::Build { target },
+    }
+}
+
+fn shift_move(p: sim::UnitId) -> Command {
+    Command::Enqueue {
+        units: vec![p],
+        order: sim::OrderRequest::Move {
+            goal: Map::tile_center(35, 35),
+            attack: false,
+            dir: V2::ZERO,
+        },
+    }
+}
+
+#[test]
+fn full_site_rejects_only_the_clicked_order_and_repeat_keeps_the_worker() {
+    let (mut w, a, b) = queue_world(&[V2::from_int(0, 2)]);
+    let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+    let other = w.spawn(0, CLASS_PEASANT, Map::tile_center(8, 8));
+    w.step(&[
+        shift_build(worker, a),
+        shift_move(worker),
+        shift_move(other),
+    ]);
+    let tail = w.unit(worker).unwrap().queue.clone();
+    let old = w.unit(other).unwrap().order;
+    w.step(&[
+        Command::Build {
+            units: vec![worker],
+            target: a,
+        },
+        shift_build(other, a),
+        shift_build(other, b),
+    ]);
+    let u = w.unit(worker).unwrap();
+    assert!(matches!(u.order, Order::Build { target, working: true, point: 0, .. } if target == a));
+    assert_eq!(u.queue, tail);
+    let u = w.unit(other).unwrap();
+    assert_eq!(u.order, old);
+    assert!(matches!(u.queue.as_slice(), [Order::Build { target, .. }] if *target == b));
+}
+
+#[test]
+fn one_click_reserves_each_free_point_once_and_next_click_orders_the_rest() {
+    let (mut w, a, b) = queue_world(&[V2::from_int(0, 2), V2::from_int(2, 2)]);
+    let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+    let near = w.spawn(0, CLASS_PEASANT, Map::tile_center(20, 27));
+    let far = w.spawn(0, CLASS_PEASANT, Map::tile_center(20, 32));
+    w.step(&[shift_build(worker, a)]);
+    let units = vec![far, near];
+    w.step(&[
+        Command::Enqueue {
+            units: units.clone(),
+            order: sim::OrderRequest::Build { target: a },
+        },
+        Command::Enqueue {
+            units,
+            order: sim::OrderRequest::Build { target: b },
+        },
+    ]);
+    let u = w.unit(near).unwrap();
+    assert!(matches!(u.order, Order::Build { target, point: 1, .. } if target == a));
+    assert!(matches!(u.queue.as_slice(), [Order::Build { target, .. }] if *target == b));
+    let u = w.unit(far).unwrap();
+    assert!(matches!(u.order, Order::Build { target, .. } if target == b));
+    assert!(u.queue.is_empty());
+}
+
+#[test]
+fn simultaneous_arrivals_claim_one_point_in_unit_order() {
+    let (mut w, a, b) = queue_world(&[V2::from_int(0, 2)]);
+    let goal = point_of(&w, a, 0);
+    let first = w.spawn(0, CLASS_PEASANT, goal);
+    let second = w.spawn(0, CLASS_PEASANT, goal);
+    w.step(&[
+        shift_build(second, a),
+        shift_build(second, b),
+        shift_build(first, a),
+    ]);
+    assert!(
+        matches!(w.unit(first).unwrap().order, Order::Build { target, working: true, .. } if target == a)
+    );
+    let u = w.unit(second).unwrap();
+    assert!(matches!(u.order, Order::Build { target, working: false, .. } if target == b));
+    assert!(u.queue.is_empty());
+}
+
+#[test]
+fn queued_site_filled_on_the_way_advances_once_and_never_returns() {
+    let (mut w, a, b) = queue_world(&[V2::from_int(0, 2)]);
+    let p = w.spawn(0, CLASS_PEASANT, Map::tile_center(8, 8));
+    w.step(&[shift_build(p, a), shift_build(p, b), shift_move(p)]);
+    let u = w.unit(p).unwrap();
+    assert!(matches!(u.order, Order::Build { target, working: false, .. } if target == a));
+    let tail = u.queue.clone();
+    assert!(
+        matches!(tail.as_slice(), [Order::Build { target, .. }, Order::Move { .. }] if *target == b)
+    );
+
+    // Подходящий не резервирует точку для следующего вызова выдачи.
+    let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+    w.step(&[shift_build(worker, a), shift_move(worker)]);
+    let worker_tail = w.unit(worker).unwrap().queue.clone();
+    assert!(matches!(
+        w.unit(worker).unwrap().order,
+        Order::Build { working: true, .. }
+    ));
+    let before = w.unit(p).unwrap().pos;
+    w.step(&[]);
+    let u = w.unit(p).unwrap();
+    assert_eq!(u.pos, before);
+    assert_eq!(u.order, tail[0]);
+    assert_eq!(u.queue, tail[1..]);
+    let u = w.unit(worker).unwrap();
+    assert!(matches!(u.order, Order::Build { target, working: true, point: 0, .. } if target == a));
+    assert_eq!(u.queue, worker_tail);
+    w.step(&[Command::Stop {
+        units: vec![worker],
+    }]);
+    let u = w.unit(p).unwrap();
+    assert_eq!(u.order, tail[0]);
+    assert_eq!(u.queue, tail[1..]);
+    assert_ne!(u.pos, before);
+}
+
+#[test]
+fn rejected_wall_builder_continues_on_the_next_segment_and_clears_the_queue() {
+    let (mut w, a, b) = queue_world(&[V2::from_int(0, 2)]);
+    let wall = &mut w.building_classes[CLASS_HALL as usize];
+    wall.usage = sim::building::USAGE_HARDWALL;
+    wall.bwall = true;
+    let p = w.spawn(0, CLASS_PEASANT, Map::tile_center(8, 8));
+    w.step(&[shift_build(p, a), shift_move(p)]);
+    let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+    w.step(&[shift_build(worker, a)]);
+    let before = w.unit(p).unwrap().pos;
+    w.step(&[]);
+    let u = w.unit(p).unwrap();
+    assert_eq!(u.pos, before);
+    assert!(matches!(u.order, Order::Build { target, working: false, .. } if target == b));
+    assert!(u.queue.is_empty());
+    assert!(
+        matches!(w.unit(worker).unwrap().order, Order::Build { target, working: true, .. } if target == a)
+    );
+    w.step(&[]);
+    assert_ne!(w.unit(p).unwrap().pos, before);
+}
+
+#[test]
+fn rejected_builder_defers_gather_until_the_next_tick() {
+    for remove_tree in [false, true] {
+        let (mut w, a, _) = queue_world(&[V2::from_int(0, 2)]);
+        let pos = Map::tile_center(8, 8);
+        let p = w.spawn(0, CLASS_PEASANT, pos);
+        let node = w.spawn_resource_node(RES_WOOD, pos, 1000);
+        let gather = Command::Enqueue {
+            units: vec![p],
+            order: sim::OrderRequest::Gather { node },
+        };
+        w.step(&[shift_build(p, a), gather]);
+        let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+        w.step(&[shift_build(worker, a)]);
+        if remove_tree {
+            w.remove_node(node);
+        }
+        let tail = w.unit(p).unwrap().queue.clone();
+        assert!(matches!(tail.as_slice(), [Order::Gather { .. }]));
+        let rng = w.rng.clone();
+        w.step(&[]);
+        let u = w.unit(p).unwrap();
+        assert_eq!(u.order, tail[0]);
+        assert_eq!(u.queue, tail[1..]);
+        assert_eq!(w.rng, rng);
+        w.step(&[]);
+        let u = w.unit(p).unwrap();
+        if remove_tree {
+            assert_eq!(u.order, Order::Idle);
+            assert!(u.queue.is_empty());
+        } else {
+            assert!(matches!(u.order, Order::Gather { node: n, .. } if n == node));
+            assert_eq!(u.queue, tail[1..]);
+        }
+    }
+}
+
+#[test]
+fn rejected_builder_defers_boarding_until_the_next_tick() {
+    let (mut w, a, _) = queue_world(&[V2::from_int(0, 2)]);
+    let p = w.spawn(0, CLASS_PEASANT, Map::tile_center(8, 8));
+    let class = &mut w.classes[CLASS_SOLDIER as usize];
+    class.transport = 1;
+    class.exit_points = vec![V2::ZERO, V2::from_int(1, 0)];
+    let ferry = w.spawn(0, CLASS_SOLDIER, Map::tile_center(8, 16));
+    w.units[ferry.index as usize].rally = Some(Map::tile_center(9, 16));
+    let board = Command::Enqueue {
+        units: vec![p],
+        order: sim::OrderRequest::Board { target: ferry },
+    };
+    w.step(&[shift_build(p, a), board, shift_move(p)]);
+    let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+    w.step(&[shift_build(worker, a)]);
+    let tail = w.unit(p).unwrap().queue.clone();
+    assert!(matches!(
+        tail.as_slice(),
+        [Order::GoTransport { .. }, Order::Move { .. }]
+    ));
+    // Аппарель поднялась за время подхода.
+    w.units[ferry.index as usize].rally = None;
+    w.step(&[]);
+    let u = w.unit(p).unwrap();
+    assert_eq!(u.order, tail[0]);
+    assert_eq!(u.queue, tail[1..]);
+    w.step(&[]);
+    let u = w.unit(p).unwrap();
+    assert_eq!(u.order, tail[1]);
+    assert!(u.queue.is_empty());
+}
+
+#[test]
+fn approach_reuses_nearest_free_point_even_if_another_peasant_is_walking_to_it() {
+    let (mut w, a, _) = queue_world(&[V2::from_int(0, 2), V2::from_int(-2, 2), V2::from_int(2, 2)]);
+    let center = point_of(&w, a, 0);
+    let p = w.spawn(0, CLASS_PEASANT, center + V2::from_int(0, 6));
+    let q = w.spawn(0, CLASS_PEASANT, center + V2::from_int(0, 8));
+    w.step(&[
+        shift_build(p, a),
+        shift_move(p),
+        shift_build(q, a),
+        shift_move(q),
+    ]);
+    for id in [p, q] {
+        assert!(matches!(
+            w.unit(id).unwrap().order,
+            Order::Build {
+                point: 0,
+                working: false,
+                ..
+            }
+        ));
+    }
+    let worker = w.spawn(0, CLASS_PEASANT, center);
+    w.step(&[shift_build(worker, a)]);
+    let tails = [p, q].map(|id| w.unit(id).unwrap().queue.clone());
+    w.step(&[]);
+    for (id, tail) in [p, q].into_iter().zip(tails) {
+        let u = w.unit(id).unwrap();
+        assert!(
+            matches!(u.order, Order::Build { point: 1, goal, working: false, cooldown: 0, .. }
+            if goal == point_of(&w, a, 1))
+        );
+        assert_eq!(u.queue, tail);
+    }
+    assert!(matches!(
+        w.unit(worker).unwrap().order,
+        Order::Build {
+            point: 0,
+            working: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn released_before_approach_keeps_the_build_but_full_without_tail_goes_idle() {
+    for released in [false, true] {
+        let (mut w, a, _) = queue_world(&[V2::from_int(0, 2)]);
+        let p = w.spawn(0, CLASS_PEASANT, Map::tile_center(8, 8));
+        let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+        w.step(&[shift_build(p, a), shift_build(worker, a)]);
+        assert!(matches!(
+            w.unit(worker).unwrap().order,
+            Order::Build { working: true, .. }
+        ));
+        if released {
+            w.step(&[Command::Stop {
+                units: vec![worker],
+            }]);
+            assert!(
+                matches!(w.unit(p).unwrap().order, Order::Build { target, point: 0, .. } if target == a)
+            );
+        } else {
+            w.step(&[]);
+            assert_eq!(w.unit(p).unwrap().order, Order::Idle);
+        }
+    }
+}
+
+#[test]
+fn approach_ignores_a_free_point_across_the_region_boundary() {
+    let (mut w, a, _) = queue_world(&[V2::from_int(0, 2), V2::from_int(4, 2)]);
+    for y in 0..48 {
+        w.map.set_blocked(22, y, true);
+    }
+    let p = w.spawn(0, CLASS_PEASANT, Map::tile_center(8, 8));
+    let worker = w.spawn(0, CLASS_PEASANT, point_of(&w, a, 0));
+    w.step(&[shift_build(p, a), shift_move(p), shift_build(worker, a)]);
+    let next = w.unit(p).unwrap().queue[0];
+    w.step(&[]);
+    assert_eq!(w.unit(p).unwrap().order, next);
+}
+
+#[test]
+fn repair_blocks_approach_only_strictly_inside_epsilon_but_not_build_issuance() {
+    for offset in [Fx::ONE / 8, Fx::ONE / 4] {
+        let (mut w, a, _) = queue_world(&[V2::from_int(0, 2)]);
+        let goal = point_of(&w, a, 0);
+        let worker = w.spawn(0, CLASS_PEASANT, goal);
+        let p = w.spawn(0, CLASS_PEASANT, Map::tile_center(8, 8));
+        w.step(&[shift_build(worker, a)]);
+        // Ремонт недостроя и STP со смещением (unit.script:9443-9455, 9491).
+        let Order::Build {
+            repair, goal: stp, ..
+        } = &mut w.units[worker.index as usize].order
+        else {
+            panic!("worker");
+        };
+        *repair = true;
+        *stp = goal + V2::new(offset, Fx::ZERO);
+        w.step(&[shift_build(p, a), shift_move(p)]);
+        let u = w.unit(p).unwrap();
+        if offset < Fx::ONE / 4 {
+            assert!(matches!(u.order, Order::Move { .. }));
+            assert!(u.queue.is_empty());
+        } else {
+            assert!(matches!(u.order, Order::Build { target, point: 0, .. } if target == a));
+            assert!(matches!(u.queue.as_slice(), [Order::Move { .. }]));
+        }
+    }
+}

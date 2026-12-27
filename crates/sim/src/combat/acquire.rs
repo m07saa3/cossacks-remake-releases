@@ -82,6 +82,7 @@ pub(crate) fn acquire(w: &mut World) {
     topo.ensure(&w.map);
     let mut scan = std::mem::take(&mut w.scratch.scan_grid);
     let mut scan_ready = false;
+    let mut march = super::march::Search::default();
     for i in 0..w.units.len() {
         if !w.units[i].is_playable() {
             continue;
@@ -194,7 +195,10 @@ pub(crate) fn acquire(w: &mut World) {
         // держит позицию — цель годится только в пределах оружия.
         let squad_ix = w.units[i].squad.map(|s| s as usize);
         let squad_gate = squad_ix.is_some_and(|s| w.squads[s].alive && !w.squads[s].aggressive);
-        let gated = w.units[i].stand_ground || squad_gate;
+        let stand = w.units[i].stand_ground
+            && !matches!(w.units[i].order, Order::Move { .. })
+            && !matches!(crate::orders::slot(&w.units[i], 1), Order::Move { .. });
+        let gated = stand || squad_gate;
 
         // Регион-гейт и стойка GUARD. `bmelee := maxRad <= 3.5`
         // (unit.script:4868), где `maxRad` = `max_attack_radius` = `wrange`;
@@ -247,7 +251,7 @@ pub(crate) fn acquire(w: &mut World) {
                     .and_then(|pos| weapon_for_target(w, i, tid, pos).map(|wp| (pos, wp)))
                 {
                     let delta = pos - my_pos;
-                    let far = out_of_max_range(delta, effective_range(w, i, pos, wp.range_max));
+                    let far = out_of_max_range(delta, effective_range(w, i, tid, pos, &wp));
                     let close = delta.len_sq() < wp.range_min * wp.range_min;
                     let keep = if gated {
                         !far && !close
@@ -285,7 +289,7 @@ pub(crate) fn acquire(w: &mut World) {
         // Радиус поиска: standground — не дальше оружия; отряд без
         // aggressive: стоящий ищет полным радиусом (успех включит
         // aggressive), идущий — только в упор.
-        let mut search = if w.units[i].stand_ground {
+        let mut search = if stand {
             detect.min(wrange)
         } else if squad_gate {
             let moving = squad_ix.is_some_and(|s| w.squads[s].moving);
@@ -302,18 +306,54 @@ pub(crate) fn acquire(w: &mut World) {
         if guard_melee {
             search = search.min(guard_search_radius());
         }
-        // Высотный бонус РАДИУСА ПОИСКА (`unit.script:7268-7273` у юнита,
-        // `5464-5470` у дальнего поиска, `11202-11206` у артиллерии ИИ):
-        //
-        // ```text
-        // если maxsearchdist > 3.5:
-        //     goHeight := max(PositionY(себя), 0);  maxsearchdist += goHeight*2
-        // ```
-        //
-        // Это ДРУГОЕ место кода, чем бонус ДАЛЬНОСТИ ([`height_range_bonus`]):
-        // тот считает разницу высот стрелка и цели, а этот — абсолютную высоту
-        // самого стрелка, и порог у него не 0.25, а 3.5 на исходном радиусе.
-        let search = search + search_height_bonus(w.map.height_at(my_pos), search);
+        let player_march =
+            matches!(w.units[i].order, Order::Move { attack: true, .. }) && !w.is_bot(my_owner);
+        let march_shooter = player_march && !is_melee && !w.class_of(&w.units[i]).is_artillery();
+        // unit.script:5462–5474: для полного поиска на марше порог
+        // проверяется по m. Короткое кольцо проверяет свой верх в march.rs.
+        let height_gate = if march_shooter {
+            w.class_of(&w.units[i]).min_attack_radius()
+        } else {
+            search
+        };
+        let search = search + search_height_bonus(w.map.height_at(my_pos), height_gate);
+        // nothing.inc:194–207,258–263: у игрока на марше поиск только
+        // без текущего действия и STO. Дальняя артиллерия ищет отдельно.
+        if march_shooter && crate::grid::ScanGrid::ring_radius(search) <= 5 {
+            if w.units[i].attack_state.is_some() {
+                continue;
+            }
+            if !scan_ready {
+                scan.rebuild(&w.map, &w.units, &w.buildings);
+                scan_ready = true;
+            }
+            let enemies = enemy_mask[my_owner as usize];
+            match march.choose(w, i, &scan, &topo, enemies, search) {
+                Some(super::march::Choice::Attack(target)) => {
+                    crate::orders::add(
+                        &mut w.units[i],
+                        Order::Attack {
+                            target,
+                            lock: false,
+                        },
+                        false,
+                        true,
+                    );
+                    attack_order(w, i, target, false, false);
+                    if let Some(s) = squad_ix.filter(|&s| w.squads[s].alive) {
+                        w.squads[s].aggressive = true;
+                    }
+                }
+                Some(super::march::Choice::Retreat(point)) => run_away(w, i, point),
+                Some(super::march::Choice::Alert) => {
+                    if let Some(s) = squad_ix {
+                        w.squads[s].aggressive = true;
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
         // Скан решётки кольцами Чебышёва от своего тайла до ceil(search).
         // Ранний выход: после первого кольца с валидным кандидатом
         // досматриваем ещё одно (юнит из кольца r+1 евклидово может быть
@@ -322,6 +362,11 @@ pub(crate) fn acquire(w: &mut World) {
         let (cx, cy) = Map::tile_of(my_pos);
         let ring_max = search.ceil().to_num::<i32>();
         let mut best: Option<(Fx, u32)> = None;
+        let direct = w
+            .class_of(&w.units[i])
+            .slots()
+            .iter()
+            .any(|wp| crate::terrain_fire::immediate(w, wp));
         let mut found_ring: Option<i32> = None;
         // ГЕЙТ МАСКИ (`_misc_ScanGridCellDataCheckNeeded`, misc.script:6606):
         // если во всём окне поиска нет НИ ОДНОГО врага, кольца обходить
@@ -361,6 +406,9 @@ pub(crate) fn acquire(w: &mut World) {
                     if !t.alive || !w.is_enemy(my_owner, t.owner) {
                         continue;
                     }
+                    if !w.class_of(&w.units[i]).can_kill(w.class_of(t).material) {
+                        continue;
+                    }
                     let d2 = (t.pos - my_pos).len_sq();
                     if d2 > search_sq {
                         continue;
@@ -376,12 +424,25 @@ pub(crate) fn acquire(w: &mut World) {
                     if !region_reachable(w, i, &topo, my_region, is_melee, wrange, t.pos) {
                         continue;
                     }
-                    ring_has_candidate = true;
                     let better = match best {
                         None => true,
                         Some(b) => (d2, j) < b,
                     };
                     if better {
+                        if direct
+                            && !open_candidate(
+                                w,
+                                i,
+                                Target::Unit(UnitId {
+                                    index: j,
+                                    generation: t.generation,
+                                }),
+                                t.pos,
+                            )
+                        {
+                            continue;
+                        }
+                        ring_has_candidate = true;
                         best = Some((d2, j));
                     }
                 }
@@ -433,7 +494,18 @@ pub(crate) fn acquire(w: &mut World) {
                     None => true,
                     Some(prev) => (d2, b as u32) < prev,
                 };
-                if better {
+                if better
+                    && (!direct
+                        || open_candidate(
+                            w,
+                            i,
+                            Target::Building(crate::building::BuildingId {
+                                index: b as u32,
+                                generation: bu.generation,
+                            }),
+                            bu.pos(),
+                        ))
+                {
                     best_building = Some((d2, b as u32));
                 }
             }
@@ -455,6 +527,21 @@ pub(crate) fn acquire(w: &mut World) {
             })),
             _ => None,
         };
+        // miscext.script:7–53: у движущегося отряда первый успешный
+        // поиск в пределах оружия только включает агрессию.
+        if player_march && squad_gate && chosen.is_some() {
+            if let Some(s) = squad_ix.filter(|&s| w.squads[s].moving) {
+                w.squads[s].aggressive = true;
+                continue;
+            }
+        }
+        let chosen = chosen.or_else(|| {
+            if player_march {
+                squad_fallback(w, i)
+            } else {
+                None
+            }
+        });
         if let Some(t) = chosen {
             w.units[i].chase = Some(t);
             // Юнит пошёл в бой — оружие в руках (`weapontag := wtag`,
@@ -473,6 +560,50 @@ pub(crate) fn acquire(w: &mut World) {
     w.scratch.grid = grid;
     w.scratch.search_due = due_flags;
     select_slots(w);
+}
+
+/// unit.script:7141–7170. Первый при равенстве в обратном порядке.
+/// Вызывается только после пустого поиска, поэтому первый Alert сохраняется.
+pub(super) fn squad_fallback(w: &mut World, i: usize) -> Option<Target> {
+    let s = w.units[i].squad? as usize;
+    let sq = &w.squads[s];
+    if !sq.alive || !sq.aggressive {
+        return None;
+    }
+    // unit.script:7145–7165. Наличие атаки у товарища сохраняет агрессию
+    // даже при закрытой для этого бойца линии огня.
+    let mut attacking = false;
+    let target = sq
+        .soldiers
+        .iter()
+        .copied()
+        .chain([sq.officer, sq.drummer].into_iter().flatten())
+        .rev()
+        .filter_map(|id| {
+            let ally = w.unit(id)?;
+            if w.class_of(ally).bpriest {
+                return None;
+            }
+            match ally.order {
+                Order::Attack { target, .. } => Some(target),
+                // У рукопашника автозахват хранится в chase.
+                _ => ally.chase,
+            }
+        })
+        .filter_map(|target| {
+            let pos = w.target_pos(target)?;
+            attacking = true;
+            if !open_candidate(w, i, target, pos) {
+                return None;
+            }
+            Some(((pos - w.units[i].pos).len_sq(), target))
+        })
+        .min_by_key(|&(d2, _)| d2)
+        .map(|(_, target)| target);
+    if !attacking {
+        w.squads[s].aggressive = false;
+    }
+    target
 }
 
 /// `gc_scangrid_size = 4` (dmscript.global:55) — сторона ЯЧЕЙКИ скан-сетки в
@@ -520,10 +651,8 @@ fn select_slots(w: &mut World) {
                     squad.alive && !squad.aggressive
                 });
                 let stand = w.units[i].stand_ground || squad_gate;
-                let far = out_of_max_range(
-                    tpos - w.units[i].pos,
-                    effective_range(w, i, tpos, wp.range_max),
-                );
+                let far =
+                    out_of_max_range(tpos - w.units[i].pos, effective_range(w, i, tid, tpos, &wp));
                 if stand && (close || far) {
                     w.units[i].chase = None;
                     crate::orders::interrupt_attack(&mut w.units[i]);
@@ -542,7 +671,7 @@ fn select_slots(w: &mut World) {
     }
 }
 
-fn weapon_for_target(
+pub(super) fn weapon_for_target(
     w: &World,
     i: usize,
     target: Target,
@@ -567,23 +696,31 @@ fn weapon_for_target(
     Some((slot as u8, slots[slot].clone()))
 }
 
+/// Только автопоиск. Явный приказ сохраняет цель до проверки на ударе.
+pub(super) fn open_candidate(w: &World, i: usize, target: Target, pos: V2) -> bool {
+    weapon_for_target(w, i, target, pos)
+        .is_some_and(|(slot, wp)| !crate::terrain_fire::unit_blocked(w, i, slot, &wp, pos, false))
+}
+
 /// unit.script:8088–8100: новая STO или сохранённый конец пути разрешают
-/// погоню за пределами поиска. У нас нет координаты конца индивидуального
-/// трека: неподвижность цели — ограниченное приближение стабильности.
+/// погоню за пределами поиска. Проекция в свой регион делается при движении.
 fn chase_allowed(w: &World, i: usize, target: Target, pos: V2, search: Fx, lock: bool) -> bool {
     lock || (pos - w.units[i].pos).len_sq() <= search * search
         || w.units[i].chase != Some(target)
         || match target {
             Target::Building(_) => true,
-            Target::Unit(id) => w.unit(id).is_some_and(|u| !u.walking),
+            Target::Unit(id) => w.units[i].track_end.map_or_else(
+                || w.unit(id).is_some_and(|u| !u.walking),
+                |end| (end - pos).len_sq() <= Fx::ONE / 64, // 0,125 тайла, unit.script:8094–8100
+            ),
         }
 }
 
 fn prepare_chase(w: &mut World, i: usize, target: Target, pos: V2, close: bool, stand: bool) {
-    // unit.script:8156–8158; gc_unit_runawaydelay=1.3 (dmscript.global:198).
+    // unit.script:8152–8153; gc_unit_runawaydelay=1.3 (dmscript.global:198).
     if close
         && !stand
-        && (w.units[i].stand_ticks == 0 || w.units[i].stand_ticks > RUNAWAY_DELAY_TICKS)
+        && can_retreat(w.units[i].stand_ticks)
         && crate::upgrade::speed_of(w, w.units[i].owner, w.units[i].class) > Fx::ZERO
     {
         // Автозахват в проекте не всегда представлен приказом Attack.
@@ -603,6 +740,10 @@ fn prepare_chase(w: &mut World, i: usize, target: Target, pos: V2, close: bool, 
         w.units[i].chase = None;
         run_away(w, i, pos);
     }
+}
+
+pub(super) fn can_retreat(stand_ticks: u8) -> bool {
+    stand_ticks == 0 || stand_ticks > RUNAWAY_DELAY_TICKS
 }
 
 /// Исполнение приказа `attackobj` в фазе выбора цели: цель приказа становится
@@ -673,7 +814,7 @@ fn attack_order(w: &mut World, i: usize, target: Target, lock: bool, priest: boo
         return;
     };
     let delta = tpos - my_pos;
-    let far = out_of_max_range(delta, effective_range(w, i, tpos, wp.range_max));
+    let far = out_of_max_range(delta, effective_range(w, i, target, tpos, &wp));
     let close = delta.len_sq() < wp.range_min * wp.range_min;
     // `bStandGround := bstandground and (orders[0] <> move) and (orders[1] <>
     // move)` (unit.script:8035): приказ атаки — не move, а слот 1 проверяем
@@ -840,9 +981,7 @@ fn run_away(w: &mut World, i: usize, point: V2) {
         }
     };
     let dst = V2::new(bound(dst.x, w.map.width()), bound(dst.y, w.map.height()));
-    // Фронт приказа — текущее направление корпуса: у оригинала `idir = 0`
-    // (`_unit_OrderMove(…, 0, 0, …)`, `:7237`), то есть доворота после отхода
-    // нет, а наш `Order::Move` доворачивает на `dir`.
+    // Для runaway конечный доворот пропускается (onendpointreached.inc:19–30).
     let dir_front = w.units[i].facing;
     let order = Order::Move {
         goal: dst,
