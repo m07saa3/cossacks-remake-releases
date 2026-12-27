@@ -5,7 +5,10 @@
 //! `units/building.inc/nothing.inc` и `dmscript.global`, допуск ноль.
 
 use sim::building::{BuildingClass, BuildingId, Footprint};
+use sim::map::{half_cell_of, Layer, TAG_BRIDGE, TAG_STRETCHLAND};
 use sim::production::ProduceEntry;
+use sim::rally::{idle_cell_of, idle_cell_origin};
+use sim::rng::Rng;
 use sim::scenario::{m1_classes, CLASS_PIKEMAN};
 use sim::{Command, Fx, Map, Order, World, NUM_RESOURCES, V2};
 
@@ -66,6 +69,208 @@ fn idle_contact_dispersion_issues_a_move() {
     assert!(w.units.iter().all(|u| u.pos == at));
     assert!(w.units[..4].iter().all(|u| u.best_pos_timer == 62));
     assert_eq!(w.units[4].best_pos_timer, 72);
+}
+
+/// miscext.script:190–251,636–658. На время боя бойцы соприкасаются,
+/// после гибели цели проверяется покой и выдаётся обычный приказ движения.
+#[test]
+fn melee_contact_disperses_only_after_the_target_dies() {
+    let mut w = World::new(17, Map::open(32, 32), m1_classes());
+    let at = Map::tile_center(12, 12);
+    let mut fighters = Vec::new();
+    for i in -2..=2 {
+        let pos = at + V2::new(Fx::ZERO, Fx::from_num(i) / 20);
+        let id = w.spawn(0, CLASS_PIKEMAN, pos);
+        w.units[id.index as usize].facing = V2::from_int(1, 0);
+        fighters.push(id);
+    }
+    let enemy = w.spawn(1, CLASS_PIKEMAN, Map::tile_center(13, 12));
+    let victim = &mut w.units[enemy.index as usize];
+    victim.hp = 500;
+    victim.search_enemy = false;
+    w.step(&[Command::Attack {
+        units: fighters.clone(),
+        target: enemy.into(),
+    }]);
+    for _ in 0..100 {
+        w.step(&[]);
+        for &id in &fighters {
+            let u = w.unit(id).unwrap();
+            assert_eq!(u.chase, Some(enemy.into()));
+            assert_eq!(u.stand_time, 0);
+            assert!(matches!(u.order, Order::Attack { .. }));
+        }
+    }
+    assert!(w.unit(enemy).unwrap().hp < 500);
+    for _ in 0..1000 {
+        w.step(&[]);
+        if w.unit(enemy).is_none() {
+            break;
+        }
+    }
+    assert!(w.unit(enemy).is_none());
+    let mut blocked = w.clone();
+    for x in 4..=20 {
+        for y in 4..=20 {
+            if (x, y) != (12, 12) {
+                blocked.map.set_blocked(x, y, true);
+            }
+        }
+    }
+    for _ in 0..300 {
+        w.step(&[]);
+        blocked.step(&[]);
+        assert!(blocked.units[..5].iter().all(|u| u.order == Order::Idle));
+    }
+    assert!(w.units[..5].iter().any(|u| (u.pos - at).len() > Fx::ONE));
+    assert!(w.units[..5]
+        .iter()
+        .all(|u| !u.walking && !w.map.blocked_at(u.pos)));
+}
+
+/// miscext.script:636–658. Действующий отряд сохраняет места даже в
+/// плотном контакте. У одиночек трёх соседей недостаточно для поиска.
+#[test]
+fn idle_dispersion_skips_squads_and_three_neighbors() {
+    use sim::scenario::{CLASS_DRUMMER, CLASS_OFFICER};
+    let mut w = World::new(1, Map::open(64, 64), m1_classes());
+    let officer = w.spawn(0, CLASS_OFFICER, Map::tile_center(28, 30));
+    let drummer = w.spawn(0, CLASS_DRUMMER, Map::tile_center(28, 32));
+    let soldiers = (0..15)
+        .map(|i| w.spawn(0, CLASS_PIKEMAN, Map::tile_center(30 + i % 5, 30 + i / 5)))
+        .collect();
+    w.step(&[Command::FormSquad {
+        officer,
+        drummer,
+        soldiers,
+        kind: sim::formation::FormationKind::Line,
+    }]);
+    for _ in 0..600 {
+        w.step(&[]);
+    }
+    for u in &mut w.units {
+        assert!(u.squad.is_some() && !u.walking);
+        u.pos = Map::tile_center(32, 32);
+        u.stand_time = 60;
+        u.best_pos_timer = 1;
+    }
+    for _ in 0..4 {
+        let id = w.spawn(0, CLASS_PIKEMAN, Map::tile_center(16, 16));
+        let u = &mut w.units[id.index as usize];
+        u.stand_time = 60;
+        u.best_pos_timer = 1;
+    }
+    w.step(&[]);
+    assert!(w.units.iter().all(|u| u.stand_time == 61 && !u.walking));
+}
+
+fn tag_building_layer(w: &mut World, at: V2, tag: u8) {
+    let (x, y) = half_cell_of(at);
+    w.map.set_tag(x, y, Layer::Buildings, tag);
+    assert!(!w.map.blocked_at(at));
+}
+
+/// miscext.script:143,154,168,179,222–226. Из пяти стоящих бойцов
+/// только первый проверяет место. С seed=3 поиск начинается с шага 8.
+#[test]
+fn idle_dispersion_skips_tagged_corner_and_rejects_tagged_sample() {
+    let mut w = World::new(3, Map::open(64, 64), m1_classes());
+    let at = Map::tile_center(24, 24);
+    for i in 0..5 {
+        let id = w.spawn(0, CLASS_PIKEMAN, at);
+        let u = &mut w.units[id.index as usize];
+        u.stand_time = 60;
+        u.best_pos_timer = if i == 0 { 1 } else { 2 };
+    }
+    w.rng = Rng::new(3);
+    let (x, y) = idle_cell_of(at);
+    let first = (x - 1, y + 1);
+    let corner = idle_cell_origin(first.0, first.1);
+    let mut open = w.clone();
+    open.step(&[]);
+    let Order::Move { goal, .. } = open.units[0].order else {
+        panic!("ожидается выход из плотного контакта");
+    };
+    assert_eq!(idle_cell_of(goal), first);
+    assert_ne!(half_cell_of(goal), half_cell_of(corner));
+    for tag in [TAG_BRIDGE, TAG_STRETCHLAND] {
+        let mut skip = w.clone();
+        tag_building_layer(&mut skip, corner, tag);
+        skip.step(&[]);
+        let Order::Move { goal: next, .. } = skip.units[0].order else {
+            panic!("следующая клетка свободна");
+        };
+        assert_eq!(idle_cell_of(next), (x, y - 1));
+        assert_eq!(skip.rng, open.rng);
+
+        let mut reject = w.clone();
+        tag_building_layer(&mut reject, goal, tag);
+        reject.step(&[]);
+        assert_eq!(reject.units[0].order, Order::Idle);
+        assert_eq!(reject.units[0].pos, at);
+    }
+}
+
+/// building.inc/nothing.inc:165,176,190,201,223,257. С seed=3
+/// спираль начинается с шага 1. Тег флага сам запускает поиск.
+#[test]
+fn rally_skips_tagged_corner_and_rejects_tagged_sample() {
+    let (mut w, b) = world(3);
+    let at = Map::tile_center(24, 24);
+    let building = &mut w.buildings[b.index as usize];
+    building.rally = at;
+    building.rally_tmp = at;
+    building.progress_tick = 0;
+    w.rng = Rng::new(3);
+    let (x, y) = idle_cell_of(at);
+    let first = (x - 1, y - 1);
+    let corner = idle_cell_origin(first.0, first.1);
+    for tag in [TAG_BRIDGE, TAG_STRETCHLAND] {
+        let mut flagged = w.clone();
+        tag_building_layer(&mut flagged, at, tag);
+        let mut open = flagged.clone();
+        open.step(&[]);
+        let sample = open.building(b).unwrap().rally_tmp;
+        assert_eq!(idle_cell_of(sample), first);
+        assert_ne!(half_cell_of(sample), half_cell_of(corner));
+
+        let mut skip = flagged.clone();
+        tag_building_layer(&mut skip, corner, tag);
+        skip.step(&[]);
+        assert_eq!(
+            idle_cell_of(skip.building(b).unwrap().rally_tmp),
+            (x + 1, y - 1)
+        );
+        assert_eq!(skip.rng, open.rng);
+
+        tag_building_layer(&mut flagged, sample, tag);
+        flagged.step(&[]);
+        assert_eq!(flagged.building(b).unwrap().rally_tmp, at);
+        assert_eq!(flagged.rng, open.rng);
+    }
+}
+
+/// building.inc/nothing.inc:283–284. Без скученности случайный сдвиг
+/// с ненулевым тегом оставляет прежнюю временную точку.
+#[test]
+fn rally_rejects_tagged_offset_from_free_flag() {
+    let (mut w, b) = world(3);
+    let building = &mut w.buildings[b.index as usize];
+    building.rally = V2::from_int(24, 24);
+    building.progress_tick = 0;
+    let previous = building.rally_tmp;
+    w.rng = Rng::new(3);
+    let mut open = w.clone();
+    open.step(&[]);
+    let sample = open.building(b).unwrap().rally_tmp;
+    assert_ne!(
+        half_cell_of(sample),
+        half_cell_of(w.building(b).unwrap().rally)
+    );
+    tag_building_layer(&mut w, sample, TAG_BRIDGE);
+    w.step(&[]);
+    assert_eq!(w.building(b).unwrap().rally_tmp, previous);
+    assert_eq!(w.rng, open.rng);
 }
 
 /// Нанять `n` пикинёров и прокрутить мир, пока все не родятся и не встанут.

@@ -15,7 +15,10 @@ use crate::fx::{Fx, V2};
 use crate::world::{Target, UnitId, World};
 
 mod blockhouse;
+mod shotpoints;
+pub(crate) mod tower;
 pub use blockhouse::BlockhouseShot;
+pub use tower::TowerShot;
 
 /// `gc_BuildingSlowDeathHP` (dmscript.global:129) — порог, ниже которого
 /// здание догорает само.
@@ -181,7 +184,13 @@ fn acquire(
         .weapon
         .as_ref()
         .is_some_and(|wp| crate::terrain_fire::immediate(w, wp));
-    let visible = |pos| !direct || blockhouse::can_acquire(w, &bc.sid, my_pos, pos);
+    let visible = |pos| {
+        if wp.weapon_type == crate::weapon::W_PPOINTTTOW {
+            tower::can_acquire(&bc.sid, pos - my_pos)
+        } else {
+            !direct || blockhouse::can_acquire(w, &bc.sid, my_pos, pos)
+        }
+    };
     let mut best: Option<(Fx, u32)> = None;
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
@@ -311,7 +320,7 @@ fn acquire_by_full_scan(
 /// воспроизводится — гейт обязан быть чистой функцией от `World`
 /// (`nr1f-friendly-fire.md` §5 п. 3).
 ///
-/// Сектор обстрела ShotPoints блокгауза — на теге атаки
+/// Сектор обстрела ShotPoints — на теге атаки
 /// (bld/ontagstates.inc:388,430), после оплаты.
 fn try_attack(w: &mut World, i: usize, sg: &mut crate::grid::ScanGrid, sg_ready: &mut bool) {
     // Что исполняем. Приказ обстрела точки старше автоприцела: пока он стоит,
@@ -468,19 +477,29 @@ fn try_attack(w: &mut World, i: usize, sg: &mut crate::grid::ScanGrid, sg_ready:
         drop_attack_order(w, i);
         return;
     }
-    match target {
-        // Выстрел по цели (`bld/ontagstates.inc:398`).
-        Some(t) => crate::combat::shoot(w, me, owner, &wp, my_pos, aim, t),
-        // Выстрел по ТОЧКЕ: снаряд без цели, `_unit_DoProjectile(myHnd, 0,
-        // False, …)` (`bld/ontagstates.inc:434`). Мгновенного урона в этой
-        // ветке у оригинала нет вовсе — в отличие от ветки по цели (:393-397).
-        None if !matches!(shot, blockhouse::Shot::Ports(_)) => {
-            crate::combat::shoot_point(w, me, owner, &wp, my_pos, aim)
+    if wp.weapon_type == crate::weapon::W_PPOINTTTOW {
+        let (end, end_y) = shot_end(w, target, aim);
+        let Some(volley) = tower::Volley::prepare(w, id, end, end_y) else {
+            // ontagstates.inc:401–414,437–449. Нулевой attackdelay уже проверен.
+            drop_attack_order(w, i);
+            return;
+        };
+        crate::projectile::fire_tower(w, &wp, volley, end);
+    } else {
+        match target {
+            // Выстрел по цели (`bld/ontagstates.inc:398`).
+            Some(t) => crate::combat::shoot(w, me, owner, &wp, my_pos, (aim, None), t),
+            // Выстрел по ТОЧКЕ: снаряд без цели, `_unit_DoProjectile(myHnd, 0,
+            // False, …)` (`bld/ontagstates.inc:434`). Мгновенного урона в этой
+            // ветке у оригинала нет вовсе — в отличие от ветки по цели (:393-397).
+            None if !matches!(shot, blockhouse::Shot::Ports(_)) => {
+                crate::combat::shoot_point(w, me, owner, &wp, my_pos, aim)
+            }
+            None => {}
         }
-        None => {}
-    }
-    if let blockhouse::Shot::Ports(mask) = shot {
-        blockhouse::emit(w, id, aim, target.is_none(), wp.dispersion, mask);
+        if let blockhouse::Shot::Ports(mask) = shot {
+            blockhouse::emit(w, id, aim, target.is_none(), wp.dispersion, mask);
+        }
     }
     // `attpause := attpause*individual.attackrate` (unit.script:10760-10761):
     // индивидуальный `single_attpauseperc` башни — множитель ПАУЗЫ этого
@@ -494,6 +513,38 @@ fn try_attack(w: &mut World, i: usize, sg: &mut crate::grid::ScanGrid, sg_ready:
             .to_num::<i64>()
             .clamp(0, i64::from(u16::MAX)) as u16
     };
+}
+
+/// weapon.script:672–736, ontagstates.inc:386,424–427. На теге атаки
+/// смещаем прицел к центру коробки здания или корабля. Дистанция и луч
+/// до оплаты, как и поиск, проверяются по позиции объекта.
+pub(crate) fn shot_end(w: &mut World, target: Option<Target>, aim: V2) -> (V2, Fx) {
+    let height = w.map.surface_height_at(aim);
+    let (center, axis, y, min, span) = match target {
+        Some(Target::Building(id)) => {
+            let b = &w.buildings[id.index as usize];
+            let class = &w.building_classes[b.class as usize];
+            let (min, span) = if class.is_wall() {
+                (Fx::lit("0.15"), Fx::lit("0.3"))
+            } else {
+                (Fx::lit("0.2"), Fx::lit("0.4"))
+            };
+            (
+                class.aabb_center,
+                b.direction(class),
+                class.aabb_y,
+                min,
+                span,
+            )
+        }
+        Some(Target::Unit(id)) => {
+            return crate::naval::ship_shot_end(w, id).unwrap_or((aim, height));
+        }
+        None => return (aim, height),
+    };
+    let offset = axis.scale(center.x) + V2::new(-axis.y, axis.x).scale(center.y);
+    let dy = (y[0] + y[1]) * (min + crate::projectile::random_unit(w) * span);
+    (aim + offset, height + dy)
 }
 
 /// `res := 2` (unit.script:8574-8580): `_unit_SetSTO(goHnd, 0)` и

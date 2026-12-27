@@ -99,8 +99,8 @@ fn a_tie_in_distance_goes_to_the_smaller_index() {
     // обязан совпадать с центром тайла, а ничья нужна побитовая.
     let c = w.buildings[0].pos();
     let d = Fx::from_num(12);
-    let a = w.spawn(1, CLASS_PIKEMAN, V2::new(c.x - d, c.y));
-    let b = w.spawn(1, CLASS_PIKEMAN, V2::new(c.x + d, c.y));
+    let a = w.spawn(1, CLASS_PIKEMAN, V2::new(c.x - d, c.y + Fx::from_num(9)));
+    let b = w.spawn(1, CLASS_PIKEMAN, V2::new(c.x + d, c.y + Fx::from_num(9)));
     assert!(a.index < b.index);
     assert_eq!(
         (w.units[a.index as usize].pos - c).len_sq(),

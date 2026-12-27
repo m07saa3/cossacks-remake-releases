@@ -175,13 +175,39 @@ pub(crate) fn attack(w: &mut World) {
             refuse_shot(w, i);
             continue;
         }
+        // unit.inc/ontagstates.inc:746–774. У корабля второй луч идёт
+        // к точке тега атаки. Если он закрыт, бросок высоты уже сделан,
+        // но ни расхода, ни разброса, ни выпуска снаряда ещё нет.
+        let aim = if w.class_of(&w.units[i]).is_water()
+            && wp.weapon_type != crate::weapon::WEAPON_NONE
+            && !crate::terrain_fire::immediate(w, &wp)
+        {
+            let (end, height) = crate::building_combat::shot_end(w, Some(tid), target_pos);
+            if crate::friendlyfire::checks_line(w, &wp)
+                && crate::ray::obstacle_in_ray(
+                    w,
+                    w.units[i].owner,
+                    None,
+                    Some(i as u32),
+                    my_pos,
+                    end,
+                )
+                .is_some()
+            {
+                refuse_shot(w, i);
+                continue;
+            }
+            (end, Some(height))
+        } else {
+            (target_pos, None)
+        };
         apply_weapon_cost(w, i, &wp);
         let me = Target::Unit(UnitId {
             index: i as u32,
             generation: w.units[i].generation,
         });
         let owner = w.units[i].owner;
-        shoot(w, me, owner, &wp, my_pos, target_pos, tid);
+        shoot(w, me, owner, &wp, my_pos, aim, tid);
         apply_attack_pause(w, i, &wp, true);
     }
     w.scratch.scan_grid = sg;
@@ -438,10 +464,7 @@ fn attack_point(w: &mut World, i: usize, point: V2) {
     }
     // «Здание на линии» (`:7687-7690`): только для оружия со снарядом и только
     // если у типа снаряда взведён `bcheckfriendonline` (`:7688`).
-    let checks_line = wp.weapon_type != crate::weapon::WEAPON_NONE
-        && w.weapons
-            .get(wp.weapon_type as usize)
-            .is_some_and(|t| t.check_friend_on_line);
+    let checks_line = crate::friendlyfire::checks_line(w, &wp);
     if checks_line {
         // `ignoreHnd = goHnd` (`:7690`): сам стрелок — не помеха, что для
         // корабля с собственным `CustomAABB` уже не пустая оговорка.
@@ -503,6 +526,13 @@ pub(crate) fn shoot_point(
     // (рукопашное «оружие» без снаряда отсеяно строкой выше, N-C136 круг 2).
     mark_strike(w, shooter);
     let damage = shooter_damage(w, shooter, owner_player, wp);
+    // unit.inc/ontagstates.inc:790–814. Высота точки берётся до разброса,
+    // без выбора высоты цели, weapon.script:625–646.
+    let height = shooter
+        .unit()
+        .and_then(|id| w.unit(id))
+        .filter(|unit| w.class_of(unit).is_water())
+        .map(|_| w.map.surface_height_at(at));
     crate::projectile::fire(
         w,
         wp.weapon_type,
@@ -512,7 +542,7 @@ pub(crate) fn shoot_point(
         wp.kind,
         wp.dispersion,
         from,
-        at,
+        (at, height),
         None,
     );
 }
@@ -654,7 +684,7 @@ pub(crate) fn shoot(
     owner_player: u8,
     wp: &crate::class::WeaponClass,
     from: V2,
-    aim: V2,
+    aim: (V2, Option<Fx>),
     trg: Target,
 ) {
     // Признак состоявшегося удара для клиента (N-C136, круг 2) — ниже по
@@ -673,7 +703,8 @@ pub(crate) fn shoot(
         return;
     }
     let use_owner_damage = wt.is_some_and(|t| t.use_owner_damage);
-    let set_trg = use_owner_damage
+    let set_trg = aim.1.is_none()
+        && use_owner_damage
         && matches!(trg, Target::Building(_))
         && matches!(shooter, Target::Unit(_));
     crate::projectile::fire(

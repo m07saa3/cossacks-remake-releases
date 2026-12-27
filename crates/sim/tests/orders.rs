@@ -367,12 +367,91 @@ fn auto_acquired_attack_order_chases_new_and_stationary_target_beyond_search_rad
     w.units[b.index as usize].walking = true;
     w.step(&[]);
     assert_eq!(w.unit(a).unwrap().chase, Some(Target::Unit(b)));
+    // move_idle вынуждает пересчитать STP. На границе 0,125 путь остаётся.
+    w.units[a.index as usize].walking = false;
     w.units[b.index as usize].pos.x += Fx::ONE / 8;
     w.step(&[]);
     assert_eq!(w.unit(a).unwrap().chase, Some(Target::Unit(b)));
+    // unit.script:8051–8068: на дистанции 25 порог пересчёта равен 4.
+    w.units[b.index as usize].pos.x = Fx::from_num(30) + Fx::ONE / 4;
+    w.step(&[]);
+    assert_eq!(w.unit(a).unwrap().chase, Some(Target::Unit(b)));
+    w.units[b.index as usize].pos.x = Fx::from_num(34);
+    w.step(&[]);
+    assert_eq!(w.unit(a).unwrap().chase, Some(Target::Unit(b)));
+    w.step(&[
+        Command::Enqueue {
+            units: vec![a],
+            order: OrderRequest::Move {
+                goal: at(5, 48),
+                attack: false,
+                dir: south(),
+            },
+        },
+        Command::Enqueue {
+            units: vec![a],
+            order: OrderRequest::Move {
+                goal: at(15, 48),
+                attack: false,
+                dir: east(),
+            },
+        },
+    ]);
+    let next = orders::slot(w.unit(a).unwrap(), 1);
+    let tail = orders::slot(w.unit(a).unwrap(), 2);
+    let before = w.unit(a).unwrap().pos;
     w.units[b.index as usize].pos.x += Fx::ONE / 4;
     w.step(&[]);
-    assert!(matches!(w.unit(a).unwrap().order, Order::Idle));
+    let unit = w.unit(a).unwrap();
+    assert_eq!(unit.chase, None);
+    assert_eq!(unit.order, next);
+    assert_eq!(unit.queue, [tail]);
+    assert!(unit.pos.y > before.y);
+}
+
+#[test]
+fn background_chase_keeps_the_projected_endpoint_until_the_projection_changes() {
+    let mut w = world();
+    for y in 0..64 {
+        w.map.set_blocked(14, y, true);
+    }
+    let a = w.spawn(0, CLASS_PIKEMAN, at(5, 32));
+    w.step(&[Command::Move {
+        units: vec![a],
+        goal: at(5, 48),
+        attack: true,
+        dir: south(),
+    }]);
+    // Конец предыдущего марша не должен участвовать в проверке новой STO.
+    let march = w.unit(a).unwrap().order;
+    let b = w.spawn(1, CLASS_PIKEMAN, at(10, 32));
+    w.units[a.index as usize].search_timer = 0;
+    w.step(&[]);
+    assert_eq!(w.unit(a).unwrap().chase, Some(b.into()));
+    // Проекция меняется ещё внутри радиуса поиска, когда цель
+    // пересекает границу. Затем цель уходит за предел поиска.
+    w.units[b.index as usize].pos = at(17, 32);
+    w.step(&[]);
+    w.units[b.index as usize].pos = at(19, 32);
+    w.step(&[Command::Enqueue {
+        units: vec![a],
+        order: OrderRequest::Move {
+            goal: at(15, 48),
+            attack: false,
+            dir: east(),
+        },
+    }]);
+    let tail = orders::slot(w.unit(a).unwrap(), 1);
+    let before = w.unit(a).unwrap().pos;
+    w.step(&[]);
+    assert_eq!(w.unit(a).unwrap().chase, Some(b.into()));
+    assert!(w.unit(a).unwrap().pos.x > before.x);
+    w.units[b.index as usize].pos.y += Fx::ONE;
+    w.step(&[]);
+    let unit = w.unit(a).unwrap();
+    assert_eq!(unit.chase, None);
+    assert_eq!(unit.order, march);
+    assert_eq!(unit.queue, [tail]);
 }
 
 /// Долг пакета Я3: «мортира с `searchradius = 0` роняет даже явную цель».

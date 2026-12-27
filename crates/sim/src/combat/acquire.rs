@@ -5,6 +5,7 @@ use super::deaths::ring_tiles;
 use super::priest::acquire_priest;
 use super::range::{region_reachable, seeks};
 use super::*;
+use crate::topology::Topology;
 
 /// gc_unit_runawaydelay = 1.3 с (dmscript.global:198; unit.script:8156–8158).
 pub(crate) const RUNAWAY_DELAY_TICKS: u8 = (crate::TICK_RATE * 13 / 10) as u8;
@@ -136,7 +137,7 @@ pub(crate) fn acquire(w: &mut World) {
                 continue;
             }
             match weapon {
-                Some(_) => attack_order(w, i, target, lock, priest),
+                Some(_) => attack_order(w, i, &topo, target, lock, priest),
                 // Исполнять приказ нечем: `_unit_GetWeaponToAttackIndex` не
                 // выберет ствола, `_unit_TryAttack` вернёт `targetnotvalid`, и
                 // приказ снимается (unit.script:8168-8175).
@@ -195,9 +196,7 @@ pub(crate) fn acquire(w: &mut World) {
         // держит позицию — цель годится только в пределах оружия.
         let squad_ix = w.units[i].squad.map(|s| s as usize);
         let squad_gate = squad_ix.is_some_and(|s| w.squads[s].alive && !w.squads[s].aggressive);
-        let stand = w.units[i].stand_ground
-            && !matches!(w.units[i].order, Order::Move { .. })
-            && !matches!(crate::orders::slot(&w.units[i], 1), Order::Move { .. });
+        let stand = holds_position(&w.units[i]);
         let gated = stand || squad_gate;
 
         // Регион-гейт и стойка GUARD. `bmelee := maxRad <= 3.5`
@@ -253,19 +252,17 @@ pub(crate) fn acquire(w: &mut World) {
                     let delta = pos - my_pos;
                     let far = out_of_max_range(delta, effective_range(w, i, tid, pos, &wp));
                     let close = delta.len_sq() < wp.range_min * wp.range_min;
-                    let keep = if gated {
-                        !far && !close
-                    } else {
-                        !far || chase_allowed(w, i, tid, pos, lim, false)
-                    };
-                    if keep && region_reachable(w, i, &topo, my_region, is_melee, wrange, pos) {
+                    if !gated && far && !pursue(w, i, &topo, tid, pos, wp.range_max, Some(lim)) {
+                        crate::movement::cancel_chase(w, i);
+                        continue;
+                    }
+                    if !gated || (!far && !close) {
                         w.units[i].weapon_slot = slot;
                         continue;
                     }
                 }
             }
-            crate::orders::interrupt_attack(&mut w.units[i]);
-            w.units[i].chase = None;
+            crate::movement::cancel_chase(w, i);
         }
 
         // На воде нет запасного поиска по курсу (nothing.inc:194,268–353).
@@ -339,7 +336,7 @@ pub(crate) fn acquire(w: &mut World) {
                         false,
                         true,
                     );
-                    attack_order(w, i, target, false, false);
+                    attack_order(w, i, &topo, target, false, false);
                     if let Some(s) = squad_ix.filter(|&s| w.squads[s].alive) {
                         w.squads[s].aggressive = true;
                     }
@@ -543,6 +540,8 @@ pub(crate) fn acquire(w: &mut World) {
             }
         });
         if let Some(t) = chosen {
+            // Новая STO. Конец марша не относится к погоне (unit.script:8094–8100).
+            w.units[i].track_end = None;
             w.units[i].chase = Some(t);
             // Юнит пошёл в бой — оружие в руках (`weapontag := wtag`,
             // unit.script:8145).
@@ -650,23 +649,18 @@ fn select_slots(w: &mut World) {
                     let squad = &w.squads[s as usize];
                     squad.alive && !squad.aggressive
                 });
-                let stand = w.units[i].stand_ground || squad_gate;
+                let stand = squad_gate || holds_position(&w.units[i]);
                 let far =
                     out_of_max_range(tpos - w.units[i].pos, effective_range(w, i, tid, tpos, &wp));
                 if stand && (close || far) {
-                    w.units[i].chase = None;
-                    crate::orders::interrupt_attack(&mut w.units[i]);
+                    crate::movement::cancel_chase(w, i);
                 } else {
                     prepare_chase(w, i, tid, tpos, close, stand);
                 }
             }
         } else {
             // weapon = -1: unit.script:8168–8175.
-            if matches!(w.units[i].order, Order::Attack { .. }) {
-                crate::orders::finish(&mut w.units[i]);
-            }
-            crate::orders::interrupt_attack(&mut w.units[i]);
-            w.units[i].chase = None;
+            crate::movement::cancel_chase(w, i);
         }
     }
 }
@@ -702,18 +696,78 @@ pub(super) fn open_candidate(w: &World, i: usize, target: Target, pos: V2) -> bo
         .is_some_and(|(slot, wp)| !crate::terrain_fire::unit_blocked(w, i, slot, &wp, pos, false))
 }
 
-/// unit.script:8088–8100: новая STO или сохранённый конец пути разрешают
-/// погоню за пределами поиска. Проекция в свой регион делается при движении.
-fn chase_allowed(w: &World, i: usize, target: Target, pos: V2, search: Fx, lock: bool) -> bool {
-    lock || (pos - w.units[i].pos).len_sq() <= search * search
-        || w.units[i].chase != Some(target)
-        || match target {
-            Target::Building(_) => true,
-            Target::Unit(id) => w.units[i].track_end.map_or_else(
-                || w.unit(id).is_some_and(|u| !u.walking),
-                |end| (end - pos).len_sq() <= Fx::ONE / 64, // 0,125 тайла, unit.script:8094–8100
-            ),
+/// unit.script:8035. Приказ движения в одном из первых двух слотов
+/// разрешает подход. Сам флаг bstandground при этом запрещает пересчёт STP.
+fn holds_position(u: &crate::world::Unit) -> bool {
+    u.stand_ground
+        && !matches!(u.order, Order::Move { .. })
+        && !matches!(crate::orders::slot(u, 1), Order::Move { .. })
+}
+
+/// unit.script:8041–8067, dmscript.global:817. Порог пересчёта STP
+/// зависит от расстояния до цели, а не от длины оставшегося пути.
+fn refresh_stp(distance: Fx, displacement_sq: Fx) -> bool {
+    let limit = if distance > Fx::from_num(10) {
+        distance / 5
+    } else if distance > Fx::from_num(5) {
+        distance / 4
+    } else if distance > Fx::from_num(3) {
+        distance / 7
+    } else {
+        Fx::ONE / 2
+    }
+    .min(Fx::from_num(4));
+    displacement_sq > limit * limit
+}
+
+/// unit.script:8035–8068,8088–8147. У нас track_end служит также
+/// приближением сохранённой STP. Сначала сравниваем, затем меняем путь.
+fn pursue(
+    w: &mut World,
+    i: usize,
+    topo: &Topology,
+    target: Target,
+    pos: V2,
+    range: Fx,
+    search: Option<Fx>,
+) -> bool {
+    let u = &w.units[i];
+    let distance_sq = (pos - u.pos).len_sq();
+    let new_target = u.chase != Some(target);
+    if w.class_of(u).is_water() {
+        return new_target
+            || search.is_none_or(|limit| distance_sq <= limit * limit)
+            || matches!(target, Target::Building(_))
+            || target
+                .unit()
+                .and_then(|id| w.unit(id))
+                .is_some_and(|t| !t.walking);
+    }
+    let old = if new_target { None } else { u.track_end };
+    if let Some(end) = old {
+        if matches!(target, Target::Building(_))
+            || u.stand_ground
+            || (u.walking && !refresh_stp((pos - u.pos).len(), (end - pos).len_sq()))
+        {
+            return true;
         }
+    }
+    let Some(stp) = crate::movement::chase_destination(w, topo, i, target, pos, range) else {
+        return false;
+    };
+    // При пустом треке принимаем первую доступную точку. В оригинале
+    // индекс −1 не заполняет координаты (cossacks.exe:0x0064da04).
+    if let Some(end) = old {
+        // Половина gc_objectEpsilonDist, unit.script:8095–8100,8134–8147.
+        if (end - stp).len_sq() <= Fx::ONE / 64 {
+            return true;
+        }
+        if search.is_some_and(|limit| distance_sq > limit * limit) {
+            return false;
+        }
+    }
+    w.units[i].track_end = Some(stp);
+    true
 }
 
 fn prepare_chase(w: &mut World, i: usize, target: Target, pos: V2, close: bool, stand: bool) {
@@ -769,7 +823,14 @@ pub(super) fn can_retreat(stand_ticks: u8) -> bool {
 /// Пункт 3 чинит долг пакета Я3 «мортира роняет даже явную цель»: у мортиры
 /// `searchradius = 0` (`unit.script:1781`), и цель, назначенная игроком,
 /// раньше сбрасывалась гистерезисом `2×detect = 0` на первом же тике.
-fn attack_order(w: &mut World, i: usize, target: Target, lock: bool, priest: bool) {
+fn attack_order(
+    w: &mut World,
+    i: usize,
+    topo: &Topology,
+    target: Target,
+    lock: bool,
+    priest: bool,
+) {
     let my_owner = w.units[i].owner;
     let my_pos = w.units[i].pos;
     let valid = w
@@ -799,28 +860,20 @@ fn attack_order(w: &mut World, i: usize, target: Target, lock: bool, priest: boo
     let Some((_, tpos)) = valid else {
         // Невалидный attackobj: снять только этот приказ и выйти из
         // action_attack (miscext.script:306–315; unit.script:8361–8376).
-        crate::orders::interrupt_attack(&mut w.units[i]);
-        crate::orders::finish(&mut w.units[i]);
-        w.units[i].chase = None;
+        crate::movement::cancel_chase(w, i);
         return;
     };
     if w.units[i].chase == Some(target) && attack_clip_blocks_move(w, i) {
         return;
     }
     let Some((slot, wp)) = weapon_for_target(w, i, target, tpos) else {
-        crate::orders::interrupt_attack(&mut w.units[i]);
-        crate::orders::finish(&mut w.units[i]);
-        w.units[i].chase = None;
+        crate::movement::cancel_chase(w, i);
         return;
     };
     let delta = tpos - my_pos;
     let far = out_of_max_range(delta, effective_range(w, i, target, tpos, &wp));
     let close = delta.len_sq() < wp.range_min * wp.range_min;
-    // `bStandGround := bstandground and (orders[0] <> move) and (orders[1] <>
-    // move)` (unit.script:8035): приказ атаки — не move, а слот 1 проверяем
-    // так же, как оригинал.
-    let stand = w.units[i].stand_ground
-        && !matches!(crate::orders::slot(&w.units[i], 1), Order::Move { .. });
+    let stand = holds_position(&w.units[i]);
     let mut detect = w.classes[w.units[i].class as usize].search_radius();
     if w.classes[w.units[i].class as usize].min_attack_radius() < melee_radius()
         && matches!(crate::orders::slot(&w.units[i], 1), Order::Guard { .. })
@@ -828,11 +881,18 @@ fn attack_order(w: &mut World, i: usize, target: Target, lock: bool, priest: boo
         detect = detect.min(guard_chase_radius());
     }
     if (stand && (far || close))
-        || (!stand && far && !chase_allowed(w, i, target, tpos, detect, lock))
+        || (far
+            && !pursue(
+                w,
+                i,
+                topo,
+                target,
+                tpos,
+                wp.range_max,
+                (!lock).then_some(detect),
+            ))
     {
-        crate::orders::interrupt_attack(&mut w.units[i]);
-        crate::orders::finish(&mut w.units[i]);
-        w.units[i].chase = None;
+        crate::movement::cancel_chase(w, i);
         return;
     }
     w.units[i].weapon_slot = slot;
@@ -1004,4 +1064,25 @@ fn runaway_dist() -> Fx {
 /// `gc_objectEpsilonDist*3 = 0.75` (`dmscript.global:817`) — минимальный отход.
 fn runaway_min() -> Fx {
     Fx::from_num(3) / 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_displacement_must_exceed_the_distance_dependent_limit() {
+        // unit.script:8051–8067. В точке излома действует нижняя ветка.
+        for (distance, limit) in [
+            (3, Fx::ONE / 2),
+            (5, Fx::from_num(5) / 7),
+            (10, Fx::from_num(10) / 4),
+            (15, Fx::from_num(3)),
+            (25, Fx::from_num(4)),
+        ] {
+            let distance = Fx::from_num(distance);
+            assert!(!refresh_stp(distance, limit * limit));
+            assert!(refresh_stp(distance, limit * limit + Fx::DELTA));
+        }
+    }
 }

@@ -147,6 +147,73 @@ impl Map {
         self.nearest_free_loco(p, max_r, Locomotion::Land)
     }
 
+    /// N-K111. Проверка центра группы по базовому тегу и приоритетам
+    /// объектов. У здания 80, у стены 95 (refbuilding.prop:43,
+    /// dmscript.global:86–92). Тег 1 обходит даже проверку объектов.
+    /// squad.script:729–735, cossacks.exe:0x84a812–0x84a92f.
+    fn group_cell_allowed(&self, x: i32, z: i32, loco: Locomotion) -> bool {
+        let Some(i) = self.half_idx(x, z) else {
+            return false;
+        };
+        let base = self.tags[i];
+        if base == 1 {
+            return true;
+        }
+        match loco {
+            Locomotion::Land => base < TAG_STRETCHLAND && !self.wall_occupied(i),
+            Locomotion::Ship => {
+                base == TAG_WATER && self.occupied[i] == 0 && !self.wall_occupied(i)
+            }
+        }
+    }
+
+    /// onmousedown.inc:823, cossacks.exe:0x84a5b5–0x84a7cd.
+    /// None оставляет исходные координаты. Радиус ограничивает поиск
+    /// строго сверху, при неположительном радиусе берётся дальняя граница.
+    pub(crate) fn project_group_center(&self, p: V2, radius: i32, loco: Locomotion) -> Option<V2> {
+        let (x, z) = half_cell_of(p);
+        if self.group_cell_allowed(x, z, loco) {
+            return Some(p);
+        }
+        // За картой отклоняется только клетка (0x84a7de–0x84a800).
+        // После отказа 0x84a5ec ведёт к поиску. До первого пересечения
+        // с картой все кольца целиком снаружи, их можно пропустить.
+        let width = self.half_width();
+        let height = self.half_height();
+        let first = 1.max(-x).max(x - width + 1).max(-z).max(z - height + 1);
+        let far = x.max(width - x).max(z).max(height - z);
+        let limit = if radius > 0 { radius.min(far) } else { far };
+        for r in first..limit {
+            let mut best = None;
+            let mut score = i32::MAX;
+            // При равной оценке остаётся первый кандидат. См. порядок
+            // сторон и строгие сравнения cossacks.exe:0x84a678–0x84a77e.
+            for i in 0..=2 * r {
+                let distance = (r - i).abs();
+                if distance >= score {
+                    continue;
+                }
+                let candidates = [
+                    (x - r, z - r + i),
+                    (x + r, z - r + i),
+                    (x - r + i, z - r),
+                    (x - r + i, z + r),
+                ];
+                for (hx, hz) in candidates {
+                    if self.group_cell_allowed(hx, hz, loco) {
+                        best = Some(half_cell_center(hx, hz));
+                        score = distance;
+                        break;
+                    }
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+        }
+        None
+    }
+
     /// [`Map::nearest_free`] для заданного способа передвижения.
     pub fn nearest_free_loco(&self, p: V2, max_r: i32, loco: Locomotion) -> Option<V2> {
         self.nearest_free_where(p, max_r, loco, |_| true)
@@ -287,6 +354,127 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_center_checks_base_and_objects_separately() {
+        let mut map = Map::open(32, 32);
+        let p = V2::new(
+            Fx::from_num(10) + Fx::ONE / 8,
+            Fx::from_num(10) + Fx::ONE / 3,
+        );
+        for (tag, land, water) in [
+            (TAG_BUILDING, true, false),
+            (TAG_STRETCHLAND, false, false),
+            (TAG_WATER, false, true),
+            (TAG_WALL, false, false),
+            (1, true, true),
+        ] {
+            map.set_tag_both(20, 20, tag);
+            for (loco, allowed) in [(Locomotion::Land, land), (Locomotion::Ship, water)] {
+                assert_eq!(map.project_group_center(p, 1, loco), allowed.then_some(p));
+            }
+        }
+        map.set_tag_both(20, 20, TAG_NONE);
+        map.add_occupancy(20, 20, 1);
+        assert_eq!(map.project_group_center(p, -1, Locomotion::Land), Some(p));
+        map.set_tag_both(20, 20, TAG_WATER);
+        assert!(!map.group_cell_allowed(20, 20, Locomotion::Land));
+        assert!(!map.group_cell_allowed(20, 20, Locomotion::Ship));
+        map.set_tag_both(20, 20, TAG_NONE);
+        map.add_occupancy_tagged(20, 20, 1, true);
+        assert!(!map.group_cell_allowed(20, 20, Locomotion::Land));
+        map.set_tag_both(20, 20, 1);
+        assert!(map.group_cell_allowed(20, 20, Locomotion::Land));
+        assert!(map.group_cell_allowed(20, 20, Locomotion::Ship));
+    }
+
+    #[test]
+    fn group_center_uses_first_successful_ring_and_exclusive_limit() {
+        let mut map = Map::open(32, 32);
+        for z in 0..map.half_height() {
+            for x in 0..map.half_width() {
+                map.set_tag_both(x, z, TAG_TERRAIN);
+            }
+        }
+        let p = half_cell_center(32, 32);
+        assert_eq!(map.project_group_center(p, -1, Locomotion::Land), None);
+        map.set_tag_both(49, 32, TAG_NONE);
+        assert_eq!(
+            map.project_group_center(p, -1, Locomotion::Land),
+            Some(half_cell_center(49, 32))
+        );
+        assert_eq!(map.project_group_center(p, 7, Locomotion::Land), None);
+        assert_eq!(map.project_group_center(p, 17, Locomotion::Land), None);
+        assert_eq!(
+            map.project_group_center(V2::from_int(-1, 0), -1, Locomotion::Land),
+            Some(half_cell_center(49, 32))
+        );
+        map.set_tag_both(19, 19, TAG_NONE);
+        map.set_tag_both(20, 18, TAG_NONE);
+        assert_eq!(
+            map.project_group_center(half_cell_center(20, 20), -1, Locomotion::Land),
+            Some(half_cell_center(19, 19))
+        );
+    }
+
+    /// N-K111. Сдвиг центра от передней кромки на 5.4 тайла при
+    /// развороте на обеих границах карты. onmousedown.inc:823,848–855.
+    #[test]
+    fn group_center_outside_map_searches_back_to_both_edges() {
+        let mut map = Map::open(128, 128);
+        let shift = crate::formation::px(32) * 9;
+        let z = Fx::from_num(7) + Fx::from_num(21) / 40;
+        let left = V2::new(-shift, z);
+        let right = V2::new(Fx::from_num(128) - Fx::DELTA + shift, z);
+        for (p, cell) in [(left, 0), (right, 255)] {
+            assert_eq!(map.project_group_center(p, 11, Locomotion::Land), None);
+            for radius in [12, 16, -1] {
+                assert_eq!(
+                    map.project_group_center(p, radius, Locomotion::Land),
+                    Some(half_cell_center(cell, 15))
+                );
+            }
+        }
+        for z in 0..map.half_height() {
+            for x in 0..map.half_width() {
+                map.set_tag_both(x, z, TAG_TERRAIN);
+            }
+        }
+        assert_eq!(map.project_group_center(left, -1, Locomotion::Land), None);
+        assert_eq!(map.project_group_center(right, -1, Locomotion::Land), None);
+    }
+
+    /// N-K111 §2.5. Вход проверки группы парома после обработки кисти.
+    /// Один корабль, шаг 4·0.8·radius (group.script:134–142,
+    /// unit.script:2036–2045, dmscript.global:172,669).
+    #[test]
+    fn ferry_group_center_projects_distant_input_to_shore() {
+        let mut map = Map::open(64, 64);
+        for z in 0..map.half_height() {
+            for x in 0..64 {
+                map.set_tag_both(x, z, TAG_WATER);
+            }
+        }
+        let dir = V2::from_int(1, 0);
+        let visual = half_cell_center(88, 40);
+        let pitch = crate::formation::pitch_px(crate::formation::px(70));
+        let shift = dir.scale(crate::formation::px(pitch) / 2);
+        let p = visual - shift;
+        assert_eq!(half_cell_of(p), (84, 40));
+        assert_eq!(map.project_group_center(p, 21, Locomotion::Ship), None);
+        let q = map.project_group_center(p, -1, Locomotion::Ship).unwrap();
+        assert_eq!(q, half_cell_center(63, 40));
+        // onmousedown.inc:825–843, writemove.inc:85–92. Перед разбросом
+        // единственное место после возврата сдвига совпадает с Q.
+        let front = (visual - q).norm();
+        assert_eq!(front, dir);
+        let anchor = q + shift;
+        assert_eq!(anchor.x, Fx::from_num(33) + Fx::from_num(85) / 100);
+        assert_eq!(
+            crate::formation::slot(anchor, front, pitch, 1, 1, (0, 0), false),
+            q
+        );
+    }
 
     /// §5.4 спеки: слои независимы. Тег в слое зданий не мешает юниту, и
     /// наоборот.

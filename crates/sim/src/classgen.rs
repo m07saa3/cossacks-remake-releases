@@ -1305,11 +1305,14 @@ fn convert_building(spec: &BuildingSpec) -> BuildingClass {
             .roll_deg
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         // `collisionmeshproperty` из `.prop` — экстрактор кладёт короб целиком
-        // (`[minx, maxx, miny, maxy, minz, maxz]`, сотые), ядру нужна только
-        // высота: план держит маска (см. [`BuildingClass::aabb_y`]). Секции
+        // (`[minx, maxx, miny, maxy, minz, maxz]`, сотые). Секции
         // нет — куб шаблона `refbuilding.prop:87`, `:92`.
         aabb_y: spec.aabb.map_or_else(building::default_aabb_y, |b| {
             [hundredths(b[2]), hundredths(b[3])]
+        }),
+        // weapon.script:690–701. У куба шаблона центр XZ нулевой.
+        aabb_center: spec.aabb.map_or(V2::ZERO, |b| {
+            V2::new(ratio(b[0] + b[1], 200), ratio(b[4] + b[5], 200))
         }),
     }
 }

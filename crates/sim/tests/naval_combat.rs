@@ -168,10 +168,9 @@ fn full_hp(w: &World, id: UnitId) -> i32 {
 
 // ---- §7.1 бортовой залп ---------------------------------------------------
 
-/// Фрегат (оба борта) по цели прямо по носу доворачивает на траверз:
-/// `vecangle = 0 >= 180 − 180` → `angle + 90` (unit.script:8246-8247), то есть
-/// курс `(−t.y, t.x)` = юг в наших осях; пока корпус не довернулся — выстрела
-/// нет (`bTurn`, `:8260`), доворот `4.45` °/тик.
+/// Фрегат по цели прямо по носу доворачивает на траверз. Угол от
+/// up = −X равен 180°, первым проходит левый борт (unit.script:8245–8247).
+/// Поворот +90° даёт курс −Z. До конца доворота залпа нет (:8260).
 #[test]
 fn frigate_turns_broadside_before_the_first_shot() {
     let (mut w, s, t) = duel(CLASS_FRIGATE, sim::weapon::WEAPON_NONE);
@@ -182,14 +181,14 @@ fn frigate_turns_broadside_before_the_first_shot() {
     assert_eq!(hp(&w, t), full, "во время доворота залпа нет");
     let f = w.unit(s).unwrap().facing;
     assert!(
-        f.y > Fx::ZERO && f.x > Fx::ZERO,
-        "курс уходит от востока к югу: {f:?}"
+        f.y < Fx::ZERO && f.x > Fx::ZERO,
+        "курс уходит от востока к северу: {f:?}"
     );
     for _ in 0..60 {
         w.step(&[]);
     }
     let f = w.unit(s).unwrap().facing;
-    assert!(f.y > ratio(95, 100), "траверз: нос на юг, {f:?}");
+    assert!(f.y < -ratio(95, 100), "траверз: нос на север, {f:?}");
     assert!(hp(&w, t) < full, "после доворота — залп");
     assert!(
         (w.unit(s).unwrap().pos - Map::tile_center(20, 30)).len() < ratio(1, 2),
@@ -253,23 +252,22 @@ fn broadside_table_matches_the_script() {
     let n = |x: i64, y: i64| V2::new(Fx::from_num(x), Fx::from_num(y)).norm();
     let bf = sim::naval::broadside_facing;
     let both = SHOT_LEFT | SHOT_RIGHT;
-    // Оба борта: цель по носу и по корме — `+90` (четверть оборота, цель
-    // остаётся на левом борту); цель уже на траверзе — доворота нет.
-    assert_eq!(bf(both, east(), n(1, 0)), n(0, 1));
-    assert_eq!(
-        bf(both, east(), n(-1, 0)),
-        n(0, -1),
-        "по корме — тоже `+90`"
-    );
+    // unit.script:7634–7649,8241–8255. При нулевом Cross(up,t).y
+    // оба осевых направления выбирают +90° (левый борт).
+    for dir in [n(1, 0), n(-1, 0), n(0, 1), n(0, -1)] {
+        for target in [dir, V2::new(-dir.x, -dir.y)] {
+            assert_eq!(bf(both, dir, target), V2::new(target.y, -target.x));
+        }
+    }
     assert_eq!(
         bf(both, east(), n(0, -1)),
         east(),
-        "цель на −Z: vecangle > 0, уже на борту"
+        "цель на −Z: vecangle < 0, уже на борту"
     );
     assert_eq!(
         bf(both, east(), n(0, 1)),
         east(),
-        "цель на +Z: vecangle < 0, уже на борту"
+        "цель на +Z: vecangle > 0, уже на борту"
     );
     // Сходимость: после шага доворота требование не меняет знак.
     let step = bf(both, east(), n(1, 0));
@@ -298,6 +296,89 @@ fn broadside_table_matches_the_script() {
 }
 
 // ---- §7.3 свой на линии огня ------------------------------------------------
+
+/// unit.inc/ontagstates.inc:746–774. Первичный луч идёт к центру,
+/// вторичный — к прицелу с поправкой по курсу. На втором луче
+/// расходуется только бросок высоты, до оплаты и разброса.
+#[test]
+fn ship_target_uses_the_tag_position_and_second_ray() {
+    for blocked in [false, true] {
+        let mut classes = classes(sim::weapon::W_PPOINTTKOR);
+        let gun = &mut classes[CLASS_FRIGATE as usize].weapons[0];
+        gun.shot_cost[0] = 1;
+        let target = &mut classes[CLASS_HULK as usize];
+        target.sid = "frigate".into();
+        target.explmedia = sim::class::EXPLMEDIA_SHIP;
+        // Коробка препятствия задаётся независимо от .prop фрегата.
+        let mut obstacle = hulk();
+        let half = ratio(1, 10);
+        obstacle.custom_aabb = Some([-half, half, -Fx::ONE, Fx::ONE, -half, half]);
+        let blocker_class = classes.len() as u16;
+        classes.push(obstacle);
+
+        let mut w = World::new(5, sea(), classes);
+        let from = V2::from_int(20, 30);
+        let to = V2::from_int(30, 30);
+        let shooter = w.spawn(0, CLASS_FRIGATE, from);
+        let victim = w.spawn(1, CLASS_HULK, to);
+        w.units[shooter.index as usize].facing = V2::from_int(0, -1);
+        w.units[victim.index as usize].facing = east();
+        w.units[victim.index as usize].search_enemy = false;
+        if blocked {
+            let pos = V2::from_int(25, 30) + V2::new(Fx::ZERO, ratio(3, 10));
+            let ally = w.spawn(0, blocker_class, pos);
+            w.units[ally.index as usize].search_enemy = false;
+        }
+        w.set_resources(0, [100; NUM_RESOURCES]);
+        let mut rng = w.rng.clone();
+        let roll = Fx::from_bits((rng.next_u64() >> 32) as i64);
+        w.step(&[Command::Attack {
+            units: vec![shooter],
+            target: Target::Unit(victim),
+        }]);
+        assert_eq!(w.rng, rng);
+        let unit = w.unit(shooter).unwrap();
+        if blocked {
+            assert_eq!(w.resources(0)[0], 100);
+            assert_eq!(unit.cooldown, 20);
+            assert!(unit.chase.is_none());
+            assert!(!matches!(unit.order, Order::Attack { .. }));
+            assert_eq!(sim::projectile::alive(&w), 0);
+        } else {
+            assert_eq!(w.resources(0)[0], 99);
+            let p = w.projectiles.iter().find(|p| p.alive).unwrap();
+            assert_eq!(p.weapon, sim::weapon::W_NUCL2PKOR);
+            assert_eq!(p.dest, to + V2::new(Fx::ZERO, ratio(6, 10)));
+            assert_eq!(p.dest_y, (Fx::lit("0.05") + roll * Fx::lit("0.075")) / 2);
+            assert_eq!(p.target, None);
+        }
+    }
+}
+
+#[test]
+fn point_fire_uses_surface_height_without_a_target_roll() {
+    let mut classes = classes(sim::weapon::W_PPOINTTKOR);
+    classes[CLASS_FRIGATE as usize].weapons[0].dispersion = Fx::ONE;
+    let mut w = World::new(5, sea(), classes);
+    let from = V2::from_int(20, 30);
+    let point = V2::from_int(30, 30);
+    w.map.set_height(30, 30, Fx::ONE);
+    let shooter = w.spawn(0, CLASS_FRIGATE, from);
+    w.units[shooter.index as usize].facing = V2::from_int(0, -1);
+    let mut rng = w.rng.clone();
+    // weapon.script:625–646. Два броска XZ, без броска высоты.
+    rng.next_u64();
+    rng.next_u64();
+    // Проверяем исполнителя уже установленного приказа.
+    // player.script:2456–2463 фильтрует ручной ввод по bartprepare.
+    w.units[shooter.index as usize].order = Order::AttackPoint { point };
+    w.step(&[]);
+    assert_eq!(w.rng, rng);
+    let p = w.projectiles.iter().find(|p| p.alive).unwrap();
+    assert_ne!(p.dest, point);
+    assert_ne!(w.map.surface_height_at(p.dest), Fx::ONE);
+    assert_eq!(p.dest_y, Fx::ONE);
+}
 
 /// Союзный корабль между стрелком и целью держит луч (`_misc_IsBuildingInRay`,
 /// misc.script:2337-2346, корпус `CustomAABB`): выстрела нет, приказ снят

@@ -667,7 +667,7 @@ pub struct BuildingClass {
     /// ней проходит и падает за ней. Без высоты эти два случая не различить —
     /// долг, названный в `docs/design/m4-explosions.md` §2 п. 1 и п. 8.
     ///
-    /// План короба здесь НЕ хранится: в мировых осях его даёт маска занятости
+    /// Для коллизий план короба в мировых осях даёт маска занятости
     /// ([`Footprint`]), а `.prop` задаёт X/Z в осях модели, повёрнутых на
     /// [`Self::roll_deg`] (у `turbar` короб `3.15×4.30` при крене 135° даёт по
     /// осям мира ромб ≈ `5.3×5.3` — это и есть маска `12×11` полуклеток).
@@ -677,6 +677,10 @@ pub struct BuildingClass {
     /// так живут 17 из 369 `.prop` зданий, у которых своей секции нет.
     #[serde(default = "default_aabb_y")]
     pub aabb_y: [Fx; 2],
+    /// Центр XZ короба в локальных осях объекта до поворота. Нужен для
+    /// прицеливания по зданию (weapon.script:690–701), см. turbar.prop:62–67.
+    #[serde(default)]
+    pub aabb_center: V2,
 }
 
 /// `Y` короба шаблона зданий `refbuilding.prop:87`, `:92` — `−0.5…0.5`.
@@ -828,6 +832,7 @@ impl BuildingClass {
             // контур (см. [`Self::resource_point`]).
             resource_point: None,
             aabb_y: default_aabb_y(),
+            aabb_center: V2::ZERO,
             bwall: false,
             bmarket: false,
             unit_lock: 0,

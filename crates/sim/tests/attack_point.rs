@@ -997,14 +997,15 @@ fn bartprepare_belongs_to_the_tower_and_the_portuguese_port() {
 fn only_bartprepare_buildings_take_the_order() {
     let Some(mut f) = Fix::new() else { return };
     let tower = put(&mut f, 0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     let store = put(&mut f, 0, "eursto", 20, 40);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower, store],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     assert_eq!(
         f.w.building(tower).unwrap().attack_point,
-        Some(v(35, 20)),
+        Some(tower_point),
         "у башни bartprepare стои́т (unit.script:2240)"
     );
     assert_eq!(
@@ -1026,9 +1027,10 @@ fn only_bartprepare_buildings_take_the_order() {
 fn the_tower_shells_an_empty_point() {
     let Some(mut f) = Fix::new() else { return };
     let tower = put(&mut f, 0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     let mut seen = 0usize;
     for _ in 0..4 {
@@ -1038,7 +1040,7 @@ fn the_tower_shells_an_empty_point() {
     assert!(seen > 0, "башня обязана выстрелить по пустой точке");
     assert_eq!(
         f.w.building(tower).unwrap().attack_point,
-        Some(v(35, 20)),
+        Some(tower_point),
         "приказ обстрела бессрочный: сам он не кончается"
     );
     assert!(
@@ -1054,11 +1056,12 @@ fn the_tower_shells_an_empty_point() {
 fn the_order_closes_the_towers_auto_search() {
     let Some(mut f) = Fix::new() else { return };
     let tower = put(&mut f, 0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     // Враг стоит ровно в окне детекта башни (550 px = 10.31 тайла и дальше).
     f.spawn(1, "musketeer", 32, 20);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     f.run(3);
     assert_eq!(
@@ -1120,10 +1123,11 @@ fn a_friendly_building_on_the_line_blocks_the_shot() {
 fn an_enemy_building_and_a_wall_do_not_block_the_line() {
     let Some(mut f) = Fix::new() else { return };
     let tower = put(&mut f, 0, "eurtow", 20, 20);
-    put(&mut f, 1, "eursto", 27, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
+    put(&mut f, 1, "eursto", 24, 26);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     f.w.step(&[]);
     assert!(
@@ -1133,17 +1137,18 @@ fn an_enemy_building_and_a_wall_do_not_block_the_line() {
 
     // Своя СТЕНА на линии — тоже не держит.
     let walled = put(&mut f, 0, "eurtow", 20, 40);
+    let walled_point = f.w.building(walled).unwrap().pos() + v(9, 12);
     let wall = bcls(&f, "eurswa");
     assert!(
         f.w.building_classes[wall as usize].is_wall(),
         "eurswa — стена по objprop.bwall"
     );
-    f.w.place_building_forced(0, wall, v(27, 40))
+    f.w.place_building_forced(0, wall, v(24, 46))
         .expect("стена встала");
     let before = sim::projectile::alive(&f.w);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![walled],
-        point: v(35, 40),
+        point: walled_point,
     }]);
     assert!(
         sim::projectile::alive(&f.w) > before,
@@ -1151,7 +1156,7 @@ fn an_enemy_building_and_a_wall_do_not_block_the_line() {
     );
     assert_eq!(
         f.w.building(walled).unwrap().attack_point,
-        Some(v(35, 40)),
+        Some(walled_point),
         "приказ остался: препятствия не было"
     );
 }
@@ -1228,19 +1233,23 @@ fn check_friend_on_line_is_on_by_default_and_off_by_name() {
 fn the_buildings_order_survives_a_snapshot() {
     let Some(mut f) = Fix::new() else { return };
     let tower = put(&mut f, 0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     f.run(5);
-    assert_eq!(f.w.building(tower).unwrap().attack_point, Some(v(35, 20)));
+    assert_eq!(f.w.building(tower).unwrap().attack_point, Some(tower_point));
     let bytes = sim::snapshot::save(&f.w).expect("снапшот");
     let back = sim::snapshot::load(&bytes).expect("восстановление");
     assert_eq!(
         sim::snapshot::state_hash(&f.w),
         sim::snapshot::state_hash(&back)
     );
-    assert_eq!(back.building(tower).unwrap().attack_point, Some(v(35, 20)));
+    assert_eq!(
+        back.building(tower).unwrap().attack_point,
+        Some(tower_point)
+    );
 }
 
 /// `bEnoughRes` считается ДО луча (`unit.script:8524` против `:8531`), и
@@ -1254,19 +1263,20 @@ fn the_buildings_order_survives_a_snapshot() {
 fn no_iron_keeps_the_order_and_costs_nothing() {
     let Some(mut f) = Fix::new() else { return };
     let tower = put(&mut f, 0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     let mut res = f.w.resources(0);
     res[sim::economy::RES_IRON as usize] = 9;
     f.w.set_resources(0, res);
 
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     f.run(5);
     assert_eq!(sim::projectile::alive(&f.w), 0, "нечем стрелять");
     assert_eq!(
         f.w.building(tower).unwrap().attack_point,
-        Some(v(35, 20)),
+        Some(tower_point),
         "нехватка ресурсов приказ НЕ снимает (unit.script:8525-8564)"
     );
     assert_eq!(
@@ -1303,10 +1313,11 @@ fn no_iron_keeps_the_order_and_costs_nothing() {
 fn the_portuguese_port_shells_a_point_too() {
     let Some(mut f) = Fix::new() else { return };
     let port = put(&mut f, 0, "porpor", 20, 20);
+    let port_point = f.w.building(port).unwrap().pos() + v(9, 12);
     let before = f.w.resources(0);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![port],
-        point: v(35, 20),
+        point: port_point,
     }]);
     assert!(
         sim::projectile::alive(&f.w) > 0,
@@ -1314,7 +1325,7 @@ fn the_portuguese_port_shells_a_point_too() {
     );
     assert_eq!(
         f.w.building(port).unwrap().attack_point,
-        Some(v(35, 20)),
+        Some(port_point),
         "приказ бессрочный"
     );
     let after = f.w.resources(0);
@@ -1348,10 +1359,11 @@ fn the_portuguese_port_shells_a_point_too() {
 fn a_bad_point_drops_the_order_without_waiting_out_the_barrel_pause() {
     let Some(mut f) = Fix::new() else { return };
     let tower = put(&mut f, 0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     // Годная точка — залп и пауза ствола.
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     assert!(sim::projectile::alive(&f.w) > 0, "залп по годной точке");
     let paused = f.w.building(tower).unwrap().cooldown;

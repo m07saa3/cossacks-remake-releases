@@ -695,7 +695,11 @@ fn tower_shot_is_a_chain_of_three_flying_projectiles() {
     rich(&mut w);
     let tower = w.place_building(0, 0, tenths(200, 200)).unwrap();
     // Цель в окне [10.3125, 28.125] тайла.
-    let victim = w.spawn(1, CLASS_PIKEMAN, tenths(350, 200)); // 15 тайлов
+    let victim = w.spawn(
+        1,
+        CLASS_PIKEMAN,
+        w.building(tower).unwrap().pos() + V2::from_int(9, 12),
+    ); // 15 тайлов
     w.step(&[]);
     assert_eq!(
         w.building(tower).unwrap().chase,
@@ -723,7 +727,11 @@ fn tower_shot_costs_iron_and_coal() {
     let mut w = world().with_building_classes(vec![scenario::m1_tower_class()]);
     w.set_resources(0, [0, 0, 0, 0, 100, 100]);
     let tower = w.place_building(0, 0, tenths(200, 200)).unwrap();
-    let _victim = w.spawn(1, CLASS_PIKEMAN, tenths(350, 200)); // 15 тайлов, в кольце
+    let _victim = w.spawn(
+        1,
+        CLASS_PIKEMAN,
+        w.building(tower).unwrap().pos() + V2::from_int(9, 12),
+    ); // 15 тайлов, в кольце
     w.step(&[]);
     assert_eq!(
         w.building(tower).unwrap().cooldown,
@@ -744,7 +752,11 @@ fn tower_without_ammo_holds_fire_and_keeps_target() {
     // Железа хватает, угля нет: расход атомарный, ничего не списывается.
     w.set_resources(0, [0, 0, 0, 0, 100, 5]);
     let tower = w.place_building(0, 0, tenths(200, 200)).unwrap();
-    let victim = w.spawn(1, CLASS_PIKEMAN, tenths(350, 200));
+    let victim = w.spawn(
+        1,
+        CLASS_PIKEMAN,
+        w.building(tower).unwrap().pos() + V2::from_int(9, 12),
+    );
     w.step(&[]);
     assert_eq!(
         w.building(tower).unwrap().chase,
@@ -785,8 +797,8 @@ fn tower_no_dispersion() -> BuildingClass {
 /// ядра, плюс `customexplosions[grass] = PUEXP` (`weapon.script:579`) —
 /// 900 − 40 = 860, плюс его же 20..40 отложенных точек `POINTOTVZRIV`
 /// (`:550`) по 100 без вычета брони, из которых в круг 0.28125 тайла вокруг
-/// цели на этом сиде попали две. Итого 1360.
-/// А юнит, стоящий в 2.4 тайла от башни, получает вторую «дробину»:
+/// цели попадает только часть.
+/// А юнит, стоящий в 2.4 тайла от бойницы, получает вторую «дробину»:
 /// 256 − 40 = 216 (у `PUSSTRELA1` ни `childs`, ни `customexplosions` нет).
 #[test]
 fn tower_canister_bursts_near_the_muzzle_and_only_the_ball_reaches_the_target() {
@@ -796,8 +808,15 @@ fn tower_canister_bursts_near_the_muzzle_and_only_the_ball_reaches_the_target() 
     let at = w.building(tower).unwrap().pos();
     // Ближний — ровно в точке разрыва второй «дробины» (2.4 тайла),
     // дальний — в 15 тайлах, внутри окна [10.3125, 28.125].
-    let near = w.spawn(1, CLASS_PIKEMAN, at + V2::new(ratio(24, 10), Fx::ZERO));
-    let far = w.spawn(1, CLASS_PIKEMAN, at + V2::new(Fx::from_num(15), Fx::ZERO));
+    let far = w.spawn(1, CLASS_PIKEMAN, at + V2::from_int(9, 12));
+    let mut preview = w.clone();
+    preview.step(&[]);
+    let pellet = preview
+        .projectiles
+        .iter()
+        .find(|p| p.weapon == weapon::W_PUSSTRELA1)
+        .unwrap();
+    let near = w.spawn(1, CLASS_PIKEMAN, pellet.burst(&preview.weapons));
     // Обоим завышен hp: 90 у пикинёра меньше и ядра (300), и «дробины» (216),
     // а измерять надо ВЕЛИЧИНУ урона, а не факт смерти.
     let hp0 = 5000;
@@ -810,10 +829,21 @@ fn tower_canister_bursts_near_the_muzzle_and_only_the_ball_reaches_the_target() 
         "ближний в мёртвой зоне целью не становится"
     );
     assert_eq!(sim::projectile::alive(&w), 3);
-    // Ждём, пока разлетится вся цепочка (ядро летит 15/22.8 с ≈ 14 тиков),
-    // плюс до 13 тиков на отложенные точки `POINTOTVZRIV` (кирпич N-K96,
-    // `miscext2.script:703-704`).
-    for _ in 0..20 {
+    let pellet = w
+        .projectiles
+        .iter()
+        .find(|p| p.weapon == weapon::W_PUSSTRELA1)
+        .unwrap();
+    assert_eq!(w.unit(near).unwrap().pos, pellet.burst(&w.weapons));
+    // Меряем урон ровно в тик разрыва по фактическому взрывателю ядра.
+    // Отложенные точки POINTOTVZRIV срабатывают позже (miscext2.script:703-704).
+    let fuse = w
+        .projectiles
+        .iter()
+        .find(|p| p.weapon == weapon::W_NUCL2PTOW)
+        .unwrap()
+        .fuse;
+    for _ in 0..=fuse {
         w.step(&[]);
     }
     assert_eq!(sim::projectile::alive(&w), 0, "вся цепочка отработала");
@@ -831,12 +861,11 @@ fn tower_canister_bursts_near_the_muzzle_and_only_the_ball_reaches_the_target() 
     );
     let total = hp0 - w.unit(far).unwrap().hp;
     // Сколько из 20..40 точек ляжет на цель (смещение `rnd·1.3` при
-    // `rnd ≈ 0.36 ± 0.2125`, радиус точки 0.28) — дело сида; у сида этого
-    // мира их шесть (с v125: бросок фазы самопоиска при рождении, N-K126,
-    // сдвинул поток ГПСЧ — до него было три).
+    // `rnd ≈ 0.36 ± 0.2125`, радиус точки 0.28) — дело сида. В поток
+    // добавились четыре выбора бойниц (weapon.script:509,511,515–516,1116–1118).
     assert_eq!(
-        total, 1760,
-        "цепочка ядра: 300 (NUCL2PTOW) + 860 (PUEXP) + 6×100 (POINTOTVZRIV)"
+        total, 1960,
+        "цепочка ядра: 300 (NUCL2PTOW) + 860 (PUEXP) + 8×100 (POINTOTVZRIV)"
     );
     assert_eq!(
         hp0 - w.unit(near).unwrap().hp,
@@ -856,8 +885,8 @@ fn tower_ignores_a_jammer_inside_its_dead_zone() {
     let tower = w.place_building(0, 0, tenths(200, 200)).unwrap();
     let at = w.building(tower).unwrap().pos();
     // Глушитель в 2.8 тайла — ближе detectradiusmin; жертва в 15 тайлах.
-    let jammer = w.spawn(1, CLASS_PIKEMAN, at + V2::new(Fx::ZERO, ratio(28, 10)));
-    let victim = w.spawn(1, CLASS_PIKEMAN, at + V2::new(Fx::from_num(15), Fx::ZERO));
+    let jammer = w.spawn(1, CLASS_PIKEMAN, at + V2::new(Fx::ZERO, -ratio(28, 10)));
+    let victim = w.spawn(1, CLASS_PIKEMAN, at + V2::from_int(9, 12));
     // Жертве завышен hp, чтобы пережить несколько залпов: считаем ВЫСТРЕЛЫ.
     let hp0 = 5000;
     w.units[victim.index as usize].hp = hp0;
@@ -896,11 +925,11 @@ fn tower_takes_targets_in_the_ring_and_drops_them_in_the_dead_zone() {
     let tower = w.place_building(0, 0, tenths(200, 200)).unwrap();
     let at = w.building(tower).unwrap().pos();
     // 11 тайлов — внутри кольца (10.3125 … 26.25).
-    let v = w.spawn(1, CLASS_PIKEMAN, at + V2::new(Fx::from_num(11), Fx::ZERO));
+    let v = w.spawn(1, CLASS_PIKEMAN, at + V2::new(Fx::ZERO, Fx::from_num(11)));
     w.step(&[]);
     assert_eq!(w.building(tower).unwrap().chase, Some(Target::Unit(v)));
     // Двигаем цель в мёртвую зону — башня её отпускает.
-    w.units[v.index as usize].pos = at + V2::new(Fx::from_num(5), Fx::ZERO);
+    w.units[v.index as usize].pos = at + V2::new(Fx::ZERO, Fx::from_num(5));
     w.step(&[]);
     assert_eq!(
         w.building(tower).unwrap().chase,
@@ -918,7 +947,11 @@ fn infantry_never_chases_a_tower_even_under_its_fire() {
     let mut w = world().with_building_classes(vec![scenario::m1_tower_class()]);
     rich(&mut w);
     let tower = w.place_building(0, 0, tenths(200, 200)).unwrap();
-    let p = w.spawn(1, CLASS_PIKEMAN, tenths(350, 200));
+    let p = w.spawn(
+        1,
+        CLASS_PIKEMAN,
+        w.building(tower).unwrap().pos() + V2::from_int(9, 12),
+    );
     for _ in 0..300 {
         w.step(&[]);
         if w.unit(p).is_none() {

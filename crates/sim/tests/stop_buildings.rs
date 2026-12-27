@@ -112,9 +112,10 @@ fn tower_is_recognised_by_usage_not_by_weapon() {
 fn stop_cancels_the_towers_shelling_order() {
     let Some(mut f) = Fix::new() else { return };
     let tower = f.put(0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     f.w.step(&[Command::AttackPointBuildings {
         buildings: vec![tower],
-        point: v(35, 20),
+        point: tower_point,
     }]);
     let mut fired = 0usize;
     for _ in 0..4 {
@@ -151,7 +152,9 @@ fn stop_cancels_the_towers_shelling_order() {
 fn stop_leaves_every_other_building_alone() {
     let Some(mut f) = Fix::new() else { return };
     let tower = f.put(0, "eurtow", 20, 20);
+    let tower_point = f.w.building(tower).unwrap().pos() + v(9, 12);
     let port = f.put(0, "porpor", 20, 60);
+    let port_point = f.w.building(port).unwrap().pos() + v(9, 12);
     let store = f.put(0, "eursto", 20, 80);
     // Каждому — своя точка внутри СВОЕГО окна `[550, 1500]` px = `[10.31,
     // 28.12]` тайла: у порта окно то же (`SetObjBaseWeapon(…, 550, 1500, …)`,
@@ -159,14 +162,14 @@ fn stop_leaves_every_other_building_alone() {
     f.w.step(&[
         Command::AttackPointBuildings {
             buildings: vec![tower],
-            point: v(35, 20),
+            point: tower_point,
         },
         Command::AttackPointBuildings {
             buildings: vec![port],
-            point: v(35, 60),
+            point: port_point,
         },
     ]);
-    assert_eq!(f.w.building(port).unwrap().attack_point, Some(v(35, 60)));
+    assert_eq!(f.w.building(port).unwrap().attack_point, Some(port_point));
 
     f.w.step(&[Command::StopBuildings {
         buildings: vec![tower, port, store],
@@ -174,7 +177,7 @@ fn stop_leaves_every_other_building_alone() {
     assert_eq!(f.w.building(tower).unwrap().attack_point, None, "башня");
     assert_eq!(
         f.w.building(port).unwrap().attack_point,
-        Some(v(35, 60)),
+        Some(port_point),
         "порт «стоп» не слушает (readstop.inc:19)"
     );
     assert!(f.w.building(store).unwrap().alive, "складу — ничего");

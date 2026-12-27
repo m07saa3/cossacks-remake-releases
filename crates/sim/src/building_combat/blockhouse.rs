@@ -1,6 +1,7 @@
 //! Бойницы блокгауза (M4-packhouse-shot §§3,6). Мировые оси, без поворота
 //! на крен здания. Номер точки совпадает с индексом в ShotPoints.
 
+use super::shotpoints::{choose, contains};
 use crate::terrain_fire;
 use crate::{BuildingId, Fx, World, V2};
 use serde::{Deserialize, Serialize};
@@ -117,13 +118,8 @@ fn sector(delta: V2) -> Option<u8> {
         (false, false) => 2,
         (true, false) => 3,
     };
-    let cross = |a: V2, b: V2| {
-        i128::from(a.x.to_bits()) * i128::from(b.y.to_bits())
-            - i128::from(a.y.to_bits()) * i128::from(b.x.to_bits())
-    };
-    let ray = |deg| crate::rotate::rotate_y(Fx::ONE, -Fx::from_num(deg));
     let angle = i32::from(q) * 90;
-    (cross(ray(angle + 5), delta) > 0 && cross(delta, ray(angle + 85)) > 0).then_some(q)
+    contains([Fx::from_num(angle + 5), Fx::from_num(angle + 85)], delta).then_some(q)
 }
 
 /// Биты в порядке файла. На поиске и при выстреле проверяется путь
@@ -144,7 +140,7 @@ fn available(w: &World, ports: &[Port], from: V2, aim: V2, point: bool, quadrant
 /// На этапе поиска исключаем закрытых врагов. Отказ сектора у уже выданного
 /// приказа происходит позже, на теге атаки (ontagstates.inc:401–414).
 pub(super) fn can_acquire(w: &World, sid: &str, from: V2, aim: V2) -> bool {
-    let Some((ports, q)) = ports(sid).zip(sector(aim - from)) else {
+    let Some(ports) = ports(sid) else {
         return !terrain_fire::blocked(
             &w.map,
             from,
@@ -153,7 +149,7 @@ pub(super) fn can_acquire(w: &World, sid: &str, from: V2, aim: V2) -> bool {
             false,
         );
     };
-    available(w, ports, from, aim, false, q) != 0
+    sector(aim - from).is_some_and(|q| available(w, ports, from, aim, false, q) != 0)
 }
 
 #[derive(Clone, Copy)]
@@ -225,14 +221,6 @@ pub(super) fn emit(
     });
 }
 
-fn choose(mut mask: u32, random: Fx) -> usize {
-    let rank = (random * i64::from(mask.count_ones())).to_num::<usize>();
-    for _ in 0..rank {
-        mask &= mask - 1;
-    }
-    mask.trailing_zeros() as usize
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,10 +284,12 @@ mod tests {
                 assert_eq!(choose(mask, Fx::ONE - Fx::DELTA), indices[count - 1]);
                 let dir = |angle| crate::rotate::rotate_y(Fx::ONE, -Fx::from_num(angle));
                 let angle = q as i32 * 90;
-                for gap in [0, 4, 5, 85, 86] {
+                for gap in [0, 4, 5, 85, 86, 89] {
                     assert_eq!(sector(dir(angle + gap)), None);
                 }
-                assert_eq!(sector(dir(angle + 45)), Some(q as u8));
+                for inner in [6, 45, 84] {
+                    assert_eq!(sector(dir(angle + inner)), Some(q as u8));
+                }
             }
             for (p, layer) in ports
                 .iter()
@@ -374,6 +364,10 @@ mod tests {
         let from = w.building(building).unwrap().pos();
         let target = victim(&mut w, from + V2::from_int(12, 0));
         w.step(&[]);
+        assert_eq!(w.resources(0)[RES_IRON as usize], 100);
+        assert_eq!(w.building(building).unwrap().chase, None);
+        w.building_mut(building).unwrap().chase = Some(Target::Unit(target));
+        w.step(&[]);
         assert_eq!(w.resources(0)[RES_IRON as usize], 98);
         assert_eq!(w.building(building).unwrap().cooldown, 0);
         assert_eq!(w.building(building).unwrap().chase, None);
@@ -390,6 +384,73 @@ mod tests {
         assert_eq!(w.building(building).unwrap().cooldown, 20);
         assert_eq!(w.building(building).unwrap().attack_point, None);
         assert!(w.blockhouse_shots.is_empty());
+    }
+
+    #[test]
+    fn both_blockhouses_reject_every_gap_before_acquisition_and_on_the_tag() {
+        let Some(world) = world() else { return };
+        for sid in ["misblg", "misblg2"] {
+            for quadrant in 0..4 {
+                for angle in [0, 5, 85, 90] {
+                    let mut w = world.clone();
+                    let id = place(&mut w, sid, V2::from_int(20, 20));
+                    let base = w.building(id).unwrap().pos();
+                    let dir =
+                        crate::rotate::rotate_y(Fx::ONE, -Fx::from_num(quadrant * 90 + angle));
+                    let aim = base + dir.scale(Fx::from_num(12));
+                    let victim = victim(&mut w, aim);
+                    w.step(&[]);
+                    assert_eq!(w.building(id).unwrap().chase, None);
+                    assert_eq!(w.resources(0)[RES_IRON as usize], 100);
+                    w.building_mut(id).unwrap().chase = Some(Target::Unit(victim));
+                    w.step(&[]);
+                    assert_eq!(w.building(id).unwrap().chase, None);
+                    assert_eq!(w.building(id).unwrap().cooldown, 0);
+                    assert_eq!(w.resources(0)[RES_IRON as usize], 98);
+                    assert_eq!(w.resources(0)[RES_COAL as usize], 98);
+                    assert_eq!(w.unit(victim).unwrap().hp, 1000);
+                    assert!(w.blockhouse_shots.is_empty());
+                    assert!(w.projectile_impacts.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_blockhouse_port_can_fire_from_its_own_xyz() {
+        let Some(world) = world() else { return };
+        for sid in ["misblg", "misblg2"] {
+            let mut w = world.clone();
+            let id = place(&mut w, sid, V2::from_int(20, 20));
+            let base = w.building(id).unwrap().pos();
+            let ports = ports(sid).unwrap();
+            let mut seen = 0u32;
+            for quadrant in 0..4 {
+                let mut scene = w.clone();
+                let angle = quadrant * 90 + 45;
+                let aim = base + crate::rotate::rotate_y(Fx::from_num(12), -Fx::from_num(angle));
+                victim(&mut scene, aim);
+                let mask = available(&scene, ports, base, aim, false, quadrant as u8);
+                for seed in 1..=256 {
+                    let mut trial = scene.clone();
+                    trial.rng = crate::rng::Rng::new(seed);
+                    trial.step(&[]);
+                    let [shot] = trial.blockhouse_shots.as_slice() else {
+                        panic!("{sid} {quadrant}")
+                    };
+                    let port = &ports[shot.port as usize];
+                    assert_eq!(port.quadrant, quadrant as u8);
+                    assert_eq!(shot.start, base + port.offset);
+                    assert_eq!(shot.height, port.height);
+                    assert_eq!(shot.dest, aim);
+                    seen |= 1 << shot.port;
+                    if seen & mask == mask {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(seen, (1 << ports.len()) - 1, "{sid}");
+        }
     }
 
     #[test]

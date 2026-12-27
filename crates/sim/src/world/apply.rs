@@ -1,6 +1,7 @@
 //! Разбор команд игрока: `World::apply` — единственная точка, где внешняя
 //! `Command` превращается в изменение мира (фаза команд тика).
 
+use super::issue::MovePlacement;
 use super::*;
 
 impl World {
@@ -105,11 +106,11 @@ impl World {
                 goal,
                 attack,
                 dir,
-            } => self.order_move(units, *goal, *dir, *attack, false, true),
+            } => self.order_move(units, *goal, *dir, *attack, MovePlacement::Player, true),
             Command::Gather { units, node } => self.order_gather(units, *node, true),
             Command::Enqueue { units, order } => match order {
                 crate::command::OrderRequest::Move { goal, attack, dir } => {
-                    self.order_move(units, *goal, *dir, *attack, false, false)
+                    self.order_move(units, *goal, *dir, *attack, MovePlacement::Player, false)
                 }
                 crate::command::OrderRequest::Attack { target } => {
                     self.order_attack(units, *target, false)
@@ -138,7 +139,7 @@ impl World {
                     construction::construct(self, *owner, *class, *pos, units, false)
                 }
                 crate::command::OrderRequest::Landing { goal, dir } => {
-                    self.order_move(units, *goal, *dir, false, true, false)
+                    self.order_move(units, *goal, *dir, false, MovePlacement::Landing, false)
                 }
                 crate::command::OrderRequest::Board { target } => {
                     crate::transport::order_board(self, units, *target, false)
@@ -156,7 +157,7 @@ impl World {
                 crate::mine::order_exit(self, buildings, *amount)
             }
             Command::Landing { units, goal, dir } => {
-                self.order_move(units, *goal, *dir, false, true, true)
+                self.order_move(units, *goal, *dir, false, MovePlacement::Landing, true)
             }
             Command::Board { units, target } => {
                 crate::transport::order_board(self, units, *target, true)
@@ -342,7 +343,7 @@ impl World {
                     // Поворот на месте — это остановка отряда (`bCenter =
                     // True`, player.script:582): строй центрируется на текущем
                     // центре, а не отступает за него, как при приказе движения.
-                    self.squad_form_up(s, goal, dir, false, false, true, true);
+                    self.squad_form_up(s, goal, dir, false, MovePlacement::Centered, true);
                 }
             }
             Command::Surrender { owner } => crate::victory::surrender(self, *owner),

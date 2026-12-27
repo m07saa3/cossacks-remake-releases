@@ -537,7 +537,14 @@ fn main_pass(
                 if crate::combat::out_of_max_range(delta, effective_range) {
                     if loco == Locomotion::Ship {
                         step_unit(w, i, pos, delta.norm().scale(step.min(delta.len())));
-                    } else if let Some(goal) = chase_destination(w, i, tid, tpos, range) {
+                    } else if let Some(goal) = w.units[i]
+                        .track_end
+                        .filter(|_| !w.classes[w.units[i].class as usize].bpriest)
+                        .or_else(|| {
+                            // Первый шаг новой фоновой цели или отдельный поиск раненых.
+                            chase_destination(w, &w.scratch.topology, i, tid, tpos, range)
+                        })
+                    {
                         w.units[i].track_end = Some(goal);
                         let direction = if march_clear(&w.map, &mut march_blocks, pos, goal) {
                             RouteStep::Direction((goal - pos).norm())
@@ -965,14 +972,14 @@ fn slot_taken(
 
 /// FindSTP (unit.script:7773–7811): доступная цель пути в своём регионе.
 /// Topology игнорирует здания, поэтому проверяем и реальную маску движения.
-fn chase_destination(
+pub(crate) fn chase_destination(
     w: &World,
+    topo: &crate::topology::Topology,
     i: usize,
     target: crate::world::Target,
     pos: V2,
     range: Fx,
 ) -> Option<V2> {
-    let topo = &w.scratch.topology;
     let c = &w.classes[w.units[i].class as usize];
     let allow = c.is_artillery()
         || target
@@ -1010,13 +1017,14 @@ fn chase_destination(
         })
 }
 
-fn cancel_chase(w: &mut World, i: usize) {
+pub(crate) fn cancel_chase(w: &mut World, i: usize) {
     let u = &mut w.units[i];
     if matches!(u.order, Order::Attack { .. }) {
         crate::orders::finish(u);
     }
     crate::orders::interrupt_attack(u);
     u.chase = None;
+    u.track_end = None;
 }
 
 /// Separation: расталкиваются только юниты, которые в этом тике движутся —
@@ -1677,6 +1685,7 @@ fn chase_projection_keeps_the_region_after_avoiding_a_building() {
     assert_ne!(topo.region_at(wrong), Some(region));
     let goal = chase_destination(
         &w,
+        topo,
         unit.index as usize,
         target.into(),
         target_pos,

@@ -43,6 +43,7 @@
 
 use crate::building::{USAGE_CENTER, USAGE_PORT};
 use crate::fx::{Fx, V2};
+use crate::map::{Layer, Map, TAG_NONE};
 use crate::world::{Order, World};
 
 /// `cProgressRallyPointTick` (`units/building.inc/nothing.inc:13`) — период
@@ -271,9 +272,8 @@ fn disperse_idle_units(w: &mut World) {
                     crate::projectile::random_unit(w) * 360,
                 )
             };
-        if w.map.blocked_at(goal)
-            || w.map.tag_at(goal, crate::map::Layer::Units) != crate::map::TAG_NONE
-        {
+        // miscext.script:226,241 — отказ без повторной пробы и без броска угла.
+        if !rest_point_free(&w.map, goal) {
             continue;
         }
         let dir = crate::rotate::rotate_y(Fx::ONE, crate::projectile::random_unit(w) * 360);
@@ -369,6 +369,14 @@ fn idle_count(w: &World, gx: i32, gy: i32) -> usize {
     n
 }
 
+/// `GetMapCollisionTag(x, z, True) = 0` (dmscript.global:84–92,
+/// building.inc/nothing.inc:165,176,190,201,223,257,272,284,
+/// miscext.script:143,154,168,179,226,241). Для места отдыха нужен нулевой
+/// тег слоя зданий, в том числе на проходимых мостах и растяжках земли.
+fn rest_point_free(map: &Map, p: V2) -> bool {
+    map.tag_at(p, Layer::Buildings) == TAG_NONE
+}
+
 /// `ProcessSpiralIdleGridSearch` (`nothing.inc:146-210`) — обход клеток
 /// кольцами вокруг точки, с ПРОПУСКОМ первых `minind` шагов и обрывом на
 /// `maxind`. Пропуск и есть разброс: `minind` разыгран, поэтому две подряд
@@ -380,8 +388,7 @@ fn spiral_search(w: &World, at: V2, minind: i32, maxind: i32, radius: i32) -> Op
         if ind < minind || ind >= maxind {
             return false;
         }
-        let p = idle_cell_origin(x, y);
-        !w.map.blocked_at(p) && idle_count(w, x, y) < MAX_DENSITY
+        rest_point_free(&w.map, idle_cell_origin(x, y)) && idle_count(w, x, y) < MAX_DENSITY
     };
     for rad in 1..=radius {
         for i in -rad..=rad {
@@ -430,9 +437,9 @@ fn find_best_position(w: &mut World, bi: usize) -> Option<V2> {
     // Оригинал читает `TObj.rallyx/rallyy`, а НЕ `rallytmp`: пересчёт всегда
     // идёт от точки, поставленной игроком, и сдвиги не накапливаются.
     let r = w.buildings[bi].rally;
-    let on_collision = w.map.blocked_at(r);
+    let on_collision = !rest_point_free(&w.map, r);
     let list = bodies_in_radius(w, r);
-    if list.len() > MAX_DENSITY || on_collision {
+    let p = if list.len() > MAX_DENSITY || on_collision {
         let mut standcount = 0usize;
         for &ui in &list {
             if w.units[ui].stand_time >= STAND_TICKS {
@@ -456,7 +463,7 @@ fn find_best_position(w: &mut World, bi: usize) -> Option<V2> {
             at = position_on_line(w, at, b_pos, cell * Fx::from_num(SMALL_RADIUS));
         }
         let found = spiral_search(w, at, minind, spiral_steps(BIG_RADIUS) - 1, BIG_RADIUS);
-        let p = if let Some((gx, gy)) = found {
+        if let Some((gx, gy)) = found {
             let o = idle_cell_origin(gx, gy);
             let jx = crate::projectile::random_unit(w) * cell;
             let jy = crate::projectile::random_unit(w) * cell;
@@ -482,11 +489,6 @@ fn find_best_position(w: &mut World, bi: usize) -> Option<V2> {
             let jy = crate::projectile::random_unit(w) * cell;
             let far = Fx::from_num(BIG_RADIUS);
             V2::new(at.x + dir.x * far + jx, at.y + dir.y * far + jy)
-        };
-        if w.map.blocked_at(p) {
-            None
-        } else {
-            Some(p)
         }
     } else {
         // Пусто у точки сбора — и всё равно сдвиг: `px := rx+(0.5-random)`
@@ -494,11 +496,7 @@ fn find_best_position(w: &mut World, bi: usize) -> Option<V2> {
         let half = Fx::ONE / 2;
         let px = r.x + (half - crate::projectile::random_unit(w));
         let py = r.y + (half - crate::projectile::random_unit(w));
-        let p = V2::new(px, py);
-        if w.map.blocked_at(p) {
-            None
-        } else {
-            Some(p)
-        }
-    }
+        V2::new(px, py)
+    };
+    rest_point_free(&w.map, p).then_some(p)
 }

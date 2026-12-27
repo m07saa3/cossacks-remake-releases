@@ -121,6 +121,12 @@ fn counterattack_blocked_across_wall() {
 /// `attackobj` на обидчика).
 #[test]
 fn counterattack_allowed_in_same_region() {
+    for marching in [false, true] {
+        counterattack_at_long_range(marching);
+    }
+}
+
+fn counterattack_at_long_range(marching: bool) {
     let mut w = World::new(1, Map::open(24, 8), scenario::m1_classes());
     rich(&mut w);
     let musket = w.spawn(0, CLASS_MUSKETEER, tc(3, 4));
@@ -133,12 +139,28 @@ fn counterattack_allowed_in_same_region() {
     for u in w.units.iter_mut() {
         u.search_timer = 0;
     }
-    for _ in 0..23 {
+    if marching {
+        w.step(&[Command::Move {
+            units: vec![pike],
+            goal: tc(21, 4),
+            attack: true,
+            dir: V2::from_int(1, 0),
+        }]);
+    } else {
+        w.step(&[]);
+    }
+    for _ in 1..23 {
         w.step(&[]);
     }
     let u = w.unit(pike).unwrap();
     assert!(u.hp < 90);
     assert!(matches!(u.order, Order::Attack { target, lock: false } if target == musket.into()));
+    if marching {
+        assert!(matches!(
+            u.queue.as_slice(),
+            [Order::Move { attack: true, .. }]
+        ));
+    }
     assert_eq!(u.chase, None, "STO взводится в следующей фазе acquire");
     w.step(&[]);
     assert_eq!(

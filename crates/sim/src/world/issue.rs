@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// Проверка цели кисти (onmousedown.inc:822–858) относится только к
+/// приказу игрока. Внутренние построения идут сразу в WriteMove.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MovePlacement {
+    Player,
+    Internal,
+    Landing,
+    Centered,
+}
+
 /// Move и Guard очищают очередь отдельно, затем добавляют приказ в хвост
 /// (writemove.inc:122–125, readmove.inc:35–37, player.script:2425–2427,
 /// unit.script:4422, 5611). Сохранённая static-атака продолжает замах.
@@ -36,7 +46,7 @@ impl World {
         // Направления ИИ не задаёт: `_ai_SetSquadListPosition` зовётся с
         // нулевым `dir` и сам берёт `normalize(точка − центр)`
         // (ai.script:630-649).
-        self.order_move(units, goal, V2::ZERO, attack, false, true);
+        self.order_move(units, goal, V2::ZERO, attack, MovePlacement::Internal, true);
     }
 
     /// Приказ движения группе. `clear` — `bClearOrders` оригинала: ПКМ без
@@ -59,7 +69,7 @@ impl World {
         goal: V2,
         dir: V2,
         attack: bool,
-        landing: bool,
+        placement: MovePlacement,
         clear: bool,
     ) {
         let goal = self.map.clamp(goal);
@@ -79,10 +89,25 @@ impl World {
                 }
             }
         }
+        // N-K111. Для смешанного выделения параметры временной группы
+        // неизвестны. Проверяем только отдельный сформированный отряд.
+        let placement =
+            if placement == MovePlacement::Player && (squad_ids.len() != 1 || !loose.is_empty()) {
+                MovePlacement::Internal
+            } else {
+                placement
+            };
         for s in squad_ids {
-            self.squad_move(s as usize, goal, dir, attack, landing, clear);
+            self.squad_move(s as usize, goal, dir, attack, placement, clear);
         }
-        self.loose_move(&loose, goal, dir, attack, landing, clear);
+        self.loose_move(
+            &loose,
+            goal,
+            dir,
+            attack,
+            placement == MovePlacement::Landing,
+            clear,
+        );
     }
 
     /// Фронт приказа движения: явный `dir` жеста побеждает; нулевой —
@@ -104,17 +129,32 @@ impl World {
     /// group.script:170–187; onmousedown.inc:822–858. Проекция центра
     /// с возвращением сдвига сохраняет геометрию личных мест. Общий ключ
     /// поля может отличаться от передней кромки; он тоже должен быть свободен.
-    fn move_group_anchor(&self, goal: V2, dir: V2, pitch: i64, cols: u32, rows: u32) -> (V2, V2) {
+    fn move_group_anchor(
+        &self,
+        goal: V2,
+        dir: V2,
+        pitch: i64,
+        cols: u32,
+        rows: u32,
+        placement: MovePlacement,
+    ) -> (V2, V2) {
         let pitch = formation::px(pitch);
         let shift = V2::new(
             dir.x * pitch * i64::from(cols) / 2,
             dir.y * pitch * i64::from(rows) / 2,
         );
         let center = goal - shift;
-        let anchor = self
-            .map
-            .nearest_free(center, crate::movement::FREE_SEARCH_R)
-            .map_or(goal, |free| self.map.clamp(free + shift));
+        let anchor = if placement == MovePlacement::Player {
+            // onmousedown.inc:823,848–855: при отказе сохраняется P,
+            // после проверки сухопутной группы возвращается сдвиг S.
+            self.map
+                .project_group_center(center, -1, crate::map::Locomotion::Land)
+                .map_or(goal, |free| free + shift)
+        } else {
+            self.map
+                .nearest_free(center, crate::movement::FREE_SEARCH_R)
+                .map_or(goal, |free| self.map.clamp(free + shift))
+        };
         let field = self
             .map
             .nearest_free(anchor, crate::movement::FREE_SEARCH_R)
@@ -406,7 +446,7 @@ impl World {
                 self.unit(*id)
                     .is_some_and(|u| !self.classes[u.class as usize].is_water())
             }) {
-            self.move_group_anchor(goal, dir, pitch, cols, rows)
+            self.move_group_anchor(goal, dir, pitch, cols, rows, MovePlacement::Internal)
         } else {
             (goal, goal)
         };
@@ -488,7 +528,7 @@ impl World {
         goal: V2,
         dir: V2,
         attack: bool,
-        landing: bool,
+        placement: MovePlacement,
         clear: bool,
     ) {
         if !self.squads[s].alive {
@@ -498,7 +538,7 @@ impl World {
             return;
         };
         let dir = Self::order_front(dir, goal, center, self.squads[s].dir);
-        self.squad_form_up(s, goal, dir, attack, landing, clear, false);
+        self.squad_form_up(s, goal, dir, attack, placement, clear);
     }
 
     /// Переформирование отряда (WriteMove оригинала, writemove.inc:32-56):
@@ -512,7 +552,7 @@ impl World {
     /// позициям у свежего отряда и у несимметричных масок, зеркалирование при
     /// развороте больше 90° вместе с обменом клеток командиров.
     ///
-    /// `center` — `bCenter` оригинала: у приказа движения `false` (точка
+    /// `MovePlacement::Centered` — `bCenter` оригинала: у приказа движения `false` (точка
     /// приказа = передняя кромка строя, `onmousedown.inc:858`), у остановки и
     /// поворота на месте `true` (`player.script:582`).
     ///
@@ -524,17 +564,17 @@ impl World {
     /// Клетки `O` достаются только НАСТОЯЩИМ командирам; у отряда без них
     /// (конница, артиллерия, «безофицерская» пехота) эти клетки пустуют, как и
     /// в оригинале (`_squad_GetOfficer` вернёт 0, `player.script:845-858`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn squad_form_up(
         &mut self,
         s: usize,
         goal: V2,
         dir: V2,
         attack: bool,
-        landing: bool,
+        placement: MovePlacement,
         clear: bool,
-        center: bool,
     ) {
+        let center = placement == MovePlacement::Centered;
+        let landing = placement == MovePlacement::Landing;
         // `angle = VectorAngle(старый фронт, новый) > 90` (squad.script:335-337)
         // — то же самое, что отрицательное скалярное произведение единичных
         // векторов; ровно 90° разворотом НЕ считается.
@@ -561,7 +601,7 @@ impl World {
                 self.unit(id)
                     .is_none_or(|u| !self.classes[u.class as usize].is_water())
             }) {
-            self.move_group_anchor(goal, dir, pitch, cols, rows)
+            self.move_group_anchor(goal, dir, pitch, cols, rows, placement)
         } else {
             (goal, goal)
         };
@@ -983,7 +1023,7 @@ impl World {
         // `writesquadnew.inc:133-138`, где тот же фронт считается вручную,
         // ЗАКОММЕНТИРОВАНА и не работает.
         let dir = self.squad_central_dir(s);
-        self.squad_move(s, center, dir, false, false, true);
+        self.squad_move(s, center, dir, false, MovePlacement::Internal, true);
     }
 
     /// Смена строя УЖЕ СОБРАННОГО отряда — `_player_SetSquadFormation`
@@ -1080,7 +1120,7 @@ impl World {
             // (issue.rs, ветка `dir != V2::ZERO`).
             let dir = self.squad_central_dir(s);
             let goal = self.map.clamp(center);
-            self.squad_move(s, goal, dir, false, false, true);
+            self.squad_move(s, goal, dir, false, MovePlacement::Internal, true);
         }
     }
 
@@ -1230,7 +1270,7 @@ impl World {
         // mode_default, ...)` (player.script:1035-1037) — приказ в снятый
         // ЗАРАНЕЕ центр, фронтом из разворотов бойцов.
         let goal = self.map.clamp(center);
-        self.squad_move(s, goal, dir, false, false, true);
+        self.squad_move(s, goal, dir, false, MovePlacement::Internal, true);
     }
 
     /// **Роспуск отряда** — `_misc_DisbandSquad`
@@ -1360,7 +1400,7 @@ impl World {
             // оставлен ради единой цепочки с N-K109 и сменой строя.
             let dir = World::order_front(dir, goal, center, self.squads[s].dir);
             // `_player_SetSquadPosition(..., bCenter = True)` (`:582`).
-            self.squad_form_up(s, goal, dir, false, false, true, true);
+            self.squad_form_up(s, goal, dir, false, MovePlacement::Centered, true);
             // `_player_StopSquad` (`:583` → `:482-491`): `_unit_Stop` каждому
             // члену, и приказы раскладки исчезают, не начав исполняться.
             for id in self.squads[s].members(self).collect::<Vec<_>>() {
@@ -1449,6 +1489,70 @@ mod tests {
     use crate::scenario::{self, CLASS_DRUMMER, CLASS_OFFICER, CLASS_PIKEMAN, CLASS_REITER};
     use crate::{Command, Map};
 
+    /// N-K111. Сравнение сразу после выдачи, до правки личных целей
+    /// движением. Одинаковый сид сохраняет разброс writemove.inc:79–116.
+    #[test]
+    fn squad_move_projects_the_whole_grid_before_personal_targets() {
+        use crate::map::{half_cell_center, TAG_TERRAIN};
+
+        let mut open = World::new(19, Map::open(32, 32), scenario::m1_classes());
+        let officer = open.spawn(0, CLASS_OFFICER, Map::tile_center(3, 3));
+        let drummer = open.spawn(0, CLASS_DRUMMER, Map::tile_center(4, 3));
+        let soldiers = (0..15)
+            .map(|k| open.spawn(0, CLASS_PIKEMAN, Map::tile_center(2 + k, 4)))
+            .collect();
+        open.apply(&Command::FormSquad {
+            officer,
+            drummer,
+            soldiers,
+            kind: FormationKind::Line,
+        });
+        let layout = formation::layout(open.squads[0].formation);
+        let pitch = formation::cell_step(open.class_of(open.unit(officer).unwrap()).radius);
+        let dir = V2::from_int(1, 0);
+        let goal = half_cell_center(20, 20) + dir.scale(pitch * i64::from(layout.cols) / 2);
+        for (attack, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut clear = open.clone();
+            let mut blocked = open.clone();
+            blocked.map.set_tag_both(20, 20, TAG_TERRAIN);
+            let units = vec![officer];
+            let command = if queued {
+                Command::Enqueue {
+                    units,
+                    order: crate::command::OrderRequest::Move { goal, dir, attack },
+                }
+            } else {
+                Command::Move {
+                    units,
+                    goal,
+                    dir,
+                    attack,
+                }
+            };
+            clear.apply(&command);
+            blocked.apply(&command);
+            let slot = usize::from(queued);
+            for id in clear.squads[0].members(&clear) {
+                let before = clear.unit(id).unwrap();
+                let after = blocked.unit(id).unwrap();
+                if queued {
+                    assert_eq!(before.order, after.order);
+                }
+                let Order::Move { goal: before, .. } = crate::orders::slot(before, slot) else {
+                    panic!("нет личной цели");
+                };
+                let Order::Move {
+                    goal: after, field, ..
+                } = crate::orders::slot(after, slot)
+                else {
+                    panic!("нет личной цели");
+                };
+                assert_eq!(after - before, V2::new(-Fx::ONE / 2, Fx::ZERO));
+                assert!(!blocked.map.blocked_at(field));
+            }
+        }
+    }
+
     /// Кирпич N-K113. У отряда, в котором не осталось живых членов, фронт для
     /// приказа — НОЛЬ, а не восток: запасное `(1, 0)` в оригинале лежит
     /// ВНУТРИ `if count > 0` (`data/scripts/lib/squad.script:614`, сами
@@ -1509,7 +1613,7 @@ mod tests {
         let dir = w.squad_central_dir(s);
         let goal = w.map.clamp(center);
         let ordered = World::order_front(dir, goal, center, w.squads[s].dir);
-        w.squad_form_up(s, goal, ordered, false, false, true, true);
+        w.squad_form_up(s, goal, ordered, false, MovePlacement::Centered, true);
         assert_eq!(
             w.squads[s].dir, front,
             "пустой отряд сохраняет фронт, а не разворачивается на восток"

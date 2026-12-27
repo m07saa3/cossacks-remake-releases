@@ -46,14 +46,10 @@ use crate::fx::{Fx, V2};
 use crate::map::{Layer, Map, TAG_WATER};
 use crate::world::{Order, World};
 
-/// `cPresiseCalc = 72` (misc.script:4533) — сколько лучей перебирает точный
-/// поиск точки воды. `bPrecise = True` во ВСЕХ морских вызовах, поэтому
-/// быстрая ветка на 16 лучей (`cFastCalc`, misc.script:4579) не переносится.
+/// misc.script:4526–4533,4578–4585. У точного поиска 72 луча с j от 3,
+/// у быстрого 16 с j от 9. Спуск и ловля используют точный поиск.
 const PORT_RAYS: i32 = 72;
-
-/// `minDist := 9; if bPrecise then minDist := minDist-6` (misc.script:4527,
-/// 4532) — ближняя граница перебора, тайлы.
-const PORT_MIN_DIST: i32 = 3;
+const PORT_FAST_RAYS: i32 = 16;
 
 /// `maxDist := 11` (misc.script:4528) — дальняя граница, она же дистанция
 /// пробного луча.
@@ -66,51 +62,16 @@ const PORT_COLLISION_RAD: i32 = 1;
 /// множитель итогового угла `minIndex*5` (misc.script:4625).
 const PORT_RAY_STEP_DEG: i64 = 5;
 
-/// Штраф лучу: `fDistance[i] := fDistance[i]*1.1` (misc.script:4556-4561).
-///
-/// # Странность оригинала, перенесённая как есть
-///
-/// Границы `case` посчитаны не от ШАГА луча, а от УГЛА этого же луча:
-/// `case i of 84/angle..96/angle`, где `angle = i*(360/tries) = 5i`
-/// (misc.script:4539, 4557). По замыслу это были бы «оси ±6°»
-/// (84..96 = 90±6 делить на шаг 5), но написано другое, и попадает в диапазон
-/// не то, что задумано: условие `i >= lo/(5i)` при `i > 0` равносильно
-/// `5i² >= lo`, то есть проверяется КВАДРАТ индекса.
-///
-/// Считаем ровно это, целыми: `5i²` в одном из пяти диапазонов оригинала.
-/// Штраф достаётся лучам i = 1 (5°) и i = 6 (30°) — и никаким другим; ни один
-/// из осевых (0/18/36/54) в него не попадает.
-///
-/// `i = 0` исключён отдельно: у него `angle = 0`, и все границы — деление на
-/// ноль (`0/0` даёт NaN, `84/0` — бесконечность), то есть ни одно сравнение
-/// не истинно.
-///
-/// # Допущение и его цена
-///
-/// Вывод «штрафуются ровно i = 1 и i = 6» держится на том, что VM сравнивает
-/// целое `i` с ДРОБНЫМИ границами как есть. Если же интерпретатор усекает
-/// границы `case` до целых (`trunc(84/angle)`), штраф достаётся набору
-/// {1, 4, 6, 7, 8} — перебор всех 72 лучей: при i = 4 попадает
-/// `84/20..96/20` = `4..4`, при i = 7 — `264/35..276/35` = `7..7`, при i = 8 —
-/// `354/40..366/40` = `8..9`. Как устроен `case` с дробными границами, из
-/// данных игры не выводится — это поведение VM.
-///
-/// Цена ошибки маленькая и вся в одном месте: два-пять лучей из 72 получают
-/// дистанцию на 10 % больше, то есть проигрывают в минимуме. Наблюдаемо это
-/// только на карте, где ПОБЕДИТЕЛЕМ оказался бы именно такой луч, и меняет
-/// точку спуска корабля на 5-15° вокруг верфи. Взята прямая, неусекающая
-/// трактовка: она буквальнее читает написанное.
-fn port_ray_penalised(i: i32) -> bool {
-    if i == 0 {
-        return false;
-    }
-    let q = 5 * i * i;
-    // misc.script:4557-4561 — пять диапазонов в порядке файла.
-    (84..=96).contains(&q)
-        || (174..=186).contains(&q)
-        || (264..=276).contains(&q)
-        || (354..=366).contains(&q)
-        || (0..=6).contains(&q)
+/// misc.script:4556–4562,4602–4608. Для i > 0 границы case включительны:
+/// lo/angle ≤ i ≤ hi/angle, angle = 360·i/tries. Сравнение с дробной
+/// границей подтверждено в cossacks.exe:0x0052c8b7–0x0052c990.
+/// Для i = 0 оставляем исходную дистанцию (naval.md §12 п. 15).
+fn port_ray_penalised(i: i32, tries: i32) -> bool {
+    let q = 360 * i * i;
+    i > 0
+        && [(84, 96), (174, 186), (264, 276), (354, 366), (0, 6)]
+            .iter()
+            .any(|&(lo, hi)| (lo * tries..=hi * tries).contains(&q))
 }
 
 /// `if (minDistance<7.5) then minDistance := 7.5` (misc.script:4626-4627).
@@ -138,9 +99,20 @@ fn port_min_result_dist() -> Fx {
 ///    (misc.script:4568-4574); дистанция поднимается до 7.5, если вышла
 ///    меньше (:4626-4627).
 pub fn port_resource_point(map: &Map, port: V2) -> Option<V2> {
+    port_resource_point_with_precision(map, port, true)
+}
+
+/// misc.script:4526–4630,4665–4670. Быстрый поиск проверяет воду через
+/// 22.5°, но возвращает точку под углом minIndex·5°, как и точный.
+pub fn port_resource_point_with_precision(map: &Map, port: V2, precise: bool) -> Option<V2> {
+    let (tries, min_dist) = if precise {
+        (PORT_RAYS, 3)
+    } else {
+        (PORT_FAST_RAYS, 9)
+    };
     let mut best: Option<(Fx, i32)> = None;
-    for i in 0..PORT_RAYS {
-        let angle = Fx::from_num(i64::from(i) * PORT_RAY_STEP_DEG);
+    for i in 0..tries {
+        let angle = Fx::from_num(360 * i) / i64::from(tries);
         if !water_at(
             map,
             port + crate::rotate::rotate_y(Fx::from_num(PORT_MAX_DIST), angle),
@@ -148,10 +120,10 @@ pub fn port_resource_point(map: &Map, port: V2) -> Option<V2> {
             continue;
         }
         let mut dist = Fx::from_num(PORT_MAX_DIST);
-        for j in PORT_MIN_DIST..PORT_MAX_DIST {
+        for j in min_dist..PORT_MAX_DIST {
             if water_at(map, port + crate::rotate::rotate_y(Fx::from_num(j), angle)) {
                 dist = Fx::from_num(j);
-                if port_ray_penalised(i) {
+                if port_ray_penalised(i, tries) {
                     dist = dist * 11 / 10;
                 }
                 break;
@@ -452,6 +424,62 @@ pub const USAGE_FISHER: i64 = 16;
 /// гибель корабля.
 pub const SHIP_DESTRUCT_COUNT: u32 = 25;
 
+/// CustomBoundingAABB из .prop в сотых тайла, minXYZ и maxXYZ.
+/// Последний столбец — IntersectRadiusFactor (unit.inc/initial.inc:239–248).
+fn ship_aim_box(sid: &str) -> Option<([i32; 6], i32)> {
+    Some(match sid {
+        "frigate" => ([-70, -40, -200, 70, 90, 320], 9), // frigate.prop:47–53
+        "galley" => ([-60, -20, -200, 60, 100, 300], 7), // galley.prop:47–53
+        "xebec" => ([-100, -20, -250, 85, 120, 250], 9), // xebec.prop:47–53
+        "battleship" => ([-95, -60, -300, 95, 110, 350], 11), // battleship.prop:47–53
+        "yacht" => ([-40, -20, -140, 40, 75, 145], 6),   // yacht.prop:47–53
+        "yachttur" => ([-50, -25, -135, 50, 50, 140], 6), // yachttur.prop:47–53
+        "chaika" => ([-45, -30, -140, 45, 40, 140], 6),  // chaika.prop:47–53
+        "ferry" => ([-425, 0, -425, 425, 100, 425], 11), // ferry.prop:50,57–62
+        "fishboat" => ([-75, -10, -25, 75, 30, 25], 3),  // fishboat.prop:47–53
+        _ => return None, // Нет данных .prop, см. naval.md §12 п. 17.
+    })
+}
+
+/// weapon.script:682–706. VectorRotateY по углу от −X к up = −dir,
+/// без масштаба объекта. Высота берётся по сумме границ, без деления пополам.
+fn ship_aim_offset(dir: V2, bounds: [i32; 6], roll: Fx) -> (V2, Fx) {
+    let [min_x, min_y, min_z, max_x, max_y, max_z] = bounds;
+    let perp = V2::new(-dir.y, dir.x);
+    let offset = dir.scale(Fx::from_num(min_x + max_x) / 200)
+        + perp.scale(Fx::from_num(min_z + max_z) / 200);
+    let dy = Fx::from_num(min_y + max_y) / 100 * (Fx::lit("0.05") + roll * Fx::lit("0.075"));
+    (offset, dy)
+}
+
+/// weapon.script:672–706. Прицел использует коробку самого объекта,
+/// а луч союзника — отдельный CustomAABB из objcustom.cfg.
+pub(crate) fn ship_shot_end(w: &mut World, id: crate::world::UnitId) -> Option<(V2, Fx)> {
+    let unit = w.unit(id)?;
+    let class = w.class_of(unit);
+    if class.explmedia != crate::class::EXPLMEDIA_SHIP {
+        return None;
+    }
+    let (mut bounds, factor) = ship_aim_box(&class.sid)?;
+    // unit.inc/initial.inc:21–55,239–248, dmscript.global:972. При создании
+    // SetCustomCollisionInertia расширяет коробку по XZ до радиуса 0.16·factor.
+    // Setter пишет те же поля, что читает getter (cossacks.exe:0x0065216c–
+    // 0x0065219d,0x006521d0–0x00652237,0x0081feeb–0x0081ff17).
+    let radius = 16 * factor;
+    for axis in [0, 2] {
+        bounds[axis] = bounds[axis].min(-radius);
+        bounds[axis + 3] = bounds[axis + 3].max(radius);
+    }
+    let pos = unit.pos;
+    let mut dir = unit.facing.norm();
+    if dir == V2::ZERO {
+        dir = V2::from_int(1, 0);
+    }
+    let height = w.map.surface_height_at(pos);
+    let (offset, dy) = ship_aim_offset(dir, bounds, crate::projectile::random_unit(w));
+    Some((pos + offset, height + dy))
+}
+
 /// Желаемый курс корпуса для залпа — блок `bshotdirection` из
 /// `_unit_TryAttack` (unit.script:8226-8255) и `_unit_TryAttackPoint`
 /// (`:7620-7649`, код одинаков):
@@ -465,29 +493,11 @@ pub const SHIP_DESTRUCT_COUNT: u32 = 25;
 /// SetGameObjectSTArrowAngle(angle)
 /// ```
 ///
-/// `vecangle` — знаковый угол от курса `u` к направлению на цель `t`: модуль
-/// через `cos = u·t`, знак — `y` векторного произведения `VectorCross(u, t)`
-/// = `u.z·t.x − u.x·t.z` = `−(u.x·t.y − u.y·t.x)` в наших осях, отрицателен
-/// при `y < 0` (`misc.script:5700-5709`). Без `atan2` в Q32.32 сравнения
-/// делаются по косинусу ([`angle_ge`], [`angle_le`]).
-///
-/// **Знак поправки `±90` — по СМЫСЛУ, а не по букве.** Буква скрипта в
-/// стандартных осях (угол от +X со знаком по тому же `VectorCross`, поворот
-/// `VectorRotateY` = `(cos, −sin)`, [`crate::rotate`]) даёт систему, которая
-/// ОСЦИЛЛИРУЕТ: цель прямо по носу (`vecangle = 0`) требует `+90`, первый же
-/// шаг доворота уводит её на `vecangle < 0`, и требование меняется на `−90`
-/// — корабль дёргается у курса на цель и на траверз не выходит никогда. В
-/// поставке фрегаты бьют бортом (спека §13 п. 6), значит внутри движка знаки
-/// `VectorCross`/`VectorRotateY` разведены, и сходящееся чтение одно: борт
-/// `bshotleftflank` (`vecangle >= 180 − anglestep`) — курс, при котором цель
-/// ОСТАЁТСЯ на `+90` (`(−t.y, t.x)`, поворот против часовой в наших осях),
-/// борт `bshotrightflank` — цель на `−90` (`(t.y, −t.x)`); `+180` знака не
-/// имеет (`−t`). У фрегата (оба борта, `anglestep = 180`) цель на траверзе
-/// доворота не требует, по носу или корме — четверть оборота; у галеры
-/// (только нос) курс на цель не меняется; у чайки (нос и корма) цель в
-/// передней полусфере встречает нос, в задней — корма (по той же причине
-/// сходимости, см. ветку `SHOT_BACK` ниже). Разбор и что проверить кадром —
-/// `nk81b-naval.md` §3.
+/// Курс d = −up (cossacks.exe:0x007cc472–0x007cc4fe). Угол от up
+/// к цели имеет знак Cross(up,t).y (misc.script:5700–5707). При нуле
+/// получаем 0° или 180° без смены знака. Для двух бортов в обоих
+/// случаях первым проходит левый. VectorRotateY(+90°) даёт (t.y,−t.x)
+/// в наших осях (cossacks.exe:0x004a3c30–0x004a3c6d).
 pub fn broadside_facing(sectors: u8, facing: V2, to: V2) -> V2 {
     use crate::class::{SHOT_BACK, SHOT_FORWARD, SHOT_LEFT, SHOT_RIGHT};
     let t = to.norm();
@@ -497,18 +507,16 @@ pub fn broadside_facing(sectors: u8, facing: V2, to: V2) -> V2 {
         return t;
     }
     let anglestep = Fx::from_num(360) / Fx::from_num(sides);
-    let dot = u.x * t.x + u.y * t.y;
-    let cross_y = -(u.x * t.y - u.y * t.x);
-    // `vecangle >= 0` ⇔ `y` произведения не отрицателен (при нуле — 180 или 0
-    // без знака, обе ветки оригинала дают неотрицательное число).
-    let nonneg = cross_y >= Fx::ZERO;
+    let up = V2::new(-u.x, -u.y);
+    let dot = up.x * t.x + up.y * t.y;
+    let nonneg = up.y * t.x >= up.x * t.y;
     let lim = Fx::from_num(180) - anglestep;
     let has = |s: u8| sectors & s != 0;
     if has(SHOT_LEFT) && angle_ge(nonneg, dot, lim) {
-        V2::new(-t.y, t.x)
-    } else if has(SHOT_RIGHT) && angle_le(nonneg, dot, lim) {
         V2::new(t.y, -t.x)
-    } else if has(SHOT_BACK) && !(has(SHOT_FORWARD) && dot > crate::rotate::cos_deg(anglestep / 2))
+    } else if has(SHOT_RIGHT) && angle_le(nonneg, dot, lim) {
+        V2::new(-t.y, t.x)
+    } else if has(SHOT_BACK) && !(has(SHOT_FORWARD) && -dot > crate::rotate::cos_deg(anglestep / 2))
     {
         // Корма к цели. Буква (`+180` при `|vecangle| < anglestep/2`, то есть
         // корма — ПЕРЕДНЕЙ полусфере, нос — задней) не сходится ни для одной
@@ -653,10 +661,98 @@ mod tests {
     /// 0, 1620, 6480 и 14580.
     #[test]
     fn port_penalty_hits_only_two_rays() {
-        let hit: Vec<i32> = (0..PORT_RAYS).filter(|i| port_ray_penalised(*i)).collect();
-        assert_eq!(hit, vec![1, 6]);
+        for (tries, expected) in [(PORT_RAYS, [1, 6]), (PORT_FAST_RAYS, [2, 4])] {
+            let hit: Vec<i32> = (0..tries)
+                .filter(|i| port_ray_penalised(*i, tries))
+                .collect();
+            assert_eq!(hit, expected);
+        }
         for axis in [0, 18, 36, 54] {
-            assert!(!port_ray_penalised(axis), "луч {axis} штрафован");
+            assert!(!port_ray_penalised(axis, PORT_RAYS), "луч {axis} штрафован");
+        }
+    }
+
+    #[test]
+    fn port_precise_rays_resolve_ties_before_clamping() {
+        // misc.script:4546–4574,4622–4627. У 0° и 5° выигрывает 0°,
+        // у 5° и 10° выигрывает 10°. При равных 10° и 15° остаётся 10°.
+        let port = crate::map::half_cell_center(65, 65);
+        for (angles, winner) in [([0, 5], 0), ([5, 10], 10), ([10, 15], 10)] {
+            let mut map = Map::open(64, 64);
+            for angle in angles {
+                for j in [3, 11] {
+                    let p = port + crate::rotate::rotate_y(Fx::from_num(j), Fx::from_num(angle));
+                    let (hx, hz) = crate::map::half_cell_of(p);
+                    map.set_tag_both(hx, hz, TAG_WATER);
+                }
+            }
+            let want = port + crate::rotate::rotate_y(Fx::from_num(15) / 2, Fx::from_num(winner));
+            assert_eq!(port_resource_point(&map, port), Some(want));
+        }
+    }
+
+    #[test]
+    fn port_fast_rays_use_the_original_result_angle() {
+        let port = crate::map::half_cell_center(65, 65);
+        // misc.script:4585–4608,4622–4630. Для 45° и 90° первое водное
+        // j=9 получает штраф. При воде только на 11 штрафа нет.
+        for (angle, result) in [(45, 10), (90, 20)] {
+            for (samples, distance) in [
+                (&[9, 11][..], Fx::from_num(99) / 10),
+                (&[11][..], Fx::from_num(11)),
+            ] {
+                let mut map = Map::open(64, 64);
+                for &j in samples {
+                    let p = port + crate::rotate::rotate_y(Fx::from_num(j), Fx::from_num(angle));
+                    let (hx, hz) = crate::map::half_cell_of(p);
+                    map.set_tag_both(hx, hz, TAG_WATER);
+                }
+                let expected = port + crate::rotate::rotate_y(distance, Fx::from_num(result));
+                assert_eq!(
+                    port_resource_point_with_precision(&map, port, false),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_object_box_keeps_the_original_position_and_rng() {
+        // naval.md §12 п. 17. Для неизвестной .prop проект сохраняет P.
+        let mut classes = crate::scenario::m1_classes();
+        let ship = &mut classes[0];
+        ship.sid = "unknown_ship".into();
+        ship.media = crate::class::MEDIA_WATER;
+        ship.explmedia = crate::class::EXPLMEDIA_SHIP;
+        ship.custom_aabb = Some([-Fx::ONE, Fx::ONE, Fx::ZERO, Fx::ONE, -Fx::ONE, Fx::ONE]);
+        let mut w = World::new(7, Map::open(64, 64), classes);
+        let id = w.spawn(1, 0, V2::from_int(20, 20));
+        let rng = w.rng.clone();
+        assert_eq!(ship_shot_end(&mut w, id), None);
+        assert_eq!(w.rng, rng);
+    }
+
+    #[test]
+    fn ship_raw_box_rotates_before_collision_expansion() {
+        // naval.md §7.3.2. Для исходной коробки xebec проверяем знак
+        // поперечной компоненты до SetCustomCollisionInertia.
+        for (sid, offsets, sum_y) in [
+            ("frigate", [(0, 600), (0, -600), (-600, 0), (600, 0)], 50),
+            ("xebec", [(-75, 0), (75, 0), (0, -75), (0, 75)], 100),
+            ("ferry", [(0, 0); 4], 100),
+            ("fishboat", [(0, 0); 4], 20),
+        ] {
+            let (bounds, _) = ship_aim_box(sid).unwrap();
+            for (dir, (x, z)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().zip(offsets) {
+                for roll in [Fx::ZERO, Fx::ONE / 2] {
+                    let (offset, dy) = ship_aim_offset(V2::from_int(dir.0, dir.1), bounds, roll);
+                    let expected = V2::new(Fx::from_num(x) / 1000, Fx::from_num(z) / 1000);
+                    assert_eq!(offset, expected, "{sid} {dir:?}");
+                    let height =
+                        Fx::from_num(sum_y) / 100 * (Fx::lit("0.05") + roll * Fx::lit("0.075"));
+                    assert_eq!(dy, height, "{sid}");
+                }
+            }
         }
     }
 

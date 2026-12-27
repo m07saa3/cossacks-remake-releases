@@ -22,6 +22,7 @@
 //! фазу смертей, что и смерти от рукопашной.
 
 use crate::building::BuildingId;
+use crate::building_combat::tower::Volley;
 use crate::class::KIND_ARROW;
 use crate::fx::{Fx, V2};
 use crate::weapon::{self, Propagation};
@@ -213,9 +214,10 @@ pub(crate) fn fire(
     kind: u8,
     dispersion: Fx,
     from: V2,
-    aim: V2,
+    aim: (V2, Option<Fx>),
     trg: Option<Target>,
 ) {
+    let (aim, dest_y) = aim;
     let dest = apply_dispersion(w, from, aim, dispersion);
     launch(
         w,
@@ -224,11 +226,69 @@ pub(crate) fn fire(
         owner_player,
         slot_damage,
         kind,
-        from,
+        Origin {
+            dest_y,
+            ..from.into()
+        },
         dest,
         trg,
         0,
     );
+}
+
+/// unit.script:11520–11555, ontagstates.inc:398,434. Цель снарядов
+/// отсутствует, разброс общий и считается от центра здания до выбора бойниц.
+pub(crate) fn fire_tower(
+    w: &mut World,
+    wp: &crate::class::WeaponClass,
+    mut volley: Volley,
+    aim: V2,
+) {
+    let owner = Target::Building(volley.building);
+    let b = &w.buildings[volley.building.index as usize];
+    let player = b.owner;
+    let damage = crate::upgrade::damage_of(w, player, true, b.class, wp.kind, wp.damage);
+    let dest = apply_dispersion(w, volley.base, aim, wp.dispersion);
+    volley.adjust(dest);
+    launch(
+        w,
+        wp.weapon_type,
+        owner,
+        player,
+        damage,
+        wp.kind,
+        Origin {
+            pos: volley.base,
+            height: volley.base_y,
+            dest_y: None,
+            volley: Some(volley),
+        },
+        dest,
+        None,
+        0,
+    );
+}
+
+/// База для дочернего узла — положение родителя в момент разрыва.
+/// Для залпа башни сохраняем XYZ и исходную Y цели, в остальных ветках
+/// высоты определяются обычными правилами оружия.
+#[derive(Clone, Copy)]
+struct Origin {
+    pos: V2,
+    height: Fx,
+    dest_y: Option<Fx>,
+    volley: Option<Volley>,
+}
+
+impl From<V2> for Origin {
+    fn from(pos: V2) -> Self {
+        Self {
+            pos,
+            height: Fx::ZERO,
+            dest_y: None,
+            volley: None,
+        }
+    }
 }
 
 /// Максимальная глубина цепочки `sync`: в шиппящейся таблице она равна двум
@@ -263,11 +323,28 @@ fn launch(
     owner_player: u8,
     slot_damage: i32,
     kind: u8,
-    from: V2,
+    mut origin: Origin,
     dest: V2,
     trg: Option<Target>,
     depth: u32,
 ) {
+    // weapon.script:509,511,515–516,526, doexplode.inc:215–226.
+    // NUCL2PTOW наследует XYZ корня. У четырёх помеченных узлов выбор
+    // независимый, в порядке sync. У SHOTTOWER нет живого снаряда.
+    if let Some(volley) = origin.volley {
+        if matches!(
+            weapon,
+            weapon::W_PPOINTTTOW | weapon::W_PUSSTRELA | weapon::W_PUSSTRELA1 | weapon::W_SHOTTOWER
+        ) {
+            let shot = volley.select(w, weapon, dest);
+            origin.pos = shot.start;
+            origin.height = shot.height;
+            if weapon == weapon::W_SHOTTOWER {
+                w.tower_shots.push(shot);
+            }
+        }
+    }
+    let from = origin.pos;
     let Some(wt) = w.weapons.get(weapon as usize) else {
         return;
     };
@@ -297,7 +374,7 @@ fn launch(
                     owner_player,
                     slot_damage,
                     kind,
-                    from,
+                    origin,
                     dest,
                     trg,
                     depth + 1,
@@ -345,7 +422,17 @@ fn launch(
     let short_flight = wt.propagation == Propagation::Fly
         && (matches!(weapon, crate::weapon::W_STRELA | crate::weapon::W_OSTRELA)
             || matches!(wt.life, crate::weapon::Life::Ticks(_)));
-    if let Some(height) = artillery_height(w, owner, weapon) {
+    if let Some(volley) = origin.volley {
+        start_y = origin.height;
+        dest_y = volley.dest_y;
+    } else if let Some(height) = origin.dest_y {
+        // weapon.script:625–646,664–669. Разброс меняет только XZ.
+        // Морской залп сохраняет исходную высоту и для дочернего ядра.
+        if start_y < Fx::ZERO {
+            start_y = Fx::lit("0.05");
+        }
+        dest_y = height;
+    } else if let Some(height) = artillery_height(w, owner, weapon) {
         start_y += height;
     } else if short_flight {
         start_y += match owner {
@@ -943,7 +1030,7 @@ fn spawn_secondary(
         owner_player,
         owner_damage,
         kind,
-        at,
+        at.into(),
         at,
         trg,
         depth + 1,
@@ -1668,7 +1755,7 @@ mod tests {
             0,
             100,
             crate::class::KIND_CANNONBALL,
-            from,
+            from.into(),
             aim,
             Some(Target::Unit(target)),
             0,
@@ -1715,7 +1802,7 @@ mod tests {
                 wp.kind,
                 Fx::ZERO,
                 from,
-                aim,
+                (aim, None),
                 None,
             );
             for &id in expected {
@@ -1819,7 +1906,7 @@ mod tests {
                 crate::class::KIND_CANNONBALL,
                 Fx::ZERO,
                 from,
-                aim,
+                (aim, None),
                 Some(Target::Building(b)),
             );
             fly(&mut w);
@@ -1856,7 +1943,7 @@ mod tests {
             crate::class::KIND_CANNONBALL,
             Fx::ZERO,
             from,
-            aim,
+            (aim, None),
             None,
         );
         let ticks = fly(&mut w);
@@ -1891,7 +1978,7 @@ mod tests {
             crate::class::KIND_CANNONBALL,
             Fx::ZERO,
             from,
-            miss,
+            (miss, None),
             None,
         );
         assert_eq!(fly(&mut w), miss_full + 1);
@@ -1916,7 +2003,7 @@ mod tests {
                 crate::class::KIND_CANNONBALL,
                 Fx::ZERO,
                 from,
-                at,
+                (at, None),
                 None,
             );
             fly(&mut w);
@@ -2040,7 +2127,7 @@ mod tests {
             0,
             0,
             crate::class::KIND_CANNONBALL,
-            from,
+            from.into(),
             aim,
             None,
             0,
@@ -2064,7 +2151,7 @@ mod tests {
             0,
             0,
             crate::class::KIND_CANNONBALL,
-            from,
+            from.into(),
             aim,
             None,
             0,
@@ -2095,7 +2182,7 @@ mod tests {
                 0,
                 0,
                 crate::class::KIND_CANNONBALL,
-                from,
+                from.into(),
                 aim,
                 None,
                 0,
@@ -2148,7 +2235,7 @@ mod tests {
                 0,
                 0,
                 crate::class::KIND_CANNONBALL,
-                from,
+                from.into(),
                 field,
                 Some(Target::Building(b)),
                 0,

@@ -117,6 +117,8 @@ pub struct World {
     pub projectile_impacts: Vec<crate::projectile::ProjectileImpact>,
     /// Выпуски из бойниц за последний тик, в порядке обработки зданий.
     pub blockhouse_shots: Vec<crate::building_combat::BlockhouseShot>,
+    /// По одному SHOTTOWER за залп башни или португальского порта.
+    pub tower_shots: Vec<crate::building_combat::TowerShot>,
     /// Кольцо отложенных точек урона `randomsimulate` (`gProjSimulatePoints`,
     /// classes.script:4369-4381; кирпич N-K96). ПОЛНОЦЕННОЕ состояние: точка
     /// бьёт через 6…13 тиков после взрыва родителя, значит без неё снапшот
@@ -395,6 +397,7 @@ impl World {
             projectiles: Vec::new(),
             projectile_impacts: Vec::new(),
             blockhouse_shots: Vec::new(),
+            tower_shots: Vec::new(),
             simulate_points: crate::projectile::SimulatePoints::default(),
             buildings: Vec::new(),
             ports: Vec::new(),
@@ -503,6 +506,7 @@ impl World {
         // Мгновенные разрывы возможны до фазы движения снарядов.
         self.projectile_impacts.clear();
         self.blockhouse_shots.clear();
+        self.tower_shots.clear();
         // `gbool_gui_gatefinished := False` в конце кадра GUI
         // (doprogress.inc:1737): флаг живёт ровно один тик и гасится ДО того,
         // как апгрейд ворот может поставить его снова.
