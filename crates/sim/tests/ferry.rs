@@ -708,6 +708,85 @@ fn capacity_limits_the_boarding_order() {
     assert_eq!(transport::reserved(&w, f), 2);
 }
 
+/// N-K-board-full. В ядре бронь считается по записанным приказам.
+/// В скрипте резерв увеличивается до поиска слота (unit.script:5574–5583,4330–4358).
+#[test]
+fn full_queue_without_gather_leaves_the_last_ferry_place_available() {
+    let (mut w, ferry, _) = landed_ferry();
+    w.classes[CLASS_FERRY as usize].transport = 2;
+    moor(&mut w, ferry);
+    let aboard = w.spawn(0, CLASS_PIKEMAN, Map::tile_center(32, 17));
+    w.step(&[Command::Board {
+        units: vec![aboard],
+        target: ferry,
+    }]);
+    run(&mut w, 299);
+    assert_eq!(w.unit(aboard).unwrap().aboard, Some(ferry));
+    assert_eq!(transport::occupied(&w, ferry), 1);
+
+    let full = w.spawn(0, CLASS_PIKEMAN, Map::tile_center(31, 16));
+    let next = w.spawn(0, CLASS_PIKEMAN, Map::tile_center(32, 17));
+    // dmscript.global:113 — 12 слотов вместе с действующим приказом.
+    for x in 1..=12 {
+        w.step(&[Command::Enqueue {
+            units: vec![full],
+            order: sim::OrderRequest::Move {
+                goal: Map::tile_center(x, 10),
+                attack: false,
+                dir: V2::ZERO,
+            },
+        }]);
+    }
+    let orders = |w: &World| {
+        let unit = w.unit(full).unwrap();
+        (0..sim::orders::len(unit))
+            .map(|i| sim::orders::slot(unit, i))
+            .collect::<Vec<_>>()
+    };
+    let before = orders(&w);
+    assert_eq!(before.len(), 12);
+    assert!(before
+        .iter()
+        .all(|order| matches!(order, Order::Move { .. })));
+
+    let board = |id| Command::Enqueue {
+        units: vec![id],
+        order: sim::OrderRequest::Board { target: ferry },
+    };
+    // Следующая команда в том же тике видит свободное место сразу.
+    let mut same_tick = w.clone();
+    same_tick.step(&[board(full), board(next)]);
+    assert_eq!(orders(&same_tick), before);
+    assert!(matches!(
+        same_tick.unit(next).unwrap().order,
+        Order::GoTransport { target, .. } if target == ferry
+    ));
+    assert_eq!(transport::reserved(&same_tick, ferry), 1);
+
+    w.step(&[board(full)]);
+    assert_eq!(orders(&w), before);
+    assert_eq!(transport::reserved(&w, ferry), 0);
+    assert_eq!(transport::occupied(&w, ferry), 1);
+
+    w.step(&[board(next)]);
+    assert!(matches!(
+        w.unit(next).unwrap().order,
+        Order::GoTransport { target, .. } if target == ferry
+    ));
+    assert_eq!(transport::reserved(&w, ferry), 1);
+    assert_eq!(transport::occupied(&w, ferry), 2);
+    w.step(&[Command::Stop { units: vec![next] }]);
+    assert_eq!(transport::reserved(&w, ferry), 0);
+    assert_eq!(transport::occupied(&w, ferry), 1);
+
+    w.step(&[board(next)]);
+    assert_eq!(transport::reserved(&w, ferry), 1);
+    run(&mut w, 300);
+    assert_eq!(w.unit(next).unwrap().aboard, Some(ferry));
+    assert_eq!(transport::reserved(&w, ferry), 0);
+    assert_eq!(transport::occupied(&w, ferry), 2);
+}
+
 #[test]
 fn upgraded_ferry_reserves_only_free_places_including_passengers() {
     let (mut w, f, _) = landed_ferry();
