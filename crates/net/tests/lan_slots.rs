@@ -176,27 +176,33 @@ fn closing_warning_replaces_an_existing_loading_deadline() {
 }
 
 #[test]
-fn closing_warning_requires_protocol_eight() {
-    let mut host = start(None);
-    host.on_connect(1);
-    host.on_msg(
-        1,
-        net::ClientMsg::Hello {
-            session: None,
-            proto: 7,
-            replay_version: sim::replay::REPLAY_VERSION,
-            name: "old".into(),
-            side_hint: Some(1),
-        },
-    );
-    assert!(matches!(
-        host.drain_outbox().as_slice(),
-        [(1, HostMsg::Refuse { .. })]
-    ));
-    assert_eq!(host.guests().count(), 0);
+fn snapshot_fence_requires_protocol_nine() {
+    for proto in [7, 8] {
+        let mut host = start(None);
+        host.on_connect(1);
+        host.on_msg(
+            1,
+            net::ClientMsg::Hello {
+                session: None,
+                proto,
+                replay_version: sim::replay::REPLAY_VERSION,
+                name: "old".into(),
+                side_hint: Some(1),
+            },
+        );
+        assert!(matches!(
+            host.drain_outbox().as_slice(),
+            [(1, HostMsg::Refuse { .. })]
+        ));
+        assert_eq!(host.guests().count(), 0);
+    }
+    let fence = HostMsg::SnapshotFence { serial: 17 };
+    assert_eq!(HostMsg::decode(&fence.encode().unwrap()).unwrap(), fence);
+    let ack = net::ClientMsg::SnapshotAck { serial: 17 };
+    assert_eq!(net::ClientMsg::decode(&ack.encode().unwrap()).unwrap(), ack);
     let warning = HostMsg::PendingClosing.encode().unwrap();
     assert_eq!(HostMsg::decode(&warning).unwrap(), HostMsg::PendingClosing);
-    assert_eq!(net::PROTO_VERSION, 8);
+    assert_eq!(net::PROTO_VERSION, 9);
 }
 
 #[test]

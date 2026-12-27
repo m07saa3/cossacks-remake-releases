@@ -79,6 +79,10 @@ pub enum ClientMsg {
     Handoff(crate::handoff::Request),
     /// Локальная очередь переполнена. Нужен новый снимок и хвост.
     Resync,
+    /// Клиент получил все упорядоченные блоки до этой отметки.
+    SnapshotAck {
+        serial: u64,
+    },
 }
 
 /// Хост → клиент.
@@ -147,6 +151,10 @@ pub enum HostMsg {
     Handoff(crate::handoff::Response),
     /// Голова зафиксирована. Досылаем снимок и хвост перед Closing.
     PendingClosing,
+    /// Запрос подтверждения после очередной группы блоков большого снимка.
+    SnapshotFence {
+        serial: u64,
+    },
 }
 
 /// Уведомления хоста (для UI и логов).

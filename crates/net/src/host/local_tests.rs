@@ -329,3 +329,73 @@ fn waiting_guest_can_leave_and_another_can_rejoin_on_bye() {
     h.on_msg(1, ClientMsg::Bye);
     assert_eq!(h.slots[1].peer, Some(3));
 }
+
+#[test]
+fn snapshot_fence_tracks_receiver_progress_per_peer_and_transfer() {
+    let world = World::new(1, Map::open(24, 24), scenario::m1_classes());
+    let mut host = HostSession::new(world, vec![], HostConfig::default());
+    host.checkpoint.bytes = vec![1; (SNAPSHOT_FLIGHT + 1) * SNAPSHOT_CHUNK].into();
+    let drain =
+        |host: &mut HostSession| host.drain_with_capacity(true, |_| (usize::MAX, usize::MAX));
+    // Model the most optimistic transport-side ACKs. The application has
+    // consumed nothing yet, even though there is always room to send.
+    let window = |host: &mut HostSession, peer: PeerId| {
+        host.send_state(peer);
+        let mut chunks = 0;
+        for _ in 0..=SNAPSHOT_FLIGHT {
+            for (recipient, msg) in drain(host) {
+                assert_eq!(recipient, peer);
+                match msg {
+                    HostMsg::SnapshotBegin { .. } => (),
+                    HostMsg::SnapshotChunk { .. } => chunks += 1,
+                    HostMsg::SnapshotFence { serial } => {
+                        assert_eq!(chunks, SNAPSHOT_FLIGHT);
+                        return serial;
+                    }
+                    _ => panic!("premature end or tail"),
+                }
+            }
+        }
+        panic!("missing receiver fence");
+    };
+    host.on_connect(101);
+    host.on_connect(202);
+    let first = window(&mut host, 101);
+    assert!(drain(&mut host).is_empty());
+    let next = window(&mut host, 101);
+    assert_ne!(first, next);
+    let other = window(&mut host, 202);
+    host.on_msg(101, ClientMsg::SnapshotAck { serial: first });
+    host.on_msg(202, ClientMsg::SnapshotAck { serial: next });
+    assert!(drain(&mut host).is_empty());
+    for (peer, serial) in [(202, other), (101, next)] {
+        host.on_msg(peer, ClientMsg::SnapshotAck { serial });
+        let out = drain(&mut host);
+        assert!(out.iter().all(|(to, _)| *to == peer));
+        assert!(out
+            .iter()
+            .any(|(_, msg)| matches!(msg, HostMsg::SnapshotEnd { .. })));
+        host.on_msg(peer, ClientMsg::SnapshotAck { serial });
+        assert!(drain(&mut host).is_empty());
+    }
+}
+
+#[test]
+fn pending_close_preserves_snapshot_receipts_in_both_orders() {
+    for pending_first in [false, true] {
+        let mut client = crate::ClientSession::new("guest", None);
+        client.on_connected();
+        client.drain_outbox();
+        if pending_first {
+            client.on_msg(HostMsg::PendingClosing);
+        }
+        client.on_msg(HostMsg::SnapshotFence { serial: 123 });
+        if !pending_first {
+            client.on_msg(HostMsg::PendingClosing);
+        }
+        assert_eq!(
+            client.drain_outbox(),
+            vec![ClientMsg::SnapshotAck { serial: 123 }]
+        );
+    }
+}

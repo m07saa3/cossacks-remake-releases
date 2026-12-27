@@ -562,6 +562,7 @@ impl HostSession {
                             msg @ (ClientMsg::Handoff(_)
                             | ClientMsg::ReplayRequest { .. }
                             | ClientMsg::ReplayAck { .. }
+                            | ClientMsg::SnapshotAck { .. }
                             | ClientMsg::Resync
                             | ClientMsg::Bye
                             | ClientMsg::Commands { .. }),

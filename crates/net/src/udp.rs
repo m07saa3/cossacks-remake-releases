@@ -127,6 +127,46 @@ fn loopback_only() -> bool {
     std::env::var("CR_LOOPBACK_ONLY").as_deref() == Ok("1")
 }
 
+/// Несколько порций одного снимка могут прийти до следующего poll.
+/// В Winsock размер приёмного буфера по умолчанию может быть меньше
+/// даже одной порции (256 КиБ), вызывая повторы по таймеру reliable.
+#[cfg(windows)]
+fn reserve_receive_buffer(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        getsockopt, setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF,
+    };
+
+    let handle = socket.as_raw_socket() as SOCKET;
+    let mut current = 0i32;
+    let size = std::mem::size_of::<i32>() as i32;
+    let mut len = size;
+    let wanted = 2 * 1024 * 1024i32;
+    // SAFETY: сокет заимствован на время обоих синхронных вызовов.
+    // SO_RCVBUF читает/пишет один int, размер и указатели соответствуют.
+    unsafe {
+        if getsockopt(
+            handle,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&raw mut current).cast(),
+            &mut len,
+        ) == 0
+            && len == size
+            && current < wanted
+            && setsockopt(
+                handle,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw const wanted).cast(),
+                size,
+            ) != 0
+        {
+            log::debug!("Winsock оставил исходный размер буфера UDP");
+        }
+    }
+}
+
 /// На Windows ICMP PORT_UNREACHABLE превращается в WSAECONNRESET на UDP.
 /// `renet_netcode-2.0.0/src/client.rs:100–113` возвращает эту ошибку до
 /// продвижения часов netcode, поэтому после гибели хоста таймаут зависает.
@@ -288,6 +328,8 @@ impl UdpServerTransport {
         };
         let addr = SocketAddr::new(ip, port);
         let socket = UdpSocket::bind(addr)?;
+        #[cfg(windows)]
+        reserve_receive_buffer(&socket);
         let addr = socket.local_addr()?;
         let authority = authority.map(|mut auth| {
             if port == 0 {
@@ -411,6 +453,9 @@ impl UdpServerTransport {
                     TransportEvent::Message(peer, data) => match ClientMsg::decode(&data) {
                         Ok(ClientMsg::ClosedAck | ClientMsg::Bye) => {
                             waiting.remove(&peer);
+                        }
+                        Ok(ack @ ClientMsg::SnapshotAck { .. }) if waiting.contains_key(&peer) => {
+                            host.on_msg(peer, ack);
                         }
                         Ok(ClientMsg::Resync) if waiting.contains_key(&peer) => {
                             // Клиент мог отбросить переполненный хвост уже
@@ -625,6 +670,8 @@ impl UdpClientTransport {
             SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
         };
         let socket = UdpSocket::bind(bind)?;
+        #[cfg(windows)]
+        reserve_receive_buffer(&socket);
         #[cfg(windows)]
         disable_udp_connreset(&socket)?;
         let addr = socket.local_addr()?;

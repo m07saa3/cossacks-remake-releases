@@ -282,7 +282,8 @@ impl ClientSession {
         self.end_handoff();
         self.pending_closing = true;
         self.input_stopped = true;
-        self.outbox.retain(|msg| matches!(msg, ClientMsg::Resync));
+        self.outbox
+            .retain(|msg| matches!(msg, ClientMsg::Resync | ClientMsg::SnapshotAck { .. }));
     }
 
     fn fail_pending_closing(&mut self, error: SnapshotError) {
@@ -379,6 +380,7 @@ impl ClientSession {
                     | HostMsg::SnapshotEnd { .. }
                     | HostMsg::Batch { .. }
                     | HostMsg::Closing { .. }
+                    | HostMsg::SnapshotFence { .. }
                     | HostMsg::PendingClosing
             )
         {
@@ -389,6 +391,11 @@ impl ClientSession {
             // При переполнении прежний хвост уже отброшен. Дождёмся
             // SnapshotBegin и нового Closing за восстановленным хвостом.
             HostMsg::PendingClosing => self.begin_pending_closing(),
+            // Даже при ошибке декодирования читаем до SnapshotEnd, чтобы
+            // запросить следующую попытку и не заблокировать отправителя.
+            HostMsg::SnapshotFence { serial } => {
+                self.outbox.push(ClientMsg::SnapshotAck { serial });
+            }
             HostMsg::Closing { .. } if self.awaiting_resync => self.begin_pending_closing(),
             HostMsg::Closing { tick, hash, replay } => self.close(tick, hash, replay),
             HostMsg::ReplayChunk { id: 0, .. } | HostMsg::ReplayError { id: 0, .. }

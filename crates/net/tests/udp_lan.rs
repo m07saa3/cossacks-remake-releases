@@ -339,7 +339,9 @@ fn check_closing(case: CloseDuring) {
         }
         // Доставляем Resync после первого Closing, даже если 513-й
         // батч пришёл в другом опросе сокета.
-        if notices > 0 {
+        // Подтверждения приёма нужны до Closing. Откладываем только
+        // Resync сценария переполненного хвоста, где нет большого снимка.
+        if notices > 0 || case != CloseDuring::Overflow {
             for msg in guest.session.drain_outbox() {
                 if matches!(msg, ClientMsg::Resync) {
                     resyncs += 1;

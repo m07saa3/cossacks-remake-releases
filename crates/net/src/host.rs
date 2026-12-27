@@ -33,6 +33,10 @@ mod migration_tests;
 /// покрывает окно догона (чекпойнт + хвост ≤ CHECKPOINT_PERIOD тиков).
 const RING_CAP: usize = 64;
 const SYNC_WINDOW: usize = 4 * (SNAPSHOT_CHUNK + 64);
+/// ACK пакета renet освобождает память отправителя уже при приёме вне
+/// очереди. Если пропущен первый фрагмент, остальные блоки ещё лежат у
+/// клиента. Ограничиваем объём до подтверждённой выдачи сессии двумя МиБ.
+const SNAPSHOT_FLIGHT: usize = 2 * 1024 * 1024 / SNAPSHOT_CHUNK;
 
 /// Таймаут netcode 15 с плюс запас на обработку обрыва.
 const REJOIN_WAIT_MS: u64 = 20_000;
@@ -98,6 +102,7 @@ struct Checkpoint {
 }
 
 struct SyncCursor {
+    waiting_for: Option<u64>,
     checkpoint: Checkpoint,
     chunk: usize,
     next_tick: u64,
@@ -142,6 +147,7 @@ pub struct HostSession {
     pub(crate) handoff: Option<handoff::Plan>,
     peers: BTreeMap<PeerId, Peer>,
     outbox: Vec<(PeerId, HostMsg)>,
+    snapshot_serial: u64,
     /// Эпоха расписания соответствует первому тику этой сессии.
     epoch_ms: Option<u64>,
     first_tick: u64,
@@ -236,6 +242,7 @@ impl HostSession {
             handoff: None,
             peers: BTreeMap::new(),
             outbox: Vec::new(),
+            snapshot_serial: 0,
             epoch_ms: None,
             first_tick: 0,
             schedule_shifts: 0,
@@ -568,6 +575,13 @@ impl HostSession {
                 ));
             }
             ClientMsg::ClosedAck => {}
+            ClientMsg::SnapshotAck { serial } => {
+                if let Some(sync) = self.peers.get_mut(&peer).and_then(|p| p.sync.as_mut()) {
+                    if sync.waiting_for == Some(serial) {
+                        sync.waiting_for = None;
+                    }
+                }
+            }
             ClientMsg::Hello {
                 session: Some(id), ..
             } if id != self.session => {
@@ -1342,6 +1356,7 @@ impl HostSession {
         if let Some(p) = self.peers.get_mut(&peer) {
             p.heal_floor = self.world.tick;
             p.sync = Some(SyncCursor {
+                waiting_for: None,
                 checkpoint: self.checkpoint.clone(),
                 chunk: 0,
                 next_tick: self.checkpoint.tick,
@@ -1365,15 +1380,16 @@ impl HostSession {
     // ---- наружу ----------------------------------------------------------
 
     pub fn drain_outbox(&mut self) -> Vec<(PeerId, HostMsg)> {
-        self.drain_with_capacity(|_| (usize::MAX, usize::MAX))
+        self.drain_with_capacity(false, |_| (usize::MAX, usize::MAX))
     }
 
     pub fn drain_udp(&mut self, transport: &crate::UdpServerTransport) -> Vec<(PeerId, HostMsg)> {
-        self.drain_with_capacity(|peer| transport.sync_capacity(peer))
+        self.drain_with_capacity(true, |peer| transport.sync_capacity(peer))
     }
 
     fn drain_with_capacity(
         &mut self,
+        ordered_ack: bool,
         available: impl Fn(PeerId) -> (usize, usize),
     ) -> Vec<(PeerId, HostMsg)> {
         let mut out = std::mem::take(&mut self.outbox);
@@ -1381,6 +1397,9 @@ impl HostSession {
             let Some(sync) = p.sync.as_mut() else {
                 continue;
             };
+            if sync.waiting_for.is_some() {
+                continue;
+            }
             let (snapshot_capacity, channel_capacity) = available(peer);
             let mut budget = snapshot_capacity.min(SYNC_WINDOW);
             let cp = &sync.checkpoint;
@@ -1396,6 +1415,14 @@ impl HostSession {
                 ));
                 sync.chunk += 1;
                 budget -= SNAPSHOT_CHUNK + 64;
+                if ordered_ack && sync.chunk.is_multiple_of(SNAPSHOT_FLIGHT) && end < cp.bytes.len()
+                {
+                    self.snapshot_serial = self.snapshot_serial.wrapping_add(1);
+                    let serial = self.snapshot_serial;
+                    sync.waiting_for = Some(serial);
+                    out.push((peer, HostMsg::SnapshotFence { serial }));
+                    break;
+                }
             }
             if sync.chunk * SNAPSHOT_CHUNK < cp.bytes.len() {
                 continue;
