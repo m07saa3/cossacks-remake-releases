@@ -28,6 +28,7 @@ mod migration_tests;
 /// Ёмкость хеш-кольца: 64 × HASH_PERIOD = 2048 тиков истории — с запасом
 /// покрывает окно догона (чекпойнт + хвост ≤ CHECKPOINT_PERIOD тиков).
 const RING_CAP: usize = 64;
+const SYNC_WINDOW: usize = 4 * (SNAPSHOT_CHUNK + 64);
 
 /// Таймаут netcode 15 с плюс запас на обработку обрыва.
 const REJOIN_WAIT_MS: u64 = 20_000;
@@ -81,19 +82,29 @@ struct Peer {
     /// Голова на момент последнего send_state: НЕсовпавшие HashReport старше
     /// этой отметки игнорируются — это отчёты выброшенного мира в полёте.
     heal_floor: u64,
+    sync: Option<SyncCursor>,
 }
 
 /// Чекпойнт: снапшот мира на границе тика `tick` (zstd level 1).
+#[derive(Clone)]
 struct Checkpoint {
     tick: u64,
     hash: u64,
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+struct SyncCursor {
+    checkpoint: Checkpoint,
+    chunk: usize,
+    next_tick: u64,
+    ended: bool,
 }
 
 pub struct HostSession {
     session: u64,
     upload: crate::replay_transfer::Upload,
     migration_upload: crate::replay_transfer::Upload,
+    migration_retry_at: u64,
     /// Фактический сетевой темп и абсолютный лимит тиков (0 — без лимита).
     migration: Option<(u32, u64)>,
     migrated: bool,
@@ -205,12 +216,13 @@ impl HostSession {
             session: 0,
             upload: Default::default(),
             migration_upload: Default::default(),
+            migration_retry_at: 0,
             migration: None,
             migrated: false,
             checkpoint: Checkpoint {
                 tick: 0,
                 hash: 0,
-                bytes: Vec::new(),
+                bytes: Default::default(),
             },
             world,
             start_map,
@@ -341,6 +353,7 @@ impl HostSession {
         roster: &BTreeMap<u8, String>,
         colors: Vec<u8>,
         checks: &BTreeMap<u64, u64>,
+        cancelled: impl Fn() -> bool,
     ) -> Result<Self, &'static str> {
         let MigrationPrefix {
             replay,
@@ -368,8 +381,11 @@ impl HostSession {
                 name: roster.get(&side).cloned(),
             })
             .collect();
-        host.play_prefix(replay, checks, || false)?;
+        host.play_prefix(replay, checks, &cancelled)?;
         for batch in tail {
+            if cancelled() {
+                return Err("загрузка отменена");
+            }
             host.world.step(&batch);
             host.journal.push(batch);
             host.verify_boundary(checks)?;
@@ -383,6 +399,38 @@ impl HostSession {
         host.migration = Some((tick_rate, ticks));
         host.finish_resume();
         Ok(host)
+    }
+
+    /// Фоновый догон продолжает ранее проверенную историю. Снимок нужен
+    /// только на окончательной границе, перед запуском нового сервера.
+    pub(crate) fn extend_migration(
+        &mut self,
+        tail: Vec<Vec<Command>>,
+        checks: &BTreeMap<u64, u64>,
+        finalizing: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        self.verify_boundary(checks)?;
+        for batch in tail {
+            if cancelled() {
+                return Err("загрузка отменена");
+            }
+            self.world.step(&batch);
+            self.journal.push(batch);
+            self.verify_boundary(checks)?;
+        }
+        if finalizing {
+            if self.world.stage() == sim::MatchStage::Over
+                || self
+                    .migration
+                    .is_some_and(|(_, ticks)| ticks != 0 && self.world.tick >= ticks)
+            {
+                return Err("матч завершён");
+            }
+            self.scripted.retain(|(tick, _)| *tick >= self.world.tick);
+            self.finish_resume();
+        }
+        Ok(())
     }
 
     /// Включает выдачу служебного префикса только гостю подходящей LAN-пары.
@@ -484,6 +532,7 @@ impl HostSession {
             hello_hint: None,
             rejoin: None,
             heal_floor: 0,
+            sync: None,
         });
     }
 
@@ -505,6 +554,10 @@ impl HostSession {
         self.peers
             .iter()
             .filter_map(|(&id, p)| (p.welcomed && Some(id) != self.local_peer).then_some(id))
+    }
+
+    pub(crate) fn syncing(&self, peer: PeerId) -> bool {
+        self.peers.get(&peer).is_some_and(|p| p.sync.is_some())
     }
 
     pub fn on_msg(&mut self, peer: PeerId, msg: ClientMsg) {
@@ -541,11 +594,18 @@ impl HostSession {
                 side_hint,
             } => self.hello(peer, proto, replay_version, name, side_hint),
             ClientMsg::Commands { cmds } => self.commands(peer, cmds),
+            ClientMsg::Resync => {
+                if self.peers.get(&peer).is_some_and(|p| p.welcomed) {
+                    self.send_state(peer);
+                }
+            }
             ClientMsg::HashReport { tick, hash } => self.hash_report(peer, tick, hash),
             ClientMsg::ReplayRequest { id: 0 } => {}
             ClientMsg::ReplayRequest { id } if id & MIGRATION_ID != 0 => {
                 if self.migration_allowed(peer) {
-                    let msg = if self.migration_upload.busy() {
+                    let msg = if self.migration_upload.busy()
+                        || self.migration_upload.now() < self.migration_retry_at
+                    {
                         HostMsg::ReplayError {
                             id,
                             reason: "История переноса уже передаётся".into(),
@@ -560,7 +620,13 @@ impl HostSession {
                             ticks,
                             allow_spawn: self.cfg.allow_spawn,
                         };
-                        self.migration_upload.start_value(peer, id, &prefix)
+                        let msg = self.migration_upload.start_value(peer, id, &prefix);
+                        if matches!(msg, HostMsg::ReplayError { .. }) {
+                            self.migration_retry_at =
+                                self.migration_upload.now().saturating_add(60_000);
+                            self.migration_too_large();
+                        }
+                        msg
                     };
                     self.outbox.push((peer, msg));
                 }
@@ -1228,7 +1294,7 @@ impl HostSession {
         let listeners: Vec<PeerId> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.welcomed)
+            .filter(|(_, p)| p.welcomed && p.sync.is_none())
             .map(|(id, _)| *id)
             .collect();
         for peer in listeners {
@@ -1262,7 +1328,7 @@ impl HostSession {
         self.checkpoint = Checkpoint {
             tick: self.world.tick,
             hash,
-            bytes,
+            bytes: bytes.into(),
         };
     }
 
@@ -1281,32 +1347,14 @@ impl HostSession {
                 chunks: total.div_ceil(SNAPSHOT_CHUNK) as u32,
             },
         ));
-        for (idx, chunk) in self.checkpoint.bytes.chunks(SNAPSHOT_CHUNK).enumerate() {
-            self.outbox.push((
-                peer,
-                HostMsg::SnapshotChunk {
-                    idx: idx as u32,
-                    bytes: chunk.to_vec(),
-                },
-            ));
-        }
-        self.outbox.push((
-            peer,
-            HostMsg::SnapshotEnd {
-                state_hash: self.checkpoint.hash,
-            },
-        ));
-        for t in self.checkpoint.tick..self.world.tick {
-            self.outbox.push((
-                peer,
-                HostMsg::Batch {
-                    tick: t,
-                    cmds: self.journal[t as usize].clone(),
-                },
-            ));
-        }
         if let Some(p) = self.peers.get_mut(&peer) {
             p.heal_floor = self.world.tick;
+            p.sync = Some(SyncCursor {
+                checkpoint: self.checkpoint.clone(),
+                chunk: 0,
+                next_tick: self.checkpoint.tick,
+                ended: false,
+            });
         }
     }
 
@@ -1325,7 +1373,74 @@ impl HostSession {
     // ---- наружу ----------------------------------------------------------
 
     pub fn drain_outbox(&mut self) -> Vec<(PeerId, HostMsg)> {
-        std::mem::take(&mut self.outbox)
+        self.drain_with_capacity(|_| (usize::MAX, usize::MAX))
+    }
+
+    pub fn drain_udp(&mut self, transport: &crate::UdpServerTransport) -> Vec<(PeerId, HostMsg)> {
+        self.drain_with_capacity(|peer| transport.sync_capacity(peer))
+    }
+
+    fn drain_with_capacity(
+        &mut self,
+        available: impl Fn(PeerId) -> (usize, usize),
+    ) -> Vec<(PeerId, HostMsg)> {
+        let mut out = std::mem::take(&mut self.outbox);
+        for (&peer, p) in &mut self.peers {
+            let Some(sync) = p.sync.as_mut() else {
+                continue;
+            };
+            let (snapshot_capacity, channel_capacity) = available(peer);
+            let mut budget = snapshot_capacity.min(SYNC_WINDOW);
+            let cp = &sync.checkpoint;
+            while budget >= SNAPSHOT_CHUNK + 64 && sync.chunk * SNAPSHOT_CHUNK < cp.bytes.len() {
+                let start = sync.chunk * SNAPSHOT_CHUNK;
+                let end = (start + SNAPSHOT_CHUNK).min(cp.bytes.len());
+                out.push((
+                    peer,
+                    HostMsg::SnapshotChunk {
+                        idx: sync.chunk as u32,
+                        bytes: cp.bytes[start..end].to_vec(),
+                    },
+                ));
+                sync.chunk += 1;
+                budget -= SNAPSHOT_CHUNK + 64;
+            }
+            if sync.chunk * SNAPSHOT_CHUNK < cp.bytes.len() {
+                continue;
+            }
+            if !sync.ended {
+                out.push((
+                    peer,
+                    HostMsg::SnapshotEnd {
+                        state_hash: cp.hash,
+                    },
+                ));
+                sync.ended = true;
+            }
+            let limit = sync.next_tick.saturating_add(CHECKPOINT_PERIOD);
+            while sync.next_tick < self.world.tick && sync.next_tick < limit && budget > 0 {
+                let tick = sync.next_tick;
+                let msg = HostMsg::Batch {
+                    tick,
+                    cmds: self.journal[tick as usize].clone(),
+                };
+                let size = msg.encode().map_or(usize::MAX, |bytes| bytes.len());
+                // A single journal batch is indivisible. Send a large one only
+                // in an empty window and leave room for control messages.
+                if size > budget
+                    && (size <= SYNC_WINDOW || budget != SYNC_WINDOW || size > channel_capacity)
+                {
+                    break;
+                }
+                out.push((peer, msg));
+                sync.next_tick += 1;
+                budget = budget.saturating_sub(size);
+            }
+            if sync.next_tick == self.world.tick {
+                p.sync = None;
+            }
+        }
+        out
     }
 
     /// Текущий мир хоста (голова симуляции).

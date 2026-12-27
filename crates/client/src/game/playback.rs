@@ -162,6 +162,9 @@ impl NetRes {
             let ms = dt * 1000.0;
             let tick = client::logic::pacing::TICK_MS;
             let lag = self.lag_ticks();
+            if pacer.network_active() && ms > 2.0 * tick && ms <= 4.0 * tick {
+                return pacer.network_budget(ms, lag);
+            }
             if self.mirror.tick_rate > sim::TICK_RATE && ms > tick {
                 // При 20 FPS на ×1,4 иногда нужны два батча за кадр.
                 // Не выдаём повторно уже учтённый батч или третий шаг догона.

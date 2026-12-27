@@ -255,9 +255,19 @@ impl Handoff {
         download: &mut Option<mpsc::Sender<ReplayResult>>,
     ) {
         shared.budget.store(0, Ordering::Relaxed);
-        lock(&shared.outbox).clear();
+        let mut queue = lock(&shared.outbox);
+        shared.input_stopped.store(true, Ordering::Relaxed);
+        let rejected = !queue.is_empty();
+        queue.clear();
+        drop(queue);
         out.clear();
-        lock(&shared.inbox).clear();
+        // Stop и Commit могут пройти между двумя чтениями журнала кадром.
+        lock(&shared.inbox).retain(|item| {
+            matches!(item, SimOut::Log(text) if text == ORDER_REJECTED || text == ORDERS_REJECTED)
+        });
+        if rejected {
+            out.push(SimOut::Log(ORDERS_REJECTED.into()));
+        }
         lock(&shared.frame).world = None;
         let request = lock(&shared.replay).request.take();
         for tx in download.take().into_iter().chain(request) {

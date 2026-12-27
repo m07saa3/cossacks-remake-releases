@@ -1665,7 +1665,9 @@ mod tests {
         assert!(main.contains(".before(minimap::click)"));
         assert!(main.contains(".run_if(pause::trade::closed),\n                    // Миникарта"));
         assert!(main.contains("minimap::click.run_if(scene::unit_input_ready),"));
-        assert!(main.contains("stats_flow::input.after(hud::outcome_pause),\n                minimap::visibility.after(resbar::menu_button),"));
+        assert!(main.contains(
+            "stats_flow::input\n                    .after(hud::outcome_pause)\n                    .run_if(not(resource_exists::<hostctl::PendingStop>)),\n                minimap::visibility.after(resbar::menu_button),"
+        ));
     }
     #[test]
     fn minimap_focus_loss_cancels_gestures_and_preserves_foreign_window_events() {

@@ -85,6 +85,10 @@ impl Upload {
         upload
     }
 
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
     pub fn busy(&self) -> bool {
         self.active.is_some() || self.now < self.retry_at
     }

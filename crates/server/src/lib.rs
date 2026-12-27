@@ -1024,7 +1024,7 @@ fn run(
                 || !host.transfer_on_exit(&mut transport)
             {
                 host.finish_handoff();
-                transport.close_match(&host);
+                transport.close_match(&mut host);
             } else if let (Some(link), Some(entry)) = (&local, host.take_match_return()) {
                 link.retain_match_return(entry);
             }
@@ -1105,7 +1105,7 @@ fn run(
 
         host.poll_handoff(&transport);
         // 3) Рассылка (плюс лог значимых сообщений).
-        for (peer, mut msg) in host.drain_outbox() {
+        for (peer, mut msg) in host.drain_udp(&transport) {
             if let HostMsg::Welcome {
                 tick_rate: rate, ..
             } = &mut msg
@@ -1216,7 +1216,7 @@ fn run(
         // 6) Лимит матча.
         if args.ticks > 0 && head >= args.ticks {
             host.finish_handoff();
-            transport.close_match(&host);
+            transport.close_match(&mut host);
             write_replay(&record_path, &host)?;
             println!(
                 "[net-host] лимит {} тиков достигнут: реплей дописан → {}",

@@ -11,6 +11,8 @@ pub(crate) struct Plan {
     rights: BTreeMap<u64, u8>,
     local: u8,
     tried: BTreeSet<PeerId>,
+    retry_at: Option<Instant>,
+    oversized: bool,
     number: u64,
     initial_wait: Option<Instant>,
     active: Option<Active>,
@@ -32,16 +34,37 @@ struct Active {
     ready: bool,
     phase: Phase,
     received: BTreeSet<PeerId>,
+    stopped: BTreeSet<PeerId>,
+    waiting_since: Option<Instant>,
 }
 
 #[derive(PartialEq, Eq)]
 enum Phase {
     Playing,
+    Stopping,
     Frozen(u64, u64),
     Committed,
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(crate) fn expire_attempt(&mut self, assigned: bool) {
+        let active = self.active.as_mut().unwrap();
+        active.assigned = assigned;
+        active.ready = false;
+        active.started = Instant::now() - Duration::from_secs(if assigned { 181 } else { 41 });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_cooldown(&mut self) {
+        self.retry_at = Some(Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attempt(&self) -> Option<Attempt> {
+        self.active.as_ref().map(|a| a.attempt)
+    }
+
     fn member(&self, row: u8) -> &Member {
         self.members.iter().find(|m| m.row == row).unwrap()
     }
@@ -168,6 +191,8 @@ impl HostSession {
             rights,
             local,
             tried: BTreeSet::new(),
+            retry_at: None,
+            oversized: false,
             number: 0,
             initial_wait: None,
             active: None,
@@ -210,6 +235,14 @@ impl HostSession {
         );
     }
 
+    pub(super) fn migration_too_large(&mut self) {
+        if let Some(plan) = &mut self.handoff {
+            plan.oversized = true;
+            self.cancel_handoff();
+            self.notify(Response::Notice("История переноса превышает 64 МиБ".into()));
+        }
+    }
+
     fn cancel_handoff(&mut self) {
         let Some(active) = self.handoff.as_mut().and_then(|p| p.active.take()) else {
             return;
@@ -218,6 +251,9 @@ impl HostSession {
             record.remove();
         }
         self.migration_upload.disconnect(active.peer);
+        let plan = self.handoff.as_mut().unwrap();
+        plan.retry_at =
+            Some(Instant::now() + Duration::from_secs(if plan.oversized { 60 } else { 5 }));
         self.notify(Response::Cancel(active.attempt));
     }
 
@@ -253,7 +289,7 @@ impl HostSession {
                 }
             }
             Request::Failed(attempt)
-                if a.peer == peer && a.attempt == attempt && a.phase == Phase::Playing =>
+                if a.peer == peer && a.attempt == attempt && a.phase != Phase::Committed =>
             {
                 self.cancel_handoff();
             }
@@ -261,6 +297,9 @@ impl HostSession {
                 attempt, reachable, ..
             } if attempt == a.attempt && row != plan.local && a.routed.get(&row) == Some(&peer) => {
                 a.checked.insert(row, reachable);
+            }
+            Request::Stopped(attempt) if a.attempt == attempt && a.phase == Phase::Stopping => {
+                a.stopped.insert(peer);
             }
             Request::Ready(attempt) if attempt == a.attempt && a.peer == peer && a.assigned => {
                 a.ready = true;
@@ -290,12 +329,15 @@ impl HostSession {
             return;
         }
         if let Some(a) = &plan.active {
-            if a.phase != Phase::Playing {
+            if matches!(a.phase, Phase::Frozen(..) | Phase::Committed) {
                 return;
             }
             if !self.peers.get(&a.peer).is_some_and(|p| p.welcomed)
                 || self.world.victory(a.attempt.candidate) != sim::Victory::None
                 || (!a.assigned && a.started.elapsed() > Duration::from_secs(40))
+                || (a.assigned && !a.ready && a.started.elapsed() > Duration::from_secs(180))
+                || a.waiting_since
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(40))
             {
                 self.cancel_handoff();
                 return;
@@ -315,6 +357,14 @@ impl HostSession {
             return;
         }
         let plan = self.handoff.as_mut().unwrap();
+        if plan.retry_at.is_some_and(|until| Instant::now() >= until) {
+            plan.tried.clear();
+            plan.retry_at = None;
+            plan.oversized = false;
+        }
+        if plan.oversized {
+            return;
+        }
         if !self.migrated
             && plan.number == 0
             && plan.members.iter().any(|m| {
@@ -373,6 +423,8 @@ impl HostSession {
             ready: false,
             phase: Phase::Playing,
             received: BTreeSet::new(),
+            stopped: BTreeSet::new(),
+            waiting_since: None,
         });
         let members = plan.members.clone();
         self.tell(
@@ -428,7 +480,7 @@ impl HostSession {
         if !a.checked.contains_key(&plan.local) {
             return;
         }
-        let mut missing = a.routed.keys().any(|row| !a.checked.contains_key(row));
+        let mut missing = false;
         for member in &plan.members {
             if member.row == plan.local
                 || member.row == a.attempt.candidate
@@ -453,6 +505,11 @@ impl HostSession {
             }
         }
         a.routes_ready = !missing;
+        if missing && a.assigned {
+            a.waiting_since.get_or_insert_with(Instant::now);
+        } else {
+            a.waiting_since = None;
+        }
         if missing || a.assigned {
             return;
         }
@@ -489,13 +546,12 @@ impl HostSession {
             self.cancel_handoff();
             return false;
         }
-        if !self.pending.is_empty() {
-            self.step_once();
-            if !self.can_transfer() {
-                self.cancel_handoff();
-                return false;
-            }
-        }
+        let Some(a) = self.handoff.as_mut().and_then(|p| p.active.as_mut()) else {
+            return false;
+        };
+        a.phase = Phase::Stopping;
+        let attempt = a.attempt;
+        self.notify(Response::Stop(attempt));
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
             for event in transport.poll() {
@@ -506,9 +562,27 @@ impl HostSession {
                             msg @ (ClientMsg::Handoff(_)
                             | ClientMsg::ReplayRequest { .. }
                             | ClientMsg::ReplayAck { .. }
-                            | ClientMsg::Bye),
+                            | ClientMsg::Resync
+                            | ClientMsg::Bye
+                            | ClientMsg::Commands { .. }),
                         ) = ClientMsg::decode(&bytes)
                         {
+                            if matches!(msg, ClientMsg::Commands { .. }) {
+                                let accepting = self
+                                    .handoff
+                                    .as_ref()
+                                    .and_then(|p| p.active.as_ref())
+                                    .is_some_and(|a| {
+                                        a.phase == Phase::Stopping && !a.stopped.contains(&peer)
+                                    });
+                                if !accepting {
+                                    self.tell(
+                                        peer,
+                                        Response::Notice("Приказ отклонён: ввод остановлен".into()),
+                                    );
+                                    continue;
+                                }
+                            }
                             self.on_msg(peer, msg);
                         }
                     }
@@ -519,7 +593,20 @@ impl HostSession {
             let Some(a) = self.handoff.as_mut().and_then(|p| p.active.as_mut()) else {
                 break;
             };
-            if a.phase == Phase::Playing && a.assigned && a.ready && a.routes_ready {
+            let stopped = self.peers.iter().all(|(&peer, p)| {
+                !p.welcomed
+                    || p.side == SIDE_OBSERVER
+                    || Some(peer) == self.local_peer
+                    || a.stopped.contains(&peer)
+            });
+            if a.phase == Phase::Stopping && stopped && a.assigned && a.ready && a.routes_ready {
+                if !self.pending.is_empty() {
+                    self.step_once();
+                    if !self.can_transfer() {
+                        break;
+                    }
+                }
+                let a = self.handoff.as_mut().unwrap().active.as_mut().unwrap();
                 let tick = self.world.tick;
                 let hash = state_hash(&self.world);
                 a.phase = Phase::Frozen(tick, hash);
@@ -532,12 +619,16 @@ impl HostSession {
                     }),
                 ));
             }
+            let a = self.handoff.as_ref().unwrap().active.as_ref().unwrap();
             let received = a.phase == Phase::Committed
                 && a.received.contains(&a.peer)
                 && self.peers.iter().all(|(&id, p)| {
-                    !p.welcomed || Some(id) == self.local_peer || a.received.contains(&id)
+                    !p.welcomed
+                        || p.side == SIDE_OBSERVER
+                        || Some(id) == self.local_peer
+                        || a.received.contains(&id)
                 });
-            for (peer, msg) in self.drain_outbox() {
+            for (peer, msg) in self.drain_udp(transport) {
                 if let Ok(bytes) = msg.encode() {
                     transport.send(peer, bytes);
                 }
@@ -557,6 +648,9 @@ impl HostSession {
             transport.disconnect_all();
             return true;
         }
+        if !self.pending.is_empty() {
+            self.step_once();
+        }
         self.cancel_handoff();
         let reason = if Instant::now() >= deadline {
             "Передача матча не подтверждена за 8 секунд"
@@ -564,7 +658,7 @@ impl HostSession {
             "Нет готового преемника"
         };
         self.notify(Response::Notice(reason.into()));
-        for (peer, msg) in self.drain_outbox() {
+        for (peer, msg) in self.drain_udp(transport) {
             if let Ok(bytes) = msg.encode() {
                 transport.send(peer, bytes);
             }

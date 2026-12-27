@@ -2,7 +2,50 @@ use super::*;
 use crate::handoff::{self, Attempt, Grant, Member, Request, Response};
 use crate::udp::{returns, MatchReturn};
 use crate::{MigrationRecovery, Transport, TransportEvent, UdpServerTransport};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
+
+struct Preparation {
+    result: Mutex<mpsc::Receiver<Result<MigrationRecovery, String>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Preparation {
+    fn start(
+        job: impl FnOnce(Arc<AtomicBool>) -> Result<MigrationRecovery, String> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        std::thread::Builder::new()
+            .name("handoff-history".into())
+            .spawn(move || {
+                let _ = tx.send(job(stop));
+            })?;
+        Ok(Self {
+            result: Mutex::new(rx),
+            cancelled,
+        })
+    }
+
+    fn poll(&mut self) -> Option<Result<MigrationRecovery, String>> {
+        match self.result.get_mut().unwrap().try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Поток восстановления остановлен".into()))
+            }
+        }
+    }
+}
 
 struct Reserve {
     host_side: u8,
@@ -12,6 +55,9 @@ struct Reserve {
     checked: bool,
     freeze: Option<(u64, u64)>,
     verified: bool,
+    finalizing: bool,
+    job: Option<Preparation>,
+    prepared: Mutex<Option<Box<MigrationRecovery>>>,
 }
 
 #[derive(Default)]
@@ -63,6 +109,14 @@ impl State {
         self.attempt.is_none() || self.assigned && self.reserve.is_some()
     }
 
+    pub(super) fn take_prepared(&self) -> Result<MigrationRecovery, String> {
+        self.reserve
+            .as_ref()
+            .and_then(|r| r.prepared.lock().unwrap().take())
+            .map(|recovery| *recovery)
+            .ok_or_else(|| "Подготовленный сервер уже передан".into())
+    }
+
     pub(super) fn install(&self, recovery: &mut MigrationRecovery) -> Result<(), String> {
         let Some(reserve) = &self.reserve else {
             return Ok(());
@@ -95,6 +149,22 @@ impl ClientSession {
     pub(crate) fn handoff_ready_for_test(&self) -> bool {
         self.handoff.reserve.as_ref().is_some_and(|r| r.checked)
     }
+    #[cfg(test)]
+    pub(crate) fn prepared_tick(&self) -> Option<u64> {
+        self.handoff
+            .reserve
+            .as_ref()?
+            .prepared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.tick())
+    }
+
+    pub fn input_stopped(&self) -> bool {
+        self.input_stopped
+    }
+
     pub fn migration_notice(&self) -> Option<&str> {
         self.handoff.notice.as_deref()
     }
@@ -200,6 +270,9 @@ impl ClientSession {
                     checked: false,
                     freeze: None,
                     verified: false,
+                    finalizing: false,
+                    job: None,
+                    prepared: Mutex::new(None),
                 });
             }
             Response::Grant {
@@ -229,6 +302,11 @@ impl ClientSession {
                 self.handoff.candidate = Some(candidate_name);
                 self.handoff.remote = remote;
                 self.handoff.update_notice();
+            }
+            Response::Stop(attempt) if attempt.source == session => {
+                self.input_stopped = true;
+                self.handoff.notice = Some("Передача матча. Приём приказов остановлен".into());
+                self.send_handoff(Request::Stopped(attempt));
             }
             Response::Freeze {
                 attempt,
@@ -334,24 +412,82 @@ impl ClientSession {
         if !self.connected || !self.handoff.assigned || self.handoff.committed {
             return;
         }
-        if !reserve.checked && self.migration.ready().is_ok() {
-            reserve.checked = true;
-            self.outbox
-                .push(ClientMsg::Handoff(Request::Ready(attempt)));
-        }
-        if let Some((tick, hash)) = reserve.freeze.filter(|_| !reserve.verified) {
-            if !self.migration.at_boundary(tick) || self.bad_snapshot {
-                return;
-            }
-            if self.migration.prepare(self.world.as_ref()).is_ok_and(|r| {
-                r.tick() == tick && sim::snapshot::state_hash(r.host.world()) == hash
+        if reserve.job.is_none() && !reserve.checked && self.migration.ready().is_ok() {
+            let archive = self.migration.preparation(0);
+            let current = self
+                .world
+                .as_ref()
+                .map(|w| (w.tick, sim::snapshot::state_hash(w)));
+            match Preparation::start(move |stop| {
+                archive.prepare_inner(current, || stop.load(Ordering::Relaxed))
             }) {
+                Ok(job) => reserve.job = Some(job),
+                Err(_) => self
+                    .outbox
+                    .push(ClientMsg::Handoff(Request::Failed(attempt))),
+            }
+            return;
+        }
+        if let Some(result) = reserve.job.as_mut().and_then(Preparation::poll) {
+            reserve.job = None;
+            let Ok(recovery) = result else {
+                self.outbox
+                    .push(ClientMsg::Handoff(Request::Failed(attempt)));
+                return;
+            };
+            if reserve.finalizing {
+                let (tick, hash) = reserve.freeze.unwrap();
+                if recovery.tick() != tick
+                    || sim::snapshot::state_hash(recovery.host.world()) != hash
+                {
+                    self.outbox
+                        .push(ClientMsg::Handoff(Request::Failed(attempt)));
+                    return;
+                }
+                reserve.verified = true;
                 self.outbox.push(ClientMsg::Handoff(Request::Verified {
                     attempt,
                     tick,
                     hash,
                 }));
-                reserve.verified = true;
+            } else if !reserve.checked {
+                reserve.checked = true;
+                self.outbox
+                    .push(ClientMsg::Handoff(Request::Ready(attempt)));
+            }
+            *reserve.prepared.get_mut().unwrap() = Some(Box::new(recovery));
+        }
+        if reserve.checked && !reserve.verified && reserve.job.is_none() {
+            let prepared = reserve.prepared.get_mut().unwrap();
+            let Some(ready) = prepared.as_ref() else {
+                return;
+            };
+            if let Some((tick, _)) = reserve.freeze {
+                if !self.migration.at_boundary(tick) || self.bad_snapshot {
+                    return;
+                }
+                reserve.finalizing = true;
+            } else if self.migration.head().saturating_sub(ready.tick()) < 64
+                || self.migration.ready().is_err()
+            {
+                return;
+            }
+            let recovery = *prepared.take().unwrap();
+            let archive = self.migration.preparation(recovery.tick());
+            let current = self
+                .world
+                .as_ref()
+                .map(|w| (w.tick, sim::snapshot::state_hash(w)));
+            let finalizing = reserve.finalizing;
+            match Preparation::start(move |stop| {
+                archive.finish_preparation(recovery, current, finalizing, || {
+                    stop.load(Ordering::Relaxed)
+                })
+            }) {
+                Ok(job) => reserve.job = Some(job),
+                Err(_) => self
+                    .outbox
+                    .push(ClientMsg::Handoff(Request::Failed(attempt))),
             }
         }
     }

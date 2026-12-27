@@ -809,6 +809,22 @@ pub(crate) fn leave(
     host: Option<&mut HostGuard>,
     next: &mut NextState<AppState>,
 ) -> Result<(), String> {
+    if let Some(host) = host
+        .as_ref()
+        .filter(|h| h.0.mode() == crate::hostctl::HostMode::Multiplayer)
+    {
+        crate::hostctl::request_stop(commands, host, false);
+        return Ok(());
+    }
+    let finished = finish_host(commands, host);
+    next.set(AppState::Menu);
+    finished
+}
+
+pub(crate) fn finish_host(
+    commands: &mut Commands,
+    host: Option<&mut HostGuard>,
+) -> Result<(), String> {
     let finished = host.map_or(Ok(()), |h| {
         let result = h.0.stop();
         if let Some(entry) =
@@ -825,7 +841,6 @@ pub(crate) fn leave(
         result
     });
     commands.remove_resource::<HostGuard>();
-    next.set(AppState::Menu);
     finished
 }
 
@@ -963,6 +978,9 @@ pub fn buttons(
     mut stats: Option<ResMut<StatsFlow>>,
 ) {
     let _s = crate::perfprobe::span("  pause");
+    if host.as_ref().is_some_and(|h| h.0.stopping()) {
+        return;
+    }
     let released = clicks.released_keys(&keys);
     if !pause.open || trade.open || settings.open || stats.as_ref().is_some_and(|s| s.open) {
         return;
@@ -1057,12 +1075,11 @@ pub fn buttons(
                 return;
             }
             PauseButton::Quit => {
-                if let Some(h) = host.as_mut() {
-                    if let Err(err) = h.0.stop() {
-                        warn!("Ошибка завершения партии: {err}");
-                    }
+                if let Some(h) = host.as_ref() {
+                    crate::hostctl::request_stop(&mut commands, h, true);
+                } else {
+                    exit.write(AppExit::Success);
                 }
-                exit.write(AppExit::Success);
             }
         }
     }

@@ -321,6 +321,7 @@ fn client_app(args: Args, defaults: bevy::app::PluginGroupBuilder) -> anyhow::Re
 
     let mut app = App::new();
     app.add_plugins(defaults.set(WindowPlugin {
+        close_when_requested: false,
         primary_window: Some(Window {
             title: "Cossacks Remake".into(),
             // Стартовое состояние — вкладка «Видео» настроек (N-C20c,
@@ -484,6 +485,14 @@ fn client_app(args: Args, defaults: bevy::app::PluginGroupBuilder) -> anyhow::Re
     // ПОСЛЕ всех отметок: кортежи внутри Update между собой не сцеплены, и
     // `end` в кортеже паузы уезжал вперёд трёх последних отметок.
     .add_systems(First, perfprobe::begin.run_if(in_state(AppState::Game)))
+    .add_systems(
+        First,
+        (
+            hostctl::close_window,
+            hostctl::poll_stop.run_if(resource_exists::<hostctl::PendingStop>),
+        )
+            .chain(),
+    )
     .add_systems(Last, perfprobe::end.run_if(in_state(AppState::Game)))
     .add_systems(
         OnExit(AppState::Game),
@@ -623,6 +632,7 @@ fn client_app(args: Args, defaults: bevy::app::PluginGroupBuilder) -> anyhow::Re
             .chain()
             // Закрытие настроек в этом же кадре не пропускает ввод в меню.
             .before(settings::sync)
+            .run_if(not(resource_exists::<hostctl::PendingStop>))
             .run_if(in_state(AppState::Menu)),
     )
     .add_systems(
@@ -825,10 +835,12 @@ fn client_app(args: Args, defaults: bevy::app::PluginGroupBuilder) -> anyhow::Re
                 // Серость «Передать ресурсы» — ДО обработки кликов: маркер
                 // `UiDisabled` этого кадра решает, съедается ли нажатие.
                 pause::trade_availability,
-                pause::buttons,
+                pause::buttons.run_if(not(resource_exists::<hostctl::PendingStop>)),
                 // На кадре Exit сначала поглотить клик маской формы.
                 pause::trade::update.after(input::orders_system),
-                stats_flow::input.after(hud::outcome_pause),
+                stats_flow::input
+                    .after(hud::outcome_pause)
+                    .run_if(not(resource_exists::<hostctl::PendingStop>)),
                 minimap::visibility.after(resbar::menu_button),
                 // Единственный писатель паузы симуляции (меню + баннер итога).
                 pause::sim_pause.after(hud::outcome_pause),

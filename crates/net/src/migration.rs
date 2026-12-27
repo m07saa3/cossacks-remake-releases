@@ -5,6 +5,7 @@ use crate::{HostSession, SIDE_OBSERVER};
 use serde::{Deserialize, Serialize};
 use sim::{Command, Replay};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub(crate) const MIGRATION_ID: u64 = 1 << 63;
 const RETRY_MS: u64 = 2000;
@@ -76,7 +77,7 @@ pub(crate) struct Archive {
     pub side: Option<u8>,
     pub roster: BTreeMap<u8, String>,
     pub colors: Vec<u8>,
-    prefix: Option<MigrationPrefix>,
+    prefix: Option<Arc<MigrationPrefix>>,
     tail: BTreeMap<u64, Vec<Command>>,
     // First missing tick after the authoritative prefix (spec §3.1.5).
     // Monotonic within one archive; zero until a prefix has been accepted.
@@ -229,7 +230,7 @@ impl Archive {
                 .insert(old.replay.ticks, old.replay.expected_hash);
         }
         self.tail = self.tail.split_off(&h);
-        self.prefix = Some(prefix);
+        self.prefix = Some(Arc::new(prefix));
         // A new prefix can close a gap, or overlap an already scanned tail.
         // Keep the frontier across overlaps to avoid rescanning that tail.
         self.head = self.head.max(h);
@@ -278,9 +279,83 @@ impl Archive {
         Ok(())
     }
 
-    pub fn prepare(&self, current: Option<&sim::World>) -> Result<MigrationRecovery, String> {
+    pub fn head(&self) -> u64 {
+        self.head
+    }
+
+    pub fn finish_preparation(
+        &self,
+        mut recovery: MigrationRecovery,
+        current: Option<(u64, u64)>,
+        finalizing: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<MigrationRecovery, String> {
         self.ready().map_err(str::to_owned)?;
-        let prefix = self.prefix.as_ref().unwrap().clone();
+        let from = recovery.tick();
+        if self.head < from {
+            return Err("История переноса устарела".into());
+        }
+        let mut checks = self.prior_prefix_hashes.clone();
+        if let Some((tick, hash)) = self.snapshot {
+            if checks.insert(tick, hash).is_some_and(|old| old != hash) {
+                return Err("История переноса не совпала со снимком".into());
+            }
+        }
+        if let Some((tick, hash)) = current {
+            if checks.insert(tick, hash).is_some_and(|old| old != hash) {
+                return Err("История переноса не совпала с текущим миром".into());
+            }
+        }
+        let tail = self
+            .tail
+            .range(from..self.head)
+            .map(|(_, cmds)| cmds.clone())
+            .collect::<Vec<_>>();
+        if tail.len() as u64 != self.head - from {
+            return Err("Префикс изменился во время подготовки".into());
+        }
+        recovery
+            .host
+            .extend_migration(tail, &checks, finalizing, cancelled)?;
+        Ok(recovery)
+    }
+
+    pub fn prepare(&self, current: Option<&sim::World>) -> Result<MigrationRecovery, String> {
+        self.prepare_inner(
+            current.map(|w| (w.tick, sim::snapshot::state_hash(w))),
+            || false,
+        )
+    }
+
+    pub fn preparation(&self, from: u64) -> Self {
+        Self {
+            internet_sides: self.internet_sides.clone(),
+            offered: self.offered,
+            side: self.side,
+            roster: self.roster.clone(),
+            colors: self.colors.clone(),
+            prefix: self.prefix.clone(),
+            tail: self
+                .tail
+                .range(from..)
+                .map(|(&tick, cmds)| (tick, cmds.clone()))
+                .collect(),
+            head: self.head,
+            required_head: self.required_head,
+            snapshot: self.snapshot,
+            prior_prefix_hashes: self.prior_prefix_hashes.clone(),
+            conflict: self.conflict,
+            ..Self::default()
+        }
+    }
+
+    pub fn prepare_inner(
+        &self,
+        current: Option<(u64, u64)>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<MigrationRecovery, String> {
+        self.ready().map_err(str::to_owned)?;
+        let prefix = self.prefix.as_ref().unwrap().as_ref().clone();
         let seed = prefix.replay.seed;
         let tick_rate = prefix.tick_rate;
         let ticks = prefix.ticks;
@@ -297,9 +372,8 @@ impl Archive {
                 return Err("История переноса не совпала со снимком".into());
             }
         }
-        if let Some(w) = current {
-            let hash = sim::snapshot::state_hash(w);
-            if checks.insert(w.tick, hash).is_some_and(|old| old != hash) {
+        if let Some((tick, hash)) = current {
+            if checks.insert(tick, hash).is_some_and(|old| old != hash) {
                 return Err("История переноса не совпала с текущим миром".into());
             }
         }
@@ -310,6 +384,7 @@ impl Archive {
             &self.roster,
             self.colors.clone(),
             &checks,
+            cancelled,
         )?;
         Ok(MigrationRecovery {
             secure: None,
@@ -491,7 +566,9 @@ mod tests {
         let host = source();
         let mut a = archive();
         a.accept(&bytes(&host, 700), 20).unwrap();
-        a.prefix.as_mut().unwrap().replay.expected_hash ^= 1;
+        Arc::make_mut(a.prefix.as_mut().unwrap())
+            .replay
+            .expected_hash ^= 1;
         assert!(a.prepare(None).is_err());
     }
 }

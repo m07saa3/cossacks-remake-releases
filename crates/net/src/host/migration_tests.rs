@@ -432,3 +432,66 @@ fn sparse_room_sides_and_bot_keep_roles_on_migrated_host() {
     );
     assert!(matches!(&host.drain_outbox()[0].1, HostMsg::Refuse { .. }));
 }
+
+#[test]
+#[ignore = "64 MiB transfer limit with a large command journal"]
+fn oversized_prefix_is_not_rebuilt_every_two_seconds() {
+    let mut host = scripted_host(20);
+    host.register_peer(11, false);
+    host.on_msg(
+        11,
+        ClientMsg::Hello {
+            session: None,
+            proto: PROTO_VERSION,
+            replay_version: REPLAY_VERSION,
+            name: "guest".into(),
+            side_hint: Some(1),
+        },
+    );
+    host.drain_outbox();
+    // Future scripted batches are part of the prefix. Test the real 64 MiB
+    // writer limit without advancing the simulation through a huge match.
+    let units = vec![
+        sim::UnitId {
+            index: 500,
+            generation: 1
+        };
+        20_000
+    ];
+    host.scripted = (0..1100)
+        .map(|tick| {
+            (
+                tick,
+                Command::Stop {
+                    units: units.clone(),
+                },
+            )
+        })
+        .collect();
+    host.on_msg(
+        11,
+        ClientMsg::ReplayRequest {
+            id: MIGRATION_ID | 1,
+        },
+    );
+    let out = host.drain_outbox();
+    assert!(
+        matches!(out.as_slice(), [(_, HostMsg::ReplayError {reason, ..})] if reason.contains("64 МиБ"))
+    );
+    host.scripted.clear();
+    for now in [2_000, 59_999, 60_000] {
+        host.advance_with_network_time(0, now);
+        host.drain_outbox();
+        host.on_msg(
+            11,
+            ClientMsg::ReplayRequest {
+                id: MIGRATION_ID | now,
+            },
+        );
+        let out = host.drain_outbox();
+        assert_eq!(
+            matches!(out.as_slice(), [(_, HostMsg::ReplayChunk { .. })]),
+            now == 60_000
+        );
+    }
+}

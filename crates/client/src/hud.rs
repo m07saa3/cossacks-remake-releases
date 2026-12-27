@@ -200,6 +200,8 @@ pub(crate) fn decided_for_me(game: &Game, editor: bool) -> bool {
 pub(crate) fn host_closed_notice(game: &Game) -> Option<&'static str> {
     if !game.host_closed {
         None
+    } else if game.state == ClientState::SnapshotFailed(net::client::SnapshotError::Timeout) {
+        Some("Не получен итоговый снимок или хвост партии. F10 — меню")
     } else if game.state.is_terminal() {
         Some("Не совпал итоговый тик или хеш партии. F10 — меню")
     } else if decided_for_me(game, false) || game.stage == sim::MatchStage::Over {
@@ -340,6 +342,7 @@ pub fn update(
                 message.is_some() && !covered,
             )
         }
+        _ if net.closing() => ("Получение итога партии…".to_string(), true),
         ClientState::Refused(reason) => (format!("REFUSED: {reason} - F10: MENU"), true),
         ClientState::Connecting => ("CONNECTING...".to_string(), true),
         ClientState::Loading => ("LOADING SNAPSHOT...".to_string(), true),

@@ -76,7 +76,7 @@ pub fn input(
     watching: Option<Res<crate::replay_menu::Watching>>,
     mut next: ResMut<NextState<AppState>>,
 ) {
-    if !stats.open || stats.save_open {
+    if !stats.open || stats.save_open || host.as_ref().is_some_and(|h| h.0.stopping()) {
         return;
     }
     clicks.begin();

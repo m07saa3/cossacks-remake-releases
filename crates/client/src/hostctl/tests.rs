@@ -2,7 +2,109 @@
 use super::*;
 use crate::stats_flow::{self, StatsAction, StatsFlow};
 use crate::{game, hud, input, lobby, pause, perfprobe, resbar, unitpanel, GameDirRes};
-use bevy::prelude::*;
+
+#[test]
+fn pending_stop_keeps_window_and_host_until_final_write() {
+    use bevy::ecs::system::RunSystemOnce;
+    for (quit, fail) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<NextState<crate::AppState>>()
+            .insert_resource(crate::ui::UiFont(default()))
+            .add_message::<AppExit>()
+            .add_message::<WindowCloseRequested>()
+            .add_systems(
+                First,
+                (
+                    close_window,
+                    poll_stop.run_if(resource_exists::<PendingStop>),
+                )
+                    .chain(),
+            );
+        let window = app.world_mut().spawn_empty().id();
+        let (release, wait) = std::sync::mpsc::channel();
+        let host = HostHandle::spawn_migrated_thread(move |stop, _, _, _| {
+            wait.recv_timeout(Duration::from_secs(5))?;
+            assert!(stop.load(Ordering::Relaxed));
+            if fail {
+                anyhow::bail!("ошибка финальной записи");
+            }
+            Ok(())
+        })
+        .unwrap();
+        app.insert_resource(HostGuard(host));
+        if quit {
+            app.world_mut()
+                .write_message(WindowCloseRequested { window });
+        } else {
+            app.world_mut()
+                .run_system_once(
+                    |mut commands: Commands,
+                     mut host: ResMut<HostGuard>,
+                     mut next: ResMut<NextState<crate::AppState>>| {
+                        pause::leave(&mut commands, Some(&mut host), &mut next).unwrap();
+                    },
+                )
+                .unwrap();
+        }
+        app.update();
+        app.update();
+        assert!(app.world().get_entity(window).is_ok());
+        assert!(app.world().resource::<HostGuard>().0.stopping());
+        assert!(app.world().contains_resource::<PendingStop>());
+        assert!(app.should_exit().is_none());
+        assert!(matches!(
+            app.world().resource::<NextState<crate::AppState>>(),
+            NextState::Unchanged
+        ));
+        let mut text = app.world_mut().query_filtered::<&Text, With<StopNotice>>();
+        assert!(text
+            .single(app.world())
+            .unwrap()
+            .contains("Завершение матча"));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.world().contains_resource::<HostGuard>() {
+            assert!(Instant::now() < deadline);
+            app.update();
+            std::thread::yield_now();
+        }
+        if fail {
+            assert!(text
+                .single(app.world())
+                .unwrap()
+                .contains("ошибка финальной записи"));
+            app.world_mut()
+                .write_message(WindowCloseRequested { window });
+            app.update();
+            assert!(app.world().get_entity(window).is_ok());
+            assert!(app.world().contains_resource::<PendingStop>());
+            assert!(matches!(
+                app.world().resource::<NextState<crate::AppState>>(),
+                NextState::Unchanged
+            ));
+            assert!(text
+                .single(app.world())
+                .unwrap()
+                .contains("ошибка финальной записи"));
+            assert!(app.should_exit().is_none());
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::Enter);
+            app.update();
+        }
+        assert!(!app.world().contains_resource::<PendingStop>());
+        assert!(text.single(app.world()).is_err());
+        assert_eq!(app.should_exit().is_some(), quit);
+        assert_eq!(
+            matches!(
+                app.world().resource::<NextState<crate::AppState>>(),
+                NextState::Pending(crate::AppState::Menu)
+            ),
+            !quit
+        );
+    }
+}
 
 fn custom_mode(guest: bool) -> HostMode {
     let mut lobby = lobby::LobbyState::default();

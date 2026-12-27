@@ -13,6 +13,10 @@ use std::collections::BTreeMap;
 /// Бюджет одной попытки от первого poll в Loading. Повторный Begin
 /// и поток батчей не продлевают ожидание.
 pub const SNAPSHOT_TIMEOUT_MS: u64 = 30_000;
+/// При длительном отставании догоняем без бюджета кадра. Жёсткая
+/// граница защищает от пачки, пришедшей целиком между двумя poll.
+const CATCHUP_THRESHOLD: usize = 128;
+const MAX_QUEUED_BATCHES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotError {
@@ -100,9 +104,13 @@ mod handoff;
 
 pub struct ClientSession {
     handoff: handoff::State,
+    input_stopped: bool,
     returned: Option<crate::udp::MatchReturn>,
     tick_rate: u32,
     session: Option<u64>,
+    /// Начало ожидания досылки, в шкале poll. Повторный Begin его не сдвигает.
+    pending_closing: bool,
+    pending_since: Option<u64>,
     closing: Option<(u64, u64)>,
     finished: Option<Result<Vec<u8>, String>>,
     name: String,
@@ -112,6 +120,8 @@ pub struct ClientSession {
     world: Option<World>,
     /// Очередь батчей строго по тикам (reliable-ordered даёт непрерывность).
     batches: BTreeMap<u64, Vec<Command>>,
+    /// Resync мог пересечься с Closing в обратном направлении.
+    awaiting_resync: bool,
     download: crate::replay_transfer::Download,
     migration: Archive,
     connected: bool,
@@ -129,9 +139,12 @@ impl ClientSession {
     pub fn new(name: impl Into<String>, side_hint: Option<u8>) -> Self {
         ClientSession {
             handoff: Default::default(),
+            input_stopped: false,
             returned: None,
             tick_rate: sim::TICK_RATE,
             session: None,
+            pending_closing: false,
+            pending_since: None,
             closing: None,
             finished: None,
             name: name.into(),
@@ -140,6 +153,7 @@ impl ClientSession {
             state: ClientState::Connecting,
             world: None,
             batches: BTreeMap::new(),
+            awaiting_resync: false,
             download: Default::default(),
             migration: Default::default(),
             connected: false,
@@ -176,7 +190,7 @@ impl ClientSession {
     /// Транспорт соединился — представляемся (и при реджойне тоже: то же имя
     /// и side_hint приводят в тот же слот).
     pub fn on_connected(&mut self) {
-        if self.state.is_terminal() || self.closing.is_some() {
+        if self.state.is_terminal() || self.closing() || self.closed() {
             return;
         }
         self.on_disconnected();
@@ -187,7 +201,7 @@ impl ClientSession {
     /// A permanent local admission failure uses the same visible state as
     /// a refusal from the host, even before the socket is connected.
     pub fn refuse_connection(&mut self, reason: String) {
-        if self.state.is_terminal() || self.closing.is_some() {
+        if self.state.is_terminal() || self.closing() || self.closed() {
             return;
         }
         self.on_disconnected();
@@ -204,7 +218,7 @@ impl ClientSession {
             self.download.result = Some(Ok(self.final_replay()?.to_vec()));
             return Ok(());
         }
-        if self.side.is_none() || self.closing.is_some() {
+        if self.side.is_none() || self.closing() {
             return Err("Нет соединения с хостом".into());
         }
         self.outbox.push(self.download.start()?);
@@ -230,6 +244,10 @@ impl ClientSession {
     pub fn on_disconnected(&mut self) {
         self.connected = false;
         self.migration.disconnect();
+        if self.pending_closing {
+            self.fail_pending_closing(SnapshotError::Timeout);
+            return;
+        }
         if self.closing.is_some() {
             self.download
                 .abort("Соединение прервано при закрытии матча");
@@ -247,6 +265,7 @@ impl ClientSession {
         self.retried = false;
         self.outbox.clear();
         self.batches.clear();
+        self.awaiting_resync = false;
     }
 
     /// Терминальное закрытие с сохранением последнего сверенного мира.
@@ -255,7 +274,26 @@ impl ClientSession {
     }
 
     pub fn closing(&self) -> bool {
-        self.closing.is_some() && !self.closed()
+        (self.pending_closing || self.closing.is_some()) && !self.closed()
+    }
+
+    fn begin_pending_closing(&mut self) {
+        self.retire_return();
+        self.end_handoff();
+        self.pending_closing = true;
+        self.input_stopped = true;
+        self.outbox.retain(|msg| matches!(msg, ClientMsg::Resync));
+    }
+
+    fn fail_pending_closing(&mut self, error: SnapshotError) {
+        self.pending_closing = false;
+        self.state = ClientState::SnapshotFailed(error);
+        self.world = None;
+        self.batches.clear();
+        self.snap = SnapshotStream::AwaitBegin;
+        self.outbox.clear();
+        self.outbox.push(ClientMsg::ClosedAck);
+        self.finished = Some(Err("Не получен итоговый снимок или хвост партии".into()));
     }
 
     pub fn final_replay(&self) -> Result<&[u8], &str> {
@@ -291,6 +329,7 @@ impl ClientSession {
     }
 
     fn close(&mut self, tick: u64, hash: u64, replay: bool) {
+        self.pending_closing = false;
         self.retire_return();
         let notice = self.handoff.notice.take();
         self.end_handoff();
@@ -331,9 +370,29 @@ impl ClientSession {
         if self.state.is_terminal() {
             return;
         }
+        if self.pending_closing
+            && !matches!(
+                msg,
+                HostMsg::Welcome { .. }
+                    | HostMsg::SnapshotBegin { .. }
+                    | HostMsg::SnapshotChunk { .. }
+                    | HostMsg::SnapshotEnd { .. }
+                    | HostMsg::Batch { .. }
+                    | HostMsg::Closing { .. }
+                    | HostMsg::PendingClosing
+            )
+        {
+            return;
+        }
         match msg {
             HostMsg::Handoff(response) => self.handoff_response(response),
+            // При переполнении прежний хвост уже отброшен. Дождёмся
+            // SnapshotBegin и нового Closing за восстановленным хвостом.
+            HostMsg::PendingClosing => self.begin_pending_closing(),
+            HostMsg::Closing { .. } if self.awaiting_resync => self.begin_pending_closing(),
             HostMsg::Closing { tick, hash, replay } => self.close(tick, hash, replay),
+            HostMsg::ReplayChunk { id: 0, .. } | HostMsg::ReplayError { id: 0, .. }
+                if self.closing.is_none() => {}
             HostMsg::ReplayChunk {
                 id,
                 offset,
@@ -385,6 +444,7 @@ impl ClientSession {
                     self.end_handoff();
                     self.migration = Archive::default();
                 }
+                self.input_stopped = self.pending_closing;
                 self.old_host_welcomed();
                 if self.migration.side != Some(side) {
                     self.migration.offered = false;
@@ -411,6 +471,7 @@ impl ClientSession {
             } => {
                 // Старый мир и очередь выбрасываются: и при входе, и при
                 // лечении из Live снапшот — единственная правда.
+                self.awaiting_resync = false;
                 self.world = None;
                 self.batches.clear();
                 self.last_report = None;
@@ -447,7 +508,18 @@ impl ClientSession {
                 {
                     return;
                 }
+                if self.batches.len() >= MAX_QUEUED_BATCHES && !self.batches.contains_key(&tick) {
+                    self.batches.clear();
+                    self.state = ClientState::Loading;
+                    self.awaiting_resync = true;
+                    self.outbox.push(ClientMsg::Resync);
+                    self.events.push(ClientEvent::Healing);
+                    return;
+                }
                 self.batches.entry(tick).or_insert(cmds);
+                if self.batches.len() >= CATCHUP_THRESHOLD {
+                    self.state = ClientState::CatchingUp;
+                }
             }
             HostMsg::Info(info) => self.events.push(match info {
                 Info::Joined { name, side } => {
@@ -464,6 +536,10 @@ impl ClientSession {
     }
 
     fn snapshot_error(&mut self, error: SnapshotError) {
+        if self.pending_closing {
+            self.fail_pending_closing(error);
+            return;
+        }
         self.bad_snapshot = true;
         self.snap = SnapshotStream::AwaitBegin;
         self.loading_since = None;
@@ -535,8 +611,14 @@ impl ClientSession {
     /// в Live значит «батч головы ещё не пришёл» (или max_ticks == 0).
     /// Аддитивный API M3: `poll` и его контракт не тронуты.
     pub fn poll_paced(&mut self, now_ms: u64, max_ticks: u32) -> (Vec<ClientEvent>, u32) {
+        if self.pending_closing {
+            let since = *self.pending_since.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= SNAPSHOT_TIMEOUT_MS {
+                self.fail_pending_closing(SnapshotError::Timeout);
+            }
+        }
         self.download.poll(now_ms);
-        if self.closing.is_none() {
+        if !self.closing() && !self.closed() {
             let download =
                 self.connected && matches!(self.state, ClientState::Live | ClientState::CatchingUp);
             if let Some(request) = self.migration.poll(now_ms, self.tick_rate, download) {
@@ -549,6 +631,8 @@ impl ClientSession {
         let mut executed: u32 = 0;
         match self.state {
             ClientState::Connecting | ClientState::Refused(_) | ClientState::SnapshotFailed(_) => {}
+            // После предупреждения единственный срок задаёт pending_since.
+            ClientState::Loading if self.pending_closing => {}
             ClientState::Loading => {
                 let since = *self.loading_since.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= SNAPSHOT_TIMEOUT_MS {
@@ -612,7 +696,11 @@ impl ClientSession {
     /// Отправить команды хосту (тик назначит он). До Welcome — молча дроп:
     /// командовать некому и нечем.
     pub fn send_commands(&mut self, cmds: Vec<Command>) {
-        if self.side.is_none() || self.closing.is_some() {
+        if self.input_stopped() {
+            self.handoff.notice = Some("Приказ отклонён: идёт передача матча".into());
+            return;
+        }
+        if self.side.is_none() || self.closing() || self.closed() {
             return;
         }
         self.outbox.push(ClientMsg::Commands { cmds });
@@ -625,7 +713,8 @@ impl ClientSession {
 
     fn migration_eligible(&self) -> bool {
         (self.migration_committed() || (!self.connected && self.state == ClientState::Connecting))
-            && self.closing.is_none()
+            && !self.closing()
+            && !self.closed()
             && self.migration.offered
             && self.handoff.can_promote()
     }
@@ -664,7 +753,11 @@ impl ClientSession {
         if let Some(reason) = self.migration_error() {
             return Err(reason.into());
         }
-        let mut recovery = self.migration.prepare(self.world.as_ref())?;
+        let mut recovery = if self.migration_committed() {
+            self.handoff.take_prepared()?
+        } else {
+            self.migration.prepare(self.world.as_ref())?
+        };
         self.handoff.install(&mut recovery)?;
         Ok(recovery)
     }

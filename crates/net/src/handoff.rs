@@ -64,6 +64,7 @@ pub enum Request {
         hash: u64,
     },
     Received(Attempt),
+    Stopped(Attempt),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +96,7 @@ pub enum Response {
     },
     Commit(Attempt),
     Notice(String),
+    Stop(Attempt),
 }
 
 pub(crate) fn valid_roster(members: &[Member], candidate: u8) -> bool {

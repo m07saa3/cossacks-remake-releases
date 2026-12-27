@@ -60,7 +60,7 @@ impl NetRes {
 
     /// Приказы игрока — в очередь на отправку хосту.
     pub fn send_commands(&self, cmds: Vec<sim::Command>) {
-        if !self.closed() && !self.mirror.state.is_terminal() {
+        if !self.closed() && !self.closing() && !self.mirror.state.is_terminal() {
             self.sim.send_commands(cmds);
         }
     }
@@ -99,6 +99,10 @@ impl NetRes {
 
     pub fn closed(&self) -> bool {
         self.mirror.closed
+    }
+
+    pub fn closing(&self) -> bool {
+        self.mirror.closing
     }
 
     pub fn side(&self) -> Option<u8> {
@@ -1202,6 +1206,9 @@ pub(crate) mod tests {
         assert!(host_closed_notice(&game).is_some());
         game.stage = sim::MatchStage::Over;
         assert_eq!(host_closed_notice(&game), None);
+        game.state = ClientState::SnapshotFailed(net::client::SnapshotError::Timeout);
+        let message = host_closed_notice(&game).unwrap();
+        assert!(message.contains("итоговый снимок") && message.contains("F10"));
     }
 
     #[test]

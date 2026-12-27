@@ -122,7 +122,7 @@ impl Match {
         let sim = self.net().sim.clone();
         let before = self.session.world().unwrap().tick;
         sim.test_publish(&mut self.session, false);
-        assert!(self.session.world().unwrap().tick - before <= 2);
+        assert!(self.session.world().unwrap().tick - before <= 4);
         self.transfer();
     }
 
@@ -951,3 +951,47 @@ const HUD: &[(u64, u64)] = &[
     (4622873, 128),
     (4673185, 129),
 ];
+
+#[test]
+fn pacing_low_fps_keeps_execution_and_display_bounded() {
+    for (rate, fps) in [
+        (28, 10),
+        (28, 8),
+        (28, 20),
+        (20, 10),
+        (20, 60),
+        (28, 60),
+        (28, 120),
+    ] {
+        let mut m = Match::new(0, rate);
+        let mut peak = 0;
+        let mut peak_display = 0;
+        let mut peak_steps = 0;
+        let mut peak_buffer = 0;
+        for frame in 1..=fps * 60 {
+            let before = m.session.world().unwrap().tick;
+            m.frame(
+                Duration::from_secs_f64(1.0 / fps as f64),
+                frame * rate as u64 / fps,
+                true,
+            );
+            let current = m.session.world().unwrap().tick;
+            peak_steps = peak_steps.max(current - before);
+            peak = peak.max(m.session.lag_ticks());
+            peak_display = peak_display.max(m.host.world().tick - m.game().craters.display_tick());
+            peak_buffer = peak_buffer.max(m.game().tickbuf.len());
+            assert_eq!(m.session.state(), ClientState::Live);
+        }
+        println!("{rate}/{fps} peak={peak} end={} display={peak_display} buffer={peak_buffer} steps={peak_steps}", m.session.lag_ticks());
+        assert!(peak <= 8 && peak_display <= 12 && peak_buffer <= 8);
+        assert!(peak_steps <= if fps >= 20 { 2 } else { 4 });
+        for _ in 0..20 {
+            m.frame(Duration::from_millis(50), 60 * rate as u64, true);
+        }
+        assert_eq!(
+            state_hash(m.host.world()),
+            state_hash(m.session.world().unwrap())
+        );
+        assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+    }
+}

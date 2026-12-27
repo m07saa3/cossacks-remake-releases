@@ -141,11 +141,29 @@ impl Pacer {
         let error = ahead - dt - base - clock.reserve;
         let target = 1.0 + (error * 0.13).clamp(-0.30, 0.18);
         clock.speed += (target - clock.speed) * (dt / 3.0).min(1.0);
-        let step = (dt.min(2.0) * clock.speed)
+        // На сетевом низком FPS кадр естественно вмещает три–четыре
+        // интервала. Одиночный спайк свыше этого по-прежнему ограничен.
+        let elapsed = if dt <= 4.0 { dt } else { 2.0 };
+        let step = (elapsed * clock.speed)
+            .min(4.0)
             .max((queued.saturating_sub(NETWORK_BUFFER)) as f32)
             .min(ahead);
         self.phase_ms += step * TICK_MS;
         step * TICK_MS
+    }
+
+    /// В сетевом Live на длинном кадре выдаём накопившиеся интервалы,
+    /// сохраняя дробный остаток. Мягкий догон может взять ещё один
+    /// готовый батч, но поступивший пакет не увеличивает предел в четыре.
+    pub fn network_budget(&mut self, dt_ms: f32, queue: u64) -> u32 {
+        debug_assert!(dt_ms > 2.0 * TICK_MS && dt_ms <= 4.0 * TICK_MS);
+        self.accum_ms += dt_ms;
+        let due = (self.accum_ms / TICK_MS) as u32;
+        let count = (due + u32::from(queue > SOFT_LAG))
+            .min(4)
+            .min(queue.min(4) as u32);
+        self.accum_ms = (self.accum_ms - count as f32 * TICK_MS).clamp(0.0, TICK_MS);
+        count
     }
 
     /// Прошло `dt_ms`, в очереди `queue` готовых тиков — сколько исполнять.

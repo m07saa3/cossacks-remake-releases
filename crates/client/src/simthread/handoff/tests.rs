@@ -103,6 +103,24 @@ fn handoff_failed_secure_host_never_rejoins_dead_branch() {
 }
 
 #[test]
+fn handoff_commit_preserves_unread_stop_rejections() {
+    let shared = Shared::new();
+    let order = || vec![Command::Surrender { owner: 2 }];
+    shared.send_commands(order());
+    shared.stop_input();
+    shared.send_commands(order());
+    lock(&shared.inbox).push_back(SimOut::Log("old".into()));
+    Handoff::default().reset(&shared, &mut Vec::new(), &mut None);
+    assert!(shared.take_test_commands().is_empty());
+    assert!(matches!(
+        shared.drain().as_slice(),
+        [SimOut::Log(first), SimOut::Log(second)]
+            if first == ORDERS_REJECTED && second == ORDER_REJECTED
+    ));
+    assert!(shared.drain().is_empty());
+}
+
+#[test]
 fn handoff_reset_discards_pending_commands_budget_and_replay() {
     let shared = Shared::new();
     shared.add_budget(4);
@@ -112,7 +130,10 @@ fn handoff_reset_discards_pending_commands_budget_and_replay() {
     let (tx, rx) = mpsc::channel();
     let mut out = vec![SimOut::Log("old".into())];
     Handoff::default().reset(&shared, &mut out, &mut Some(tx));
-    assert!(out.is_empty() && shared.drain().is_empty());
+    assert!(matches!(out.as_slice(), [SimOut::Log(text)] if text.contains("отклонены")));
+    assert!(shared.drain().is_empty());
+    shared.send_commands(vec![Command::Surrender { owner: 2 }]);
+    assert!(matches!(shared.drain().as_slice(), [SimOut::Log(text)] if text.contains("отклонён")));
     assert_eq!(shared.budget.load(Ordering::Relaxed), 0);
     assert!(shared.take_test_commands().is_empty());
     for response in [queued, rx] {

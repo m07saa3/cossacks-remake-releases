@@ -1101,3 +1101,70 @@ fn replay_errors_do_not_publish_partial_data() {
     c.on_disconnected();
     assert!(c.take_replay_result().unwrap().is_err());
 }
+
+#[test]
+fn slow_frames_and_a_burst_recover_without_losing_batches() {
+    let replay = sim::scenario::battle(1, 3000, 401);
+    let mut host = HostSession::new_with_start_map(
+        replay.world(),
+        replay.commands,
+        HostConfig {
+            seed: replay.seed,
+            ..Default::default()
+        },
+        replay.map,
+    );
+    let mut client = ClientSession::new("guest", Some(0));
+    host.on_connect(1);
+    client.on_connected();
+    for msg in client.drain_outbox() {
+        host.on_msg(1, msg);
+    }
+    for (_, msg) in host.drain_outbox() {
+        client.on_msg(msg);
+    }
+    client.poll(0);
+    let mut peak = 0;
+    for frame in 1..=600 {
+        for _ in 0..if frame % 5 == 0 { 2 } else { 3 } {
+            host.advance(host.world().tick * STEP_MS);
+        }
+        for (_, msg) in host.drain_outbox() {
+            client.on_msg(msg);
+        }
+        peak = peak.max(client.lag_ticks());
+        client.poll_paced(frame * 100, 2);
+    }
+    assert_eq!(host.world().tick, 1680);
+    assert!(peak <= 130);
+    client.poll_paced(60_100, 130);
+    assert_eq!(
+        state_hash(host.world()),
+        state_hash(client.world().unwrap())
+    );
+    for _ in 0..600 {
+        host.advance(host.world().tick * STEP_MS);
+        for (_, msg) in host.drain_outbox() {
+            client.on_msg(msg);
+            assert!(client.lag_ticks() <= 512);
+        }
+    }
+    assert_eq!(client.state(), ClientState::Loading);
+    let mut resyncs = 0;
+    for msg in client.drain_outbox() {
+        if matches!(msg, ClientMsg::Resync) {
+            resyncs += 1;
+            host.on_msg(1, msg);
+        }
+    }
+    assert_eq!(resyncs, 1);
+    for (_, msg) in host.drain_outbox() {
+        client.on_msg(msg);
+    }
+    client.poll(60_200);
+    assert_eq!(client.state(), ClientState::Live);
+    assert_eq!(
+        state_hash(host.world()),
+        state_hash(client.world().unwrap())
+    );
+}

@@ -77,6 +77,8 @@ pub enum ClientMsg {
         offset: u32,
     },
     Handoff(crate::handoff::Request),
+    /// Локальная очередь переполнена. Нужен новый снимок и хвост.
+    Resync,
 }
 
 /// Хост → клиент.
@@ -143,6 +145,8 @@ pub enum HostMsg {
     /// Этот играющий LAN-гость может запросить историю для переноса.
     MigrationAvailable,
     Handoff(crate::handoff::Response),
+    /// Голова зафиксирована. Досылаем снимок и хвост перед Closing.
+    PendingClosing,
 }
 
 /// Уведомления хоста (для UI и логов).

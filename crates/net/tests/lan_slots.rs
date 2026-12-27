@@ -122,6 +122,84 @@ fn reconnect_cannot_cross_match_boundary() {
 }
 
 #[test]
+fn closing_warning_is_terminal_on_disconnect_or_timeout() {
+    for disconnect in [true, false] {
+        let mut host = start(None);
+        let mut guest = join(&mut host, 2, "guest", Some(1));
+        guest.on_msg(HostMsg::PendingClosing);
+        assert!(guest.closing() && guest.input_stopped());
+        guest.poll(1_000);
+        guest.on_msg(HostMsg::SnapshotBegin {
+            tick: 0,
+            total_bytes: 2,
+            chunks: 1,
+        });
+        guest.poll(30_999);
+        assert!(guest.closing());
+        guest.on_msg(HostMsg::PendingClosing);
+        if disconnect {
+            guest.on_disconnected();
+        } else {
+            guest.poll(31_000);
+        }
+        assert!(guest.closed() && !guest.closing());
+        assert!(guest.state().is_terminal());
+        assert!(guest.world().is_none());
+        assert!(guest.final_replay().is_err());
+        assert_eq!(guest.drain_outbox(), [net::ClientMsg::ClosedAck]);
+        guest.on_connected();
+        assert!(guest.drain_outbox().is_empty());
+    }
+}
+
+#[test]
+fn closing_warning_replaces_an_existing_loading_deadline() {
+    let mut host = start(None);
+    let mut guest = join(&mut host, 2, "guest", Some(1));
+    guest.on_msg(HostMsg::SnapshotBegin {
+        tick: 0,
+        total_bytes: 2,
+        chunks: 1,
+    });
+    guest.poll(0);
+    assert_eq!(guest.state(), ClientState::Loading);
+    guest.on_msg(HostMsg::PendingClosing);
+    guest.poll(29_999);
+    for now in [30_000, 59_998] {
+        guest.poll(now);
+        assert_eq!(guest.state(), ClientState::Loading);
+        assert!(guest.closing() && !guest.closed());
+    }
+    guest.poll(59_999);
+    assert!(guest.closed() && guest.state().is_terminal());
+    assert_eq!(guest.drain_outbox(), [net::ClientMsg::ClosedAck]);
+}
+
+#[test]
+fn closing_warning_requires_protocol_eight() {
+    let mut host = start(None);
+    host.on_connect(1);
+    host.on_msg(
+        1,
+        net::ClientMsg::Hello {
+            session: None,
+            proto: 7,
+            replay_version: sim::replay::REPLAY_VERSION,
+            name: "old".into(),
+            side_hint: Some(1),
+        },
+    );
+    assert!(matches!(
+        host.drain_outbox().as_slice(),
+        [(1, HostMsg::Refuse { .. })]
+    ));
+    assert_eq!(host.guests().count(), 0);
+    let warning = HostMsg::PendingClosing.encode().unwrap();
+    assert_eq!(HostMsg::decode(&warning).unwrap(), HostMsg::PendingClosing);
+    assert_eq!(net::PROTO_VERSION, 8);
+}
+
+#[test]
 fn closing_validates_world_and_drops_partial_replay() {
     for case in 0..4 {
         let mut host = start(None);

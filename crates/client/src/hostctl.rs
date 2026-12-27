@@ -2,7 +2,8 @@
 //! Запуск → события Listening/Finished через канал; остановка — стоп-флаг
 //! + join. При передаче матча сервер ждёт подтверждения до восьми секунд.
 
-use bevy::prelude::Resource;
+use bevy::prelude::*;
+use bevy::window::WindowCloseRequested;
 use server::{HostArgs, HostStatus};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -65,6 +66,10 @@ pub struct HostHandle {
 impl HostHandle {
     pub fn mode(&self) -> HostMode {
         self.mode
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
     /// showendgamestatistics.inc:615-617. Только одиночная партия, без редактора.
@@ -335,6 +340,128 @@ impl Drop for HostHandle {
 /// Хост-поток текущего host & play матча (есть только у хостящего игрока).
 #[derive(Resource)]
 pub struct HostGuard(pub HostHandle);
+
+/// Пока сервер дописывает повтор и закрывает соединения, HostGuard остаётся
+/// владельцем потока и порта. Переход выполняется только после Finished.
+#[derive(Resource)]
+pub struct PendingStop {
+    quit: bool,
+    error: Option<String>,
+}
+
+#[derive(Component)]
+pub(crate) struct StopNotice;
+
+pub fn request_stop(commands: &mut Commands, host: &HostGuard, quit: bool) {
+    host.0.stop.store(true, Ordering::Relaxed);
+    commands.insert_resource(PendingStop { quit, error: None });
+}
+
+pub fn close_window(
+    mut commands: Commands,
+    mut requests: MessageReader<WindowCloseRequested>,
+    host: Option<Res<HostGuard>>,
+    mut pending: Option<ResMut<PendingStop>>,
+) {
+    for event in requests.read() {
+        if let Some(stop) = pending.as_mut() {
+            if stop.error.is_none() {
+                stop.quit = true;
+            }
+        } else if let Some(host) = &host {
+            request_stop(&mut commands, host, true);
+        } else {
+            commands.entity(event.window).despawn();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // Независимые параметры системы Bevy.
+pub fn poll_stop(
+    mut commands: Commands,
+    mut pending: ResMut<PendingStop>,
+    mut host: Option<ResMut<HostGuard>>,
+    mut notice: Query<(Entity, &mut Text), With<StopNotice>>,
+    font: Res<crate::ui::UiFont>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut next: ResMut<NextState<crate::AppState>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if pending.error.is_none()
+        && host
+            .as_ref()
+            .is_none_or(|h| h.0.thread.as_ref().is_none_or(|t| t.is_finished()))
+    {
+        let result = if pending.quit {
+            let result = host.as_mut().map_or(Ok(()), |h| h.0.stop());
+            commands.remove_resource::<HostGuard>();
+            result
+        } else {
+            crate::pause::finish_host(&mut commands, host.as_deref_mut())
+        };
+        pending.error = result.err();
+        if pending.error.is_none() {
+            finish_stop(&mut commands, pending.quit, &mut next, &mut exit, &notice);
+            return;
+        }
+    }
+    let message = if let Some(err) = &pending.error {
+        if keys.just_pressed(KeyCode::Enter) && !notice.is_empty() {
+            finish_stop(&mut commands, pending.quit, &mut next, &mut exit, &notice);
+            return;
+        }
+        let action = if pending.quit {
+            "выход"
+        } else {
+            "в меню"
+        };
+        format!("Ошибка завершения матча. {err}\nEnter — {action}")
+    } else {
+        "Завершение матча. Сохранение повтора и передача гостям…".to_owned()
+    };
+    if let Ok((_, mut text)) = notice.single_mut() {
+        if text.0 != message {
+            text.0 = message;
+        }
+    } else {
+        commands.spawn((
+            StopNotice,
+            Text::new(message),
+            TextLayout::justify(Justify::Center),
+            crate::ui::font(&font, 24.0),
+            TextColor(crate::ui::TEXT_MAIN),
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.85)),
+            GlobalZIndex(i32::MAX),
+            bevy::ui::FocusPolicy::Block,
+        ));
+    }
+}
+
+fn finish_stop(
+    commands: &mut Commands,
+    quit: bool,
+    next: &mut NextState<crate::AppState>,
+    exit: &mut MessageWriter<AppExit>,
+    notice: &Query<(Entity, &mut Text), With<StopNotice>>,
+) {
+    if let Ok((entity, _)) = notice.single() {
+        commands.entity(entity).despawn();
+    }
+    commands.remove_resource::<PendingStop>();
+    if quit {
+        exit.write(AppExit::Success);
+    } else {
+        next.set(crate::AppState::Menu);
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests;

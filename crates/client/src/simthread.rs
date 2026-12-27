@@ -60,6 +60,8 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 /// Шаг холостого хода потока. Тик — 50 мс, поэтому миллисекунда сна даёт
 /// запас точности в полсотни раз и не жжёт ядро впустую.
 const IDLE_STEP: Duration = Duration::from_millis(1);
+const ORDER_REJECTED: &str = "Приказ отклонён: идёт передача матча";
+const ORDERS_REJECTED: &str = "Приказы отклонены: идёт передача матча";
 
 /// Снимок одного исполненного тика — всё, что кадру нужно от этого тика.
 pub struct TickOut {
@@ -91,6 +93,7 @@ pub struct Mirror {
     pub tick_rate: u32,
     pub state: ClientState,
     pub closed: bool,
+    pub closing: bool,
     pub side: Option<u8>,
     pub lag: u64,
     pub rtt_ms: f64,
@@ -171,6 +174,7 @@ impl Default for Mirror {
             tick_rate: sim::TICK_RATE,
             state: ClientState::Connecting,
             closed: false,
+            closing: false,
             side: None,
             lag: 0,
             rtt_ms: 0.0,
@@ -199,6 +203,7 @@ impl Mirror {
             tick_rate: session.tick_rate(),
             state: session.state(),
             closed: session.closed(),
+            closing: session.closing(),
             side: session.side(),
             lag: session.lag_ticks(),
             rtt_ms,
@@ -231,6 +236,7 @@ pub struct Shared {
     pub(crate) balloon_sites: std::sync::OnceLock<balloon::Sites>,
     /// Приказы кадра, ждущие отправки хосту.
     outbox: Mutex<Vec<Command>>,
+    input_stopped: AtomicBool,
     replay: Mutex<ReplaySlot>,
     migration_request: AtomicBool,
     return_outcome: Mutex<ReturnOutcome>,
@@ -324,6 +330,7 @@ impl Shared {
         Arc::new(Shared {
             balloon_sites: std::sync::OnceLock::new(),
             outbox: Mutex::new(Vec::new()),
+            input_stopped: AtomicBool::new(false),
             replay: Mutex::default(),
             migration_request: AtomicBool::new(false),
             return_outcome: Mutex::default(),
@@ -344,7 +351,22 @@ impl Shared {
         if self.playback.is_some() || cmds.is_empty() {
             return;
         }
-        lock(&self.outbox).extend(cmds);
+        let mut queue = lock(&self.outbox);
+        if self.input_stopped.load(Ordering::Relaxed) {
+            drop(queue);
+            lock(&self.inbox).push_back(SimOut::Log(ORDER_REJECTED.into()));
+            return;
+        }
+        queue.extend(cmds);
+    }
+
+    fn stop_input(&self) {
+        let mut queue = lock(&self.outbox);
+        self.input_stopped.store(true, Ordering::Relaxed);
+        if !queue.is_empty() {
+            queue.clear();
+            lock(&self.inbox).push_back(SimOut::Log(ORDERS_REJECTED.into()));
+        }
     }
 
     pub fn confirm_migration(&self) {
@@ -611,6 +633,9 @@ fn run(
         }
 
         // Решение принимается после чтения всех сетевых событий этого оборота.
+        if connection.session.input_stopped() {
+            shared.stop_input();
+        }
         if handoff.step(&mut connection, &shared, &mut out, &mut download) {
             resync = true;
             world_dirty = true;
@@ -627,6 +652,9 @@ fn run(
         }
         let session = &mut connection.session;
         // Приказы кадра — в сессию.
+        if session.state() == ClientState::Live && !session.input_stopped() {
+            shared.input_stopped.store(false, Ordering::Relaxed);
+        }
         let cmds: Vec<Command> = std::mem::take(&mut *lock(&shared.outbox));
         if !cmds.is_empty() {
             session.send_commands(cmds);

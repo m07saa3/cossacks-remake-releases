@@ -649,3 +649,174 @@ fn surrender_and_terminal_limit_never_transfer() {
         assert!(!game.players[1].session.migration_committed());
     }
 }
+
+#[test]
+fn resync_before_stopped_survives_candidate_refusal() {
+    use crate::handoff::Request;
+
+    if std::env::var("CR_LOOPBACK_ONLY").as_deref() != Ok("1") {
+        return;
+    }
+    let mut game = Match::start(2, false);
+    game.wait_ready(1);
+    let guest = &mut game.players[1];
+    assert_eq!(guest.session.state(), ClientState::Live);
+    let attempt = game.host.handoff.as_ref().unwrap().attempt().unwrap();
+    let target = game.host.world().tick + 513;
+    while game.host.world().tick < target {
+        game.now += crate::MS_PER_TICK;
+        game.host.advance(game.now);
+    }
+    for (peer, msg) in game.host.drain_udp(&game.server) {
+        game.server.send(peer, msg.encode().unwrap());
+    }
+    game.server.flush();
+
+    std::thread::scope(|scope| {
+        let host = &mut game.host;
+        let server = &mut game.server;
+        let exit = scope.spawn(|| {
+            assert!(!host.transfer_on_exit(server));
+            server.close_match(host);
+        });
+        // Не исполняем батчи до Stop. Resync и Stopped уходят по одному
+        // упорядоченному каналу до отказа того же преемника.
+        until(|| {
+            for event in guest.socket.poll() {
+                if let TransportEvent::Message(_, bytes) = event {
+                    guest.session.on_msg(HostMsg::decode(&bytes).unwrap());
+                }
+            }
+            guest.session.input_stopped()
+        });
+        assert_eq!(guest.session.state(), ClientState::Loading);
+        let messages = guest.session.drain_outbox();
+        let resync = messages.iter().position(|m| matches!(m, ClientMsg::Resync));
+        let stopped = messages
+            .iter()
+            .position(|m| matches!(m, ClientMsg::Handoff(Request::Stopped(_))));
+        assert!(resync.unwrap() < stopped.unwrap());
+        for msg in messages
+            .into_iter()
+            .chain([ClientMsg::Handoff(Request::Failed(attempt))])
+        {
+            guest.socket.send(0, msg.encode().unwrap());
+        }
+        guest.socket.flush();
+        until(|| {
+            guest.poll(game.now);
+            guest.session.closed()
+        });
+        exit.join().unwrap();
+    });
+    let world = guest.session.world().unwrap();
+    assert_eq!(world.tick, target);
+    assert_eq!(state_hash(world), state_hash(game.host.world()));
+    assert_eq!(guest.session.state(), ClientState::Live);
+}
+
+#[test]
+fn stop_orders_before_ack_are_replayed_once_and_later_orders_are_rejected() {
+    if std::env::var("CR_LOOPBACK_ONLY").as_deref() != Ok("1") {
+        return;
+    }
+    let mut game = Match::start(3, false);
+    game.wait_ready(1);
+    let tick = game.host.world().tick;
+    let order = Command::Stop { units: vec![] };
+    game.players[2].session.send_commands(vec![order.clone()]);
+    game.transfer();
+    assert_eq!(game.host.world().tick, tick + 1);
+    let replay = game.host.replay();
+    assert_eq!(
+        replay
+            .commands
+            .iter()
+            .filter(|c| c.0 == tick && c.1 == order)
+            .count(),
+        1
+    );
+    let candidate = &mut game.players[1].session;
+    assert!(candidate.input_stopped());
+    candidate.send_commands(vec![order]);
+    assert!(candidate.migration_notice().unwrap().contains("отклонён"));
+    assert!(!candidate
+        .drain_outbox()
+        .iter()
+        .any(|m| matches!(m, ClientMsg::Commands { .. })));
+    let recovery = candidate.prepare_migration().unwrap();
+    assert!(candidate.prepare_migration().is_err());
+    let migrated = recovery.into_host();
+    assert_eq!(migrated.replay().commands, replay.commands);
+    assert_eq!(replay.final_hash(), state_hash(migrated.world()));
+    game.host.finish_handoff();
+}
+
+#[test]
+fn overdue_reserve_retries_same_connected_guest_after_cooldown() {
+    if std::env::var("CR_LOOPBACK_ONLY").as_deref() != Ok("1") {
+        return;
+    }
+    let mut game = Match::start(2, false);
+    game.wait_ready(1);
+    for assigned in [false, true] {
+        let plan = game.host.handoff.as_mut().unwrap();
+        let old = plan.attempt().unwrap();
+        plan.expire_attempt(assigned);
+        game.host.poll_handoff(&game.server);
+        game.poll();
+        assert!(game.host.handoff.as_ref().unwrap().attempt().is_none());
+        game.host.handoff.as_mut().unwrap().expire_cooldown();
+        until(|| {
+            game.poll();
+            game.host
+                .handoff
+                .as_ref()
+                .unwrap()
+                .attempt()
+                .is_some_and(|a| a.number > old.number)
+                && game.players[1].session.handoff_ready_for_test()
+        });
+    }
+    game.transfer();
+    let recovery = game.players[1].session.prepare_migration().unwrap();
+    assert_eq!(
+        state_hash(game.host.world()),
+        state_hash(recovery.into_host().world())
+    );
+    game.host.finish_handoff();
+}
+
+#[test]
+fn late_candidate_prepares_history_and_follows_live_tail_before_freeze() {
+    if std::env::var("CR_LOOPBACK_ONLY").as_deref() != Ok("1") {
+        return;
+    }
+    let mut game = Match::start(2, false);
+    game.host.enable_lan_migration(28, 12_000);
+    for tick in 0..9_000 {
+        game.host.advance(tick * 50);
+    }
+    game.now = 450_000;
+    game.wait_ready(1);
+    let original = game.players[1].session.prepared_tick().unwrap();
+    assert!(original >= 9_000);
+    until(|| {
+        game.now += 40;
+        game.poll();
+        game.players[1]
+            .session
+            .prepared_tick()
+            .is_some_and(|t| t >= original + 64)
+    });
+    game.transfer();
+    let replay = game.host.replay();
+    let migrated = game.players[1]
+        .session
+        .prepare_migration()
+        .unwrap()
+        .into_host();
+    assert_eq!(state_hash(migrated.world()), replay.final_hash());
+    assert_eq!(migrated.replay().commands, replay.commands);
+    game.host.finish_handoff();
+}

@@ -340,13 +340,23 @@ impl UdpServerTransport {
     }
 
     /// Новый идентификатор на запуск, в том числе при том же seed и порте.
+    /// Снимок занимает до 1 МиБ очереди. Остальное оставляем для
+    /// служебных сообщений и обычного потока команд.
+    pub(crate) fn sync_capacity(&self, peer: PeerId) -> (usize, usize) {
+        let free = self.server.channel_available_memory(peer, CHANNEL);
+        (
+            free.saturating_sub(7 * 1024 * 1024),
+            free.saturating_sub(64 * 1024),
+        )
+    }
+
     pub fn identify_match(&self, host: &mut crate::HostSession) {
         host.set_session_id(self.session);
     }
 
-    /// Один общий дедлайн для всех гостей. Блок повтора в полёте только
-    /// один на гостя; исходный буфер разделяют все получатели.
-    pub fn close_match(&mut self, host: &crate::HostSession) {
+    /// Сроки отсчитываются от начала закрытия, независимо от числа Resync.
+    /// Блок повтора в полёте только один на гостя; исходный буфер общий.
+    pub fn close_match(&mut self, host: &mut crate::HostSession) {
         use crate::{replay_transfer::Upload, ClientMsg, HostMsg};
         let mut waiting = std::collections::BTreeMap::new();
         let mut upload = Upload::default();
@@ -363,14 +373,36 @@ impl UdpServerTransport {
         }
         .encode()
         .unwrap();
+        let start = Instant::now();
+        let normal = start + Duration::from_secs(2);
+        let syncing = start + Duration::from_millis(crate::client::SNAPSHOT_TIMEOUT_MS);
+        let pending = HostMsg::PendingClosing.encode().unwrap();
+        let recipient = |peer, deadline| {
+            (
+                upload.for_peer(peer),
+                Some(closing.clone()),
+                first.clone(),
+                deadline,
+            )
+        };
         for peer in host.guests() {
-            waiting.insert(
-                peer,
-                (upload.for_peer(peer), Some(closing.clone()), first.clone()),
-            );
+            let deadline = if host.syncing(peer) {
+                self.send(peer, pending.clone());
+                syncing
+            } else {
+                normal
+            };
+            waiting.insert(peer, recipient(peer, deadline));
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !waiting.is_empty() && Instant::now() < deadline {
+        while !waiting.is_empty() {
+            let now = Instant::now();
+            waiting.retain(|&peer, (_, _, _, deadline)| {
+                if now < *deadline {
+                    return true;
+                }
+                self.server.disconnect(peer);
+                false
+            });
             for event in self.poll() {
                 match event {
                     TransportEvent::Disconnected(peer) => {
@@ -380,8 +412,15 @@ impl UdpServerTransport {
                         Ok(ClientMsg::ClosedAck | ClientMsg::Bye) => {
                             waiting.remove(&peer);
                         }
+                        Ok(ClientMsg::Resync) if waiting.contains_key(&peer) => {
+                            // Клиент мог отбросить переполненный хвост уже
+                            // после отправки первого Closing.
+                            self.send(peer, pending.clone());
+                            host.on_msg(peer, ClientMsg::Resync);
+                            waiting.insert(peer, recipient(peer, syncing));
+                        }
                         Ok(ClientMsg::ReplayAck { id: 0, offset }) => {
-                            if let Some((tx, _, pending)) = waiting.get_mut(&peer) {
+                            if let Some((tx, _, pending, _)) = waiting.get_mut(&peer) {
                                 if pending.is_none() {
                                     *pending = tx.ack(peer, 0, offset).map(|m| m.encode().unwrap());
                                 }
@@ -392,7 +431,17 @@ impl UdpServerTransport {
                     _ => {}
                 }
             }
-            for (&peer, (_, notice, block)) in &mut waiting {
+            // Голова заморожена. Досылаем снимок и журнал теми же порциями,
+            // что в матче, и ставим Closing за последним батчем каждого гостя.
+            for (peer, msg) in host.drain_udp(self) {
+                if waiting.contains_key(&peer) {
+                    self.send(peer, msg.encode().unwrap());
+                }
+            }
+            for (&peer, (_, notice, block, _)) in &mut waiting {
+                if host.syncing(peer) {
+                    continue;
+                }
                 for pending in [notice, block] {
                     if let Some(bytes) = pending.as_ref() {
                         if !self.server.can_send_message(peer, CHANNEL, bytes.len()) {
