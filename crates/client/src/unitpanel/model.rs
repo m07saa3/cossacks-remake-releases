@@ -495,9 +495,9 @@ pub struct PanelRes {
     /// ветки «есть что показывать», поэтому возврат к тому же офицеру счётчик
     /// сохраняет.
     pub(super) shown: Option<(bool, u32, u32)>,
-    /// Кэш справочника нации: `nation::build` перебирает весь country.script,
-    /// а панель зовётся каждый кадр.
-    pub(super) cache: Option<(u8, sim::nation::Nation)>,
+    /// При поиске производителя панель перебирает все нации. Храним
+    /// справочники по cid, чтобы соседние обращения их не вытесняли.
+    pub(super) cache: std::collections::BTreeMap<u8, sim::nation::Nation>,
 }
 
 impl PanelRes {
@@ -577,9 +577,8 @@ impl PanelRes {
     }
 
     pub(super) fn nation_of(&mut self, cid: u8) -> &sim::nation::Nation {
-        if self.cache.as_ref().is_none_or(|(c, _)| *c != cid) {
-            self.cache = Some((cid, sim::nation::build(cid)));
-        }
-        &self.cache.as_ref().expect("построено выше").1
+        self.cache
+            .entry(cid)
+            .or_insert_with(|| sim::nation::build(cid))
     }
 }

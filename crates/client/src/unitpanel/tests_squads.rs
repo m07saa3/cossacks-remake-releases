@@ -149,6 +149,32 @@ fn model(w: &sim::World, game: &Game, current: Vec<UnitId>) -> PanelModel {
     )
 }
 
+#[test]
+fn soldier_panel_reuses_nations_across_frames() {
+    let (w, game, _, _, archers) = stand();
+    let mut sel = SelRes::default();
+    sel.current = archers;
+    let atlas = HudAtlasRes::default();
+    let idle = crate::resbar::IdleRes::default();
+    let mut res = PanelRes::default();
+    let draw =
+        |res: &mut PanelRes| build_model(&w, &game, &sel, res, &atlas, 1920.0, false, false, &idle);
+    let first = draw(&mut res);
+    assert!(!first.is_empty());
+    let countries = 0..sim::nation::MAX_COUNTRY_COUNT_RELEASE;
+    assert!(res.cache.keys().copied().eq(countries.clone()));
+    let mut costs = Vec::new();
+    for _ in 0..100 {
+        let start = std::time::Instant::now();
+        let panel = draw(&mut res);
+        costs.push(start.elapsed().as_nanos());
+        assert_eq!(panel, first);
+    }
+    assert!(res.cache.keys().copied().eq(countries));
+    costs.sort_unstable();
+    println!("panel median/p95 ns: {}/{}", costs[50], costs[95]);
+}
+
 /// Бойцы отряда в `gSelectedObjects` не попадают (`onselection.inc:64`,
 /// `:121-137`): список типов их не считает, а выделенные отряды даёт
 /// [`selected_squads`] — по одному на отряд, в порядке списка игрока.
