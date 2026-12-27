@@ -206,19 +206,26 @@ fn real_mercenary_price_grows_by_cost_percent() {
 /// Таблица найма реальных зданий: раскладка справочника наций
 /// (`fixedproduce`, country.script:2911-3116) по классам ядра. Требует
 /// `extracted/*.ron` (генерируются spec-extractor'ом из Steam-копии).
-#[test]
-fn real_classes_get_production_table_from_nations() {
+fn real_production_classes() -> Option<(Vec<UnitClass>, Vec<BuildingClass>)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted");
     let (Ok(units), Ok(bdb)) = (
         sim::classgen::SpecDb::load(&dir.join("units.ron")),
         sim::classgen::BuildingDb::load(&dir.join("buildings.ron")),
     ) else {
         eprintln!("skip: extracted/*.ron не сгенерированы");
-        return;
+        return None;
     };
     let mut classes = sim::classgen::build(&units);
     let mut buildings = sim::classgen::build_buildings(&bdb);
     sim::classgen::attach_production(&mut buildings, &mut classes);
+    Some((classes, buildings))
+}
+
+#[test]
+fn real_classes_get_production_table_from_nations() {
+    let Some((classes, buildings)) = real_production_classes() else {
+        return;
+    };
     let bld = |sid: &str| {
         let i = sim::classgen::building_index(&buildings, sid).expect(sid);
         buildings[i as usize].clone()
@@ -280,6 +287,86 @@ fn real_classes_get_production_table_from_nations() {
             let c = &classes[e.class as usize];
             assert!(c.build_ticks > 0, "{} → {}", b.sid, c.sid);
         }
+    }
+}
+
+/// frabar, objcustom.cfg:17825–17836. Два последовательных заказа,
+/// обычная и назначенная точка сбора с неподвижным соседом.
+#[test]
+fn french_barracks_recruits_settle_and_can_march_again() {
+    let Some((classes, buildings)) = real_production_classes() else {
+        return;
+    };
+    let barracks = sim::classgen::building_index_for(&buildings, 1, "frabar").unwrap();
+    let smith = sim::classgen::building_index_for(&buildings, 1, "frabla").unwrap();
+    let pike = sim::classgen::class_index(&classes, "pikeman").unwrap();
+    let musket = sim::classgen::class_index(&classes, "musketeer").unwrap();
+    let points = &buildings[barracks as usize].exit_points;
+    let diagonal = |v: i32| {
+        let offset = Fx::from_num(v) / 100;
+        V2::new(offset, offset)
+    };
+    assert_eq!(points, &[diagonal(-36), diagonal(124)]);
+    for explicit in [false, true] {
+        let mut w = World::new(13, Map::open(64, 64), classes.clone())
+            .with_building_classes(buildings.clone());
+        w.set_nation(0, 1);
+        w.set_resources(0, [1_000_000; NUM_RESOURCES]);
+        // country.script:3027,3037. Оба заказа требуют кузницу.
+        w.place_building(0, smith, Map::tile_center(8, 8)).unwrap();
+        let b = w
+            .place_building(0, barracks, Map::tile_center(16, 16))
+            .unwrap();
+        if explicit {
+            w.step(&[Command::SetRally {
+                buildings: vec![b],
+                pos: Map::tile_center(24, 21),
+            }]);
+        }
+        assert_eq!(w.building(b).unwrap().rally_set, explicit);
+        let occupied = w.building(b).unwrap().rally_tmp;
+        let neighbor = w.spawn(0, pike, occupied);
+        w.step(&[produce(b, pike, 12), produce(b, musket, 12)]);
+        let mut occupied_goal = false;
+        for _ in 0..6000 {
+            w.step(&[]);
+            if let Some(u) = w.units.last() {
+                if let sim::Order::Move { goal, .. } = u.order {
+                    let touch = classes[u.class as usize].radius + classes[pike as usize].radius;
+                    occupied_goal |= (goal - occupied).len_sq() < touch * touch;
+                }
+            }
+            if w.units.len() == 25 && w.units.iter().all(|u| u.stand_time >= 60) {
+                break;
+            }
+        }
+        assert!(occupied_goal, "rally_set={explicit}");
+        assert_eq!(w.units.len(), 25);
+        assert_eq!(w.units.iter().filter(|u| u.class == musket).count(), 12);
+        assert_eq!(w.unit(neighbor).unwrap().pos, occupied);
+        for (i, u) in w.units.iter().enumerate() {
+            assert!(
+                u.stand_time >= 60 && !u.walking && u.queue.is_empty(),
+                "rally_set={explicit}, №{i}, {:?}, {:?}",
+                u.order,
+                u.pos
+            );
+        }
+        let recruit = sim::UnitId {
+            index: 1,
+            generation: w.units[1].generation,
+        };
+        let before = w.unit(recruit).unwrap().pos;
+        w.step(&[Command::Move {
+            units: vec![recruit],
+            goal: Map::tile_center(34, 32),
+            attack: false,
+            dir: V2::from_int(1, 0),
+        }]);
+        for _ in 0..100 {
+            w.step(&[]);
+        }
+        assert!((w.unit(recruit).unwrap().pos - before).len() > Fx::ONE);
     }
 }
 
