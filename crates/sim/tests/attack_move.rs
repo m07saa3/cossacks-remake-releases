@@ -98,6 +98,23 @@ fn search_and_fire_have_distinct_edges_at_five_ticks() {
 }
 
 #[test]
+fn retarget_breaks_equal_distance_ties_by_unit_index() {
+    let mut w = world();
+    let s = shooter(&mut w, CLASS_MUSKETEER, Fx::ONE / 4, 6);
+    let first = pike(&mut w, 42);
+    w.units[first.index as usize].hp = 1;
+    // Кольцо сначала обходит верхний тайл, затем нижний.
+    let lower_index = pike(&mut w, 42);
+    w.units[lower_index.index as usize].pos.y += Fx::ONE;
+    let higher_index = pike(&mut w, 42);
+    w.units[higher_index.index as usize].pos.y -= Fx::ONE;
+
+    w.step(&[shoot(s, first)]);
+    assert!(w.unit(first).is_none());
+    assert_eq!(w.unit(s).unwrap().order, auto(lower_index));
+}
+
+#[test]
 fn a_kill_retargets_before_the_next_step_and_keeps_the_march() {
     for (lock, next, retarget) in [(false, 44, true), (false, 46, false), (true, 46, true)] {
         let mut w = world();

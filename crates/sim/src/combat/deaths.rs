@@ -492,7 +492,10 @@ fn search_victim_near(
                 // Приём цели — СТРОГО ближе радиуса: `if (dist < r1)`
                 // (unit.script:5253), сравниваем квадраты.
                 let d2 = (t.pos - center).len_sq();
-                if d2 >= r_sq {
+                // Проверки региона, оружия и линии огня только читают мир.
+                // Если кандидат уже проигрывает допустимой цели, они не
+                // изменят выбор. При равной дистанции важен индекс юнита.
+                if d2 >= r_sq || best.is_some_and(|b| (d2, j) >= b) {
                     continue;
                 }
                 if !w.classes[w.units[i].class as usize]
@@ -513,9 +516,7 @@ fn search_victim_near(
                 {
                     continue;
                 }
-                if best.is_none_or(|b| (d2, j) < b) {
-                    best = Some((d2, j));
-                }
+                best = Some((d2, j));
             }
         }
     }
