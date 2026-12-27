@@ -102,6 +102,7 @@
 
 use crate::class::MATERIAL_BODY;
 use crate::fx::{Fx, V2};
+use crate::grid::Grid;
 use crate::world::{Order, Stance, Target, UnitId, World};
 
 /// Ширина фронтального сектора события: `SetGameObjectMyRuleCollidedExecEn(2,
@@ -129,55 +130,122 @@ fn in_front(facing: V2, d: V2) -> bool {
 /// поставленный здесь, разберёт `acquire` следующего тика.
 pub(crate) fn run(w: &mut World) {
     let grid = std::mem::take(&mut w.scratch.grid);
-    for i in 0..w.units.len() {
-        if !eligible(w, i) {
-            continue;
+    #[cfg(feature = "sim-par")]
+    if w.units.len() >= PARALLEL_SLOTS && rayon::current_num_threads() > 1 {
+        parallel(w, &grid);
+        w.scratch.grid = grid;
+        return;
+    }
+    serial(w, &grid, 0..w.units.len());
+    w.scratch.grid = grid;
+}
+
+// N-P11: на 5000 слотах накладные расходы превышали выигрыш целого тика.
+#[cfg(feature = "sim-par")]
+const PARALLEL_SLOTS: usize = 16_384;
+
+fn serial(w: &mut World, grid: &Grid, indices: std::ops::Range<usize>) {
+    let mut pairs = Vec::new();
+    for i in indices {
+        scan(w, grid, i, &mut pairs, usize::MAX);
+        if !pairs.is_empty() {
+            apply(w, &mut pairs);
         }
-        let (pos, facing, owner) = {
-            let u = &w.units[i];
-            (u.pos, u.facing, u.owner)
-        };
-        let r_i = w.classes[w.units[i].class as usize].radius;
-        let (tx, ty) = crate::map::Map::tile_of(pos);
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                for j in grid.iter_tile(&w.map, tx + dx, ty + dy) {
-                    let j = j as usize;
-                    if j == i || !eligible(w, j) {
-                        continue;
-                    }
-                    if !w.is_enemy(owner, w.units[j].owner) {
-                        continue;
-                    }
-                    // Ни одна сторона не движется — событие бессмысленно
-                    // (`:1252` и `:1268` оба закрыты). Дешёвый отсев ДО
-                    // геометрии: в стоячей толпе перекрытий много.
-                    if !w.units[i].walking && !w.units[j].walking {
-                        continue;
-                    }
-                    // Собственно столкновение: тела перекрылись. Тот же
-                    // предикат, по которому расталкивает `movement`.
-                    let d = w.units[j].pos - pos;
-                    let rr = r_i + w.classes[w.units[j].class as usize].radius;
-                    if d.len_sq() >= rr * rr {
-                        continue;
-                    }
-                    // Гейт правила `ExecEn(2, 90)`: событие поднимает тот, у
-                    // кого враг ПЕРЕД НОСОМ. Пара (j, i) разбирается отдельно
-                    // на своей итерации внешнего цикла — ровно потому, что
-                    // правило висит на обоих объектах.
-                    if !in_front(facing, d) {
-                        continue;
-                    }
-                    // Порядок сторон — как в оригинале: сначала `hnd`
-                    // (`:1252-1267`), потом `trg` (`:1268-1283`).
-                    collide_side(w, i, j);
-                    collide_side(w, j, i);
+    }
+}
+
+#[cfg(feature = "sim-par")]
+fn parallel(w: &mut World, grid: &Grid) {
+    use rayon::prelude::*;
+
+    // N-P11: делим по индексам, а не по потокам. Приказ Attack меняет
+    // очередь и теги, но не положение, направление, walking или владельца.
+    const CHUNK: usize = 512;
+    // В плотной толпе число пар может быть квадратичным. При переполнении
+    // разбираем весь диапазон по одному юниту, без применения части пар.
+    const MAX_PAIRS: usize = CHUNK * 4;
+    let count = w.units.len();
+    let ranges = |k: usize| k * CHUNK..((k + 1) * CHUNK).min(count);
+    let mut batches = std::mem::take(&mut w.scratch.contacts);
+    batches.resize_with(count.div_ceil(CHUNK), Vec::new);
+    batches.par_iter_mut().enumerate().for_each(|(k, pairs)| {
+        for i in ranges(k) {
+            scan(w, grid, i, pairs, MAX_PAIRS);
+            if pairs.len() > MAX_PAIRS {
+                break;
+            }
+        }
+    });
+    for (k, pairs) in batches.iter_mut().enumerate() {
+        if pairs.len() > MAX_PAIRS {
+            pairs.clear();
+            serial(w, grid, ranges(k));
+        } else {
+            apply(w, pairs);
+        }
+    }
+    w.scratch.contacts = batches;
+}
+
+fn scan(w: &World, grid: &Grid, i: usize, pairs: &mut Vec<(u32, u32)>, limit: usize) {
+    if !eligible(w, i) {
+        return;
+    }
+    let (pos, facing, owner) = {
+        let u = &w.units[i];
+        (u.pos, u.facing, u.owner)
+    };
+    let r_i = w.classes[w.units[i].class as usize].radius;
+    let (tx, ty) = crate::map::Map::tile_of(pos);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            for j in grid.iter_tile(&w.map, tx + dx, ty + dy) {
+                let j = j as usize;
+                if j == i || !eligible(w, j) {
+                    continue;
+                }
+                if !w.is_enemy(owner, w.units[j].owner) {
+                    continue;
+                }
+                // Ни одна сторона не движется — событие бессмысленно
+                // (`:1252` и `:1268` оба закрыты). Дешёвый отсев ДО
+                // геометрии: в стоячей толпе перекрытий много.
+                if !w.units[i].walking && !w.units[j].walking {
+                    continue;
+                }
+                // Собственно столкновение: тела перекрылись. Тот же
+                // предикат, по которому расталкивает `movement`.
+                let d = w.units[j].pos - pos;
+                let rr = r_i + w.classes[w.units[j].class as usize].radius;
+                if d.len_sq() >= rr * rr {
+                    continue;
+                }
+                // Гейт правила `ExecEn(2, 90)`: событие поднимает тот, у
+                // кого враг ПЕРЕД НОСОМ. Пара (j, i) разбирается отдельно
+                // на своей итерации внешнего цикла — ровно потому, что
+                // правило висит на обоих объектах.
+                if !in_front(facing, d) {
+                    continue;
+                }
+                pairs.push((i as u32, j as u32));
+                if pairs.len() > limit {
+                    return;
                 }
             }
         }
     }
-    w.scratch.grid = grid;
+}
+
+fn apply(w: &mut World, pairs: &mut Vec<(u32, u32)>) {
+    for (i, j) in pairs.drain(..) {
+        let (i, j) = (i as usize, j as usize);
+        if !eligible(w, i) || !eligible(w, j) {
+            continue;
+        }
+        // Сначала hnd, потом trg (miscext.script:1252–1283).
+        collide_side(w, i, j);
+        collide_side(w, j, i);
+    }
 }
 
 /// Объект годится в событие: играбелен (`GetGameObjectPlayableObjectByHandle`,
@@ -260,6 +328,52 @@ fn can_engage(w: &World, a: usize, t: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sim-par")]
+    #[test]
+    fn contacts_across_chunks_keep_order_and_handle_overflow() {
+        use crate::scenario::{m1_classes, CLASS_PIKEMAN};
+        let mut start = World::new(1, crate::Map::open(192, 192), m1_classes());
+        for i in 0..=PARALLEL_SLOTS as i32 {
+            start.spawn(0, CLASS_PIKEMAN, V2::from_int(40 + i % 128, 40 + i / 128));
+        }
+        // Общая цель по обе стороны границы 511/512. В ячейке
+        // индексы идут по убыванию, а события по i — по возрастанию.
+        for i in 511..=513 {
+            start.units[i].pos = V2::from_int(10, 10);
+            start.units[i].walking = true;
+        }
+        start.units[512].owner = 1;
+        // 2 × 48 × 48 направленных контактов в одном диапазоне.
+        for i in 1024..1120 {
+            start.units[i].pos = V2::from_int(20, 20);
+            start.units[i].owner = (i % 2) as u8;
+            start.units[i].walking = true;
+        }
+        start.scratch.grid.rebuild(&start.map, &start.units);
+        let mut expected = start.clone();
+        let grid = std::mem::take(&mut expected.scratch.grid);
+        serial(&mut expected, &grid, 0..start.units.len());
+        assert!(matches!(
+            expected.units[512].order,
+            Order::Attack {
+                target: Target::Unit(UnitId { index: 513, .. }),
+                ..
+            }
+        ));
+        let bytes = crate::snapshot::save(&expected).unwrap();
+        for threads in [1, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut world = start.clone();
+            pool.install(|| run(&mut world));
+            assert_eq!(crate::snapshot::save(&world).unwrap(), bytes);
+            assert!(world.scratch.contacts.iter().all(Vec::is_empty));
+            assert_eq!(!world.scratch.contacts.is_empty(), threads > 1);
+        }
+    }
 
     fn v(x: i64, y: i64, d: i64) -> V2 {
         V2::new(
