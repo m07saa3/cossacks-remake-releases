@@ -108,19 +108,51 @@ pub fn attach_musket(model: &importer::UnitModel, cycles: &mut crate::logic::ani
             len: clip.end - clip.start + 1,
         },
     ));
-    cycles.muzzle_track = front_cap_track(model, clip.start as usize).or_else(|| {
-        // У этих шести мешей торец в кадре 99 представлен 1–2 вершинами.
-        let center = match (mesh, clip.start) {
-            ("musketeer18pru", 99) => [0.06726, 0.77246, -1.06445],
-            ("musketeer18bav", 99) => [0.09290, 0.79541, -1.02539],
-            ("musketeer18den", 99) => [0.09454, 0.77002, -1.02637],
-            ("musketeer18sax", 99) => [0.08386, 0.78247, -1.06934],
-            ("grenadierden", 99) => [0.09094, 0.77148, -1.02539],
-            ("grenadierbav", 99) => [0.08710, 0.79688, -1.05469],
-            _ => return None,
-        };
-        Some(vec![center; model.frames.len()])
-    });
+    // actors/units/<mesh>.oss, animations/aaf/<mesh>.aaf:7, attack1.
+    // На этих мешах крайние вершины образуют острие штыка. Указаны
+    // первые индексы двух треугольников торца ствола после импорта.
+    let first = match mesh {
+        "musketeer18" => 33,
+        "musketeer18pru" => 763,
+        "musketeer18bav" => 919,
+        "musketeer18den" => 66,
+        "musketeer18sax" => 934,
+        "grenadier" => 854,
+        "grenadierpru" => 714,
+        "grenadiersax" => 716,
+        "grenadierhun" => 593,
+        "grenadierden" => 66,
+        "grenadierbav" => 43,
+        _ => {
+            cycles.muzzle_track = front_cap_track(model, clip.start as usize);
+            return;
+        }
+    };
+    cycles.muzzle_track = if clip.start == 99 {
+        barrel_track(model, first)
+    } else {
+        None
+    };
+}
+
+fn barrel_track(model: &importer::UnitModel, first: u32) -> Option<Vec<[f32; 3]>> {
+    let [a, b, c, d] = [first, first + 1, first + 2, first + 3];
+    // Если меш заменён, оставить штатную точку source.pfx:170–174.
+    let faces = || model.indices.chunks_exact(3);
+    if !faces().any(|face| face == [a, b, c]) || !faces().any(|face| face == [c, d, a]) {
+        return None;
+    }
+    let indices = [a, b, c, d].map(|i| i as usize);
+    let firing = model.frames.get(99)?;
+    let point = |i| firing.get(i).map(|p| to_world(*p, model.scale.xyz));
+    let p = point(indices[0])?;
+    let q = point(indices[2])?;
+    // Диагональ сечения измерена в каждом OSS в первом кадре 99.
+    let diameter = (p[0] - q[0]).hypot(p[1] - q[1]);
+    if !(0.017..=0.020).contains(&diameter) || (p[2] - q[2]).abs() > 0.003 {
+        return None;
+    }
+    cap_track(model, &indices)
 }
 
 /// Track a compact front cap on a validated weapon mesh. The vertex set is
@@ -148,15 +180,19 @@ pub fn front_cap_track(model: &importer::UnitModel, firing_row: usize) -> Option
     }) {
         return None;
     }
+    cap_track(model, &indices)
+}
+
+fn cap_track(model: &importer::UnitModel, indices: &[usize]) -> Option<Vec<[f32; 3]>> {
     model
         .frames
         .iter()
         .map(|frame| {
             let mut center = [0.0; 3];
-            for &i in &indices {
-                let p = vertex(*frame.get(i)?);
+            for &i in indices {
+                let p = to_world(*frame.get(i)?, model.scale.xyz);
                 for axis in 0..3 {
-                    center[axis] += p[axis];
+                    center[axis] += half::f16::from_f32(p[axis]).to_f32();
                 }
             }
             Some(center.map(|v| v / indices.len() as f32))
@@ -304,7 +340,16 @@ mod tests {
             ("musketeeraus", 0, 32),
             ("strelet", 0, 32),
             ("dragoon", 0, 592),
+            ("musketeer18", 1, 99),
+            ("musketeer18bav", 1, 99),
+            ("musketeer18den", 1, 99),
+            ("musketeer18sax", 1, 99),
             ("grenadier", 1, 99),
+            ("grenadierpru", 1, 99),
+            ("grenadiersax", 1, 99),
+            ("grenadierhun", 1, 99),
+            ("grenadierden", 1, 99),
+            ("grenadierbav", 1, 99),
             ("musketeer18pru", 1, 99),
         ] {
             let model = importer::load_unit(&dir, sid).unwrap();
@@ -331,7 +376,33 @@ mod tests {
                 }
                 assert!((track[102][2] + 0.769).abs() < 0.01);
             }
+            if sid.starts_with("musketeer18") || sid.starts_with("grenadier") {
+                let front = model.frames[99]
+                    .iter()
+                    .map(|pos| to_world(*pos, model.scale.xyz)[2])
+                    .reduce(f32::min)
+                    .unwrap();
+                assert!(p[2] - front > 0.18, "{sid}: торец на штыке");
+                assert!(track[102][2] > p[2] + 0.06, "{sid}: нет отдачи");
+                if sid == "musketeer18" {
+                    assert_eq!(p, [0.0987854, 0.7772217, -0.77197266]);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn barrel_track_rejects_changed_topology_and_missing_vertices() {
+        let mut model = mini_model();
+        model.frames = vec![vec![[0.; 3]; 4]; 100];
+        model.frames[99][2] = [0.018, 0., 0.];
+        model.indices = vec![0, 1, 2, 2, 3, 0];
+        assert!(barrel_track(&model, 0).is_some());
+        model.indices[4] = 1;
+        assert!(barrel_track(&model, 0).is_none());
+        model.indices[4] = 3;
+        model.frames[0].pop();
+        assert!(barrel_track(&model, 0).is_none());
     }
 
     #[test]
