@@ -396,6 +396,7 @@ pub struct MeshPick {
     building: Option<sim::BuildingId>,
 }
 
+#[cfg(test)]
 impl MeshPick {
     /// Узел ресурса, в который попал луч.
     pub fn node(&self) -> Option<sim::NodeId> {
