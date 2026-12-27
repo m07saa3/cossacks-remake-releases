@@ -73,6 +73,8 @@ pub struct Pacer {
     accum_ms: f32,
     /// Фаза рендера: тратится приходом снимка ([`Pacer::render_step`]).
     phase_ms: f32,
+    /// Остаток стартовой задержки показа Solo в игровых мс.
+    solo_reserve_ms: Option<f32>,
     network: Option<NetworkClock>,
 }
 
@@ -85,7 +87,14 @@ impl Pacer {
     pub fn reset(&mut self) {
         self.accum_ms = 0.0;
         self.phase_ms = 0.0;
+        self.solo_reserve_ms = None;
         self.network = None;
+    }
+
+    /// Один тик после входа или Resync покрывает задержку между выдачей
+    /// бюджета и получением снимка. Бюджет и игровые часы идут сразу.
+    pub fn reserve_solo_tick(&mut self) {
+        self.solo_reserve_ms.get_or_insert(TICK_MS);
     }
 
     pub fn network_active(&self) -> bool {
@@ -173,7 +182,13 @@ impl Pacer {
         let dt = dt_ms.max(0.0);
         self.accum_ms += dt;
         if self.network.is_none() {
-            self.phase_ms += dt.min(PHASE_CAP_MS);
+            let mut elapsed = dt.min(PHASE_CAP_MS);
+            if let Some(reserve) = &mut self.solo_reserve_ms {
+                let paid = elapsed.min(*reserve);
+                *reserve -= paid;
+                elapsed -= paid;
+            }
+            self.phase_ms += elapsed;
         }
         if queue == 0 {
             // Голод: исполнять нечего, alpha упирается в 1 (стоп-кадр).

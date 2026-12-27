@@ -672,7 +672,8 @@ pub fn pump(
         net.mirror.tick_rate = rate;
     }
     let delta = world_delta(time.delta(), Some(net), host.as_deref());
-    let network = !net.is_replay()
+    let replay = net.is_replay();
+    let network = !replay
         && host
             .as_ref()
             .is_none_or(|h| h.0.mode() == crate::hostctl::HostMode::Multiplayer);
@@ -725,6 +726,9 @@ pub fn pump(
     // Бюджет зависит от очереди команд и времени кадра. На сетевой показ
     // влияют только уже исполненные тики.
     if net.state() == ClientState::Live && !net.closed() {
+        if !network && !replay {
+            game.pacer.reserve_solo_tick();
+        }
         let budget = net.tick_budget(&mut game.pacer, delta.as_secs_f32());
         net.sim.add_budget(budget);
     } else if !net.closed() {

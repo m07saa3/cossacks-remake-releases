@@ -115,7 +115,7 @@ impl Match {
         self.draw(dt)
     }
 
-    fn publish(&mut self, head: u64, deliver: bool) {
+    fn advance_host(&mut self, head: u64, deliver: bool) {
         self.host.advance(head * 50);
         self.pending
             .extend(self.host.drain_outbox().into_iter().map(|(_, msg)| msg));
@@ -124,6 +124,10 @@ impl Match {
                 self.session.on_msg(msg);
             }
         }
+    }
+
+    fn publish(&mut self, head: u64, deliver: bool) {
+        self.advance_host(head, deliver);
         let sim = self.net().sim.clone();
         let before = self.session.world().unwrap().tick;
         sim.test_publish(&mut self.session, false);
@@ -137,6 +141,127 @@ impl Match {
         self.app.update();
         start.elapsed().as_micros()
     }
+}
+
+#[test]
+fn pacing_solo_group_motion() {
+    use crate::hostctl::HostMode;
+
+    let mut smooth = true;
+    for variable in [false, true] {
+        for delay in [1, 2] {
+            let mut classes = sim::scenario::m1_classes();
+            classes[0].usage = sim::class::USAGE_PEASANT;
+            classes[0].weapon = None;
+            classes[0].speed = sim::Fx::from_num(8);
+            let mut world = sim::World::new(17, Map::open(256, 64), classes);
+            let group: Vec<_> = (0..8)
+                .map(|i| world.spawn(0, 0, Map::tile_center(4, 4 + 6 * i)))
+                .collect();
+            world.spawn(1, 0, Map::tile_center(230, 60));
+            world.start_match(&[0, 1]);
+            let mut m = Match::with_world(world, group[0], 0, 28);
+            crate::hostctl::tests::install(&mut m.app, HostMode::Solo);
+            m.net().sim.clone().test_publish(&mut m.session, true);
+            m.draw(Duration::ZERO);
+            m.net().send_commands(
+                group
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| Command::Move {
+                        units: vec![id],
+                        goal: Map::tile_center(220, 4 + 6 * i as i32),
+                        attack: false,
+                        dir: sim::V2::new(sim::Fx::ONE, sim::Fx::ZERO),
+                    })
+                    .collect(),
+            );
+            m.transfer();
+
+            let mut elapsed = Duration::ZERO;
+            let mut previous_head = 0;
+            let mut defer = false;
+            let mut last = 0.0;
+            let mut distance = 0.0;
+            let mut expected = 0.0;
+            let mut min_step = f64::INFINITY;
+            let mut max_step = 0.0_f64;
+            let mut max_lag = 0.0_f64;
+            let mut costs = Vec::new();
+            for frame in 1..=720 {
+                let dt = if variable {
+                    let ms = if frame == 1 {
+                        1
+                    } else {
+                        [12, 15, 17, 14, 16, 17][(frame - 2) % 6]
+                    };
+                    Duration::from_millis(ms)
+                } else {
+                    Duration::from_secs_f64(frame as f64 / 60.0) - elapsed
+                };
+                elapsed += dt;
+                let ticks = elapsed.as_secs_f64() * 28.0;
+                let head = ticks as u64;
+                if defer {
+                    // Бюджет уже выдан, поток отдаст снимок ещё через кадр.
+                    m.advance_host(head, true);
+                } else {
+                    m.publish(head, true);
+                }
+                defer = delay == 2 && head > previous_head;
+                previous_head = head;
+                let cost = m.draw(dt);
+                let game = m.game();
+                assert!(!game.pacer.network_active());
+                assert_eq!(game.state, ClientState::Live);
+                let shown = game.craters.display_tick();
+                assert_eq!(
+                    shown + game.tickbuf.len() as u64,
+                    m.session.world().unwrap().tick
+                );
+                for (index, tick) in game.tickbuf.iter().enumerate() {
+                    assert_eq!(tick.tick, shown + index as u64 + 1);
+                }
+                let center = group
+                    .iter()
+                    .map(|id| f64::from(game.interp.pos(id.index as usize, game.alpha).unwrap().0))
+                    .sum::<f64>()
+                    / group.len() as f64;
+                if frame > 60 {
+                    let step = center - last;
+                    let target = dt.as_secs_f64() * 28.0 * 0.4;
+                    min_step = min_step.min(step / target);
+                    max_step = max_step.max(step / target);
+                    distance += step;
+                    expected += target;
+                    max_lag = max_lag.max(ticks + 2.0 - shown as f64 - f64::from(game.alpha));
+                    costs.push(cost);
+                }
+                last = center;
+            }
+            costs.sort_unstable();
+            let speed = distance / expected;
+            println!(
+                "Solo variable={variable} delay={delay} step={min_step:.4}..{max_step:.4} \
+                 speed={speed:.5} lag={max_lag:.4} ticks pump median/p95 us={}/{}",
+                costs[costs.len() / 2],
+                costs[costs.len() * 95 / 100]
+            );
+            smooth &= min_step > 0.99 && max_step < 1.01;
+            assert!((speed - 1.0).abs() < 0.001);
+            assert!(max_lag <= 2.001);
+            for _ in 0..12 {
+                m.frame(Duration::from_millis(17), previous_head, true);
+            }
+            assert_eq!(m.game().craters.display_tick(), m.host.world().tick);
+            assert_eq!(m.game().alpha, 1.0);
+            assert_eq!(
+                state_hash(m.host.world()),
+                state_hash(m.session.world().unwrap())
+            );
+        }
+    }
+    assert!(smooth, "рывки центра группы в Solo");
 }
 
 #[test]
@@ -333,11 +458,11 @@ fn pacing_manual_pause_and_menu_follow_host_mode() {
             m.game().craters.display_tick(),
         );
         if solo {
-            // Бюджет предыдущего кадра уже выдан: снимок приходит при
-            // включении паузы. Позиция на шкале показа сохраняется.
-            assert_eq!(settled.0, before.0);
-            assert_eq!(settled.2, before.2 + 1);
-            assert!((settled.1 - 0.06).abs() < 0.001);
+            // Снимок уже заказан. На паузе он остаётся в резерве,
+            // положение на шкале показа сохраняется.
+            assert_eq!(settled, before);
+            assert_eq!(m.game().tickbuf.len(), 1);
+            assert_eq!(m.game().tickbuf[0].tick, settled.2 + 1);
         }
         m.app
             .world_mut()
