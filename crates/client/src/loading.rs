@@ -393,9 +393,15 @@ mod tests {
         // обязана стоять ПЕРВОЙ в дереве курсоров.
         let cur = include_str!("cursors.rs");
         let wait = cur.find("if loading.shown {").expect("ветки crWait нет");
+        let edge = cur
+            .find("if crate::camera::edge_active(")
+            .expect("ветка края");
         let hover = cur
-            .find("if hover.over || pause.open {")
+            .find("if hover.over || pause.open || hover.modal || hover.modal_mouse {")
             .expect("ветка GUI на месте");
-        assert!(wait < hover, "долгая операция перебивает все ветки");
+        assert!(
+            wait < edge && wait < hover,
+            "долгая операция перебивает все ветки"
+        );
     }
 }

@@ -73,10 +73,6 @@ const CR_CAPTURE: &str = "crCapture";
 /// войти. У нас это шахта с незанятым местом.
 const CR_GO_INSIDE: &str = "crGoInside";
 
-/// Ширина боковой полосы край-скролла и угловой зоны (как у камеры).
-const EDGE_PX: f32 = 8.0;
-const CORNER_PX: f32 = 24.0;
-
 /// Одна запись cursors.lib: имя, относительный путь картинки, hotspot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorDef {
@@ -322,41 +318,19 @@ pub fn setup(
     }
 }
 
-/// Курсор-стрелка для края экрана по позиции (стороны 8 px, углы 24×24 с
-/// диагональю). None — курсор не у края.
-fn edge_cursor(c: Vec2, w: f32, h: f32) -> Option<&'static str> {
-    let left = c.x <= EDGE_PX;
-    let right = c.x >= w - EDGE_PX;
-    let top = c.y <= EDGE_PX;
-    let bottom = c.y >= h - EDGE_PX;
-    let (cx0, cy0) = (c.x <= CORNER_PX, c.y <= CORNER_PX);
-    let (cx1, cy1) = (c.x >= w - CORNER_PX, c.y >= h - CORNER_PX);
-    // Углы выигрывают у сторон (лежат выше) и дают диагональ.
-    if cx0 && cy0 {
-        return Some("crScrollLeftTop");
+/// Стрелка по тому же направлению, которое получает камера.
+fn edge_cursor(d: crate::camera::Dirs) -> Option<&'static str> {
+    match (d.left, d.right, d.up, d.down) {
+        (true, _, true, _) => Some("crScrollLeftTop"),
+        (_, true, true, _) => Some("crScrollRightTop"),
+        (true, _, _, true) => Some("crScrollLeftBottom"),
+        (_, true, _, true) => Some("crScrollRightBottom"),
+        (true, _, _, _) => Some("crScrollLeft"),
+        (_, true, _, _) => Some("crScrollRight"),
+        (_, _, true, _) => Some("crScrollTop"),
+        (_, _, _, true) => Some("crScrollBottom"),
+        _ => None,
     }
-    if cx1 && cy0 {
-        return Some("crScrollRightTop");
-    }
-    if cx0 && cy1 {
-        return Some("crScrollLeftBottom");
-    }
-    if cx1 && cy1 {
-        return Some("crScrollRightBottom");
-    }
-    if left {
-        return Some("crScrollLeft");
-    }
-    if right {
-        return Some("crScrollRight");
-    }
-    if top {
-        return Some("crScrollTop");
-    }
-    if bottom {
-        return Some("crScrollBottom");
-    }
-    None
 }
 
 /// Есть ли в выделении крестьянин (sid с префиксом `pea`): по нему включаются
@@ -945,6 +919,7 @@ pub fn update(
     picks: ScenePicks,
     mut set: ResMut<CursorSet>,
     pointer: Option<Res<crate::pointer::PointerAvailability>>,
+    buttons: Res<ButtonInput<MouseButton>>,
 ) {
     if set.by_name.is_empty() {
         // Раньше здесь стоял молчаливый `return`, и «курсоры не меняются»
@@ -977,17 +952,15 @@ pub fn update(
         if endgame_close.iter().any(|it| *it != Interaction::None) {
             break 'pick "crPress";
         }
-        // Над GUI (панели HUD) — контекстных курсоров нет.
-        if hover.over || pause.open {
-            break 'pick CR_DEFAULT;
-        }
-        // Края экрана — стрелки прокрутки (в фокусе окна).
-        if pointer.as_ref().is_none_or(|p| p.confinement_allowed()) {
-            if let Some(c) = cursor {
-                if let Some(scroll) = edge_cursor(c, window.width(), window.height()) {
-                    break 'pick scroll;
-                }
+        let edge = crate::camera::window_edge(window, pointer.as_deref());
+        if crate::camera::edge_active(edge, &hover, &pause, &buttons) {
+            if let Some(scroll) = edge_cursor(edge) {
+                break 'pick scroll;
             }
+        }
+        // Над GUI (панели HUD) — контекстных курсоров нет.
+        if hover.over || pause.open || hover.modal || hover.modal_mouse {
+            break 'pick CR_DEFAULT;
         }
         // Взят призрак постройки → crConstruct.
         if panel.placing.is_some() || panel.wall.is_some() {
@@ -1642,6 +1615,7 @@ mod tests {
             .init_resource::<crate::loading::LoadingRes>()
             .init_resource::<crate::fow::FowRes>()
             .init_resource::<OrderModes>()
+            .init_resource::<ButtonInput<MouseButton>>()
             .add_systems(Update, update);
         app.world_mut().spawn((Window::default(), PrimaryWindow));
         let check = |app: &mut App, expected: &str| {
@@ -1954,23 +1928,74 @@ section.end\r
     fn edge_zones_prefer_corners() {
         let (w, h) = (800.0, 600.0);
         assert_eq!(
-            edge_cursor(Vec2::new(2.0, 300.0), w, h),
+            edge_cursor(crate::camera::edge_dirs(Vec2::new(2.0, 300.0), w, h)),
             Some("crScrollLeft")
         );
         assert_eq!(
-            edge_cursor(Vec2::new(300.0, 2.0), w, h),
+            edge_cursor(crate::camera::edge_dirs(Vec2::new(300.0, 2.0), w, h)),
             Some("crScrollTop")
         );
         // Угол 24×24 даёт диагональ, даже если только одна сторона в 8 px.
         assert_eq!(
-            edge_cursor(Vec2::new(3.0, 20.0), w, h),
+            edge_cursor(crate::camera::edge_dirs(Vec2::new(3.0, 20.0), w, h)),
             Some("crScrollLeftTop")
         );
         assert_eq!(
-            edge_cursor(Vec2::new(w - 2.0, h - 2.0), w, h),
+            edge_cursor(crate::camera::edge_dirs(Vec2::new(w - 2.0, h - 2.0), w, h)),
             Some("crScrollRightBottom")
         );
-        assert_eq!(edge_cursor(Vec2::new(400.0, 300.0), w, h), None);
+        assert_eq!(
+            edge_cursor(crate::camera::edge_dirs(Vec2::new(400.0, 300.0), w, h)),
+            None
+        );
+    }
+
+    #[test]
+    fn edge_zones_physical_dpi_and_mirrored_boundaries() {
+        use crate::{camera::window_edge, pointer::PointerAvailability};
+        let pointer = PointerAvailability::fake_visibility(true, false);
+        let mut window = Window {
+            mode: bevy::window::WindowMode::BorderlessFullscreen(
+                bevy::window::MonitorSelection::Current,
+            ),
+            resolution: (5120, 1440).into(),
+            ..default()
+        };
+        for dpi in [1., 1.25, 1.5, 2.] {
+            window.resolution.set_scale_factor_override(Some(dpi));
+            for (x, y, expected) in [
+                (0., 720., Some("crScrollLeft")),
+                (7., 720., Some("crScrollLeft")),
+                (8., 720., None),
+                (5111., 720., None),
+                (5112., 720., Some("crScrollRight")),
+                (5119., 720., Some("crScrollRight")),
+                (2560., 0., Some("crScrollTop")),
+                (2560., 7., Some("crScrollTop")),
+                (2560., 8., None),
+                (2560., 1431., None),
+                (2560., 1432., Some("crScrollBottom")),
+                (2560., 1439., Some("crScrollBottom")),
+                (23., 23., Some("crScrollLeftTop")),
+                (5096., 23., Some("crScrollRightTop")),
+                (23., 1416., Some("crScrollLeftBottom")),
+                (5096., 1416., Some("crScrollRightBottom")),
+                (5119., 1439., Some("crScrollRightBottom")),
+                (24., 23., None),
+                (5095., 23., None),
+                (23., 24., None),
+                (23., 1415., None),
+                (2559., 720., None),
+                (-1., 720., None),
+                (5120., 720., None),
+                (2560., 1440., None),
+            ] {
+                window.set_physical_cursor_position(Some(bevy::math::DVec2::new(x, y)));
+                let edge = window_edge(&window, Some(&pointer));
+                assert_eq!(edge_cursor(edge), expected, "{dpi}: {x}, {y}");
+                assert_eq!(edge, window_edge(&window, None));
+            }
+        }
     }
 
     /// Пик по мешу: луч из камеры в КРОНУ дерева попадает в его коробку,

@@ -1199,6 +1199,129 @@ fn pointer_occlusion_visible_part_blocks_edge_but_allows_wheel() {
 }
 
 #[test]
+fn edge_scroll_borderless_uses_live_width_and_keeps_clip_strict() {
+    use crate::{pointer::PointerAvailability, settings};
+    use bevy::window::{CursorGrabMode, CursorOptions};
+
+    let mut s = Scene::with_camera();
+    let center = Vec2::splat(128.);
+    let w = s.app.world_mut();
+    w.resource_mut::<SettingsStore>().video.resolution = Some((2560, 1440));
+    let mode = w
+        .resource::<SettingsStore>()
+        .video
+        .display_mode
+        .window_mode();
+    let mut window = w.get_mut::<Window>(s.window).unwrap();
+    window.mode = mode;
+    window.resolution.set_physical_resolution(5120, 1440);
+    window.resolution.set_scale_factor_override(Some(1.5));
+    window.set_physical_cursor_position(Some(Vec2::new(2559., 720.).as_dvec2()));
+    w.resource_mut::<CamRig>().focus = center;
+    w.insert_resource(PointerAvailability::fake_visibility(true, false));
+    s.app
+        .init_resource::<settings::SettingsScreen>()
+        .add_systems(Update, settings::apply_video.before(crate::camera::rig));
+    s.frame();
+    let focus = |s: &Scene| s.app.world().resource::<CamRig>().focus;
+    let grab = |s: &Scene| {
+        s.app
+            .world()
+            .get::<CursorOptions>(s.window)
+            .unwrap()
+            .grab_mode
+    };
+    assert_eq!(focus(&s), center);
+    assert_eq!(grab(&s), CursorGrabMode::None);
+    let point = |s: &mut Scene, x, y| {
+        s.app
+            .world_mut()
+            .get_mut::<Window>(s.window)
+            .unwrap()
+            .set_physical_cursor_position(Some(Vec2::new(x, y).as_dvec2()));
+    };
+    point(&mut s, 5119., 720.);
+    s.frame();
+    assert!(focus(&s).x > center.x);
+    assert_eq!(grab(&s), CursorGrabMode::None);
+    s.app.insert_resource(PointerAvailability::fake(true));
+    s.frame();
+    assert_eq!(grab(&s), CursorGrabMode::Confined);
+    s.app
+        .world_mut()
+        .resource_mut::<SettingsStore>()
+        .video
+        .clip_mouse = false;
+    let before = focus(&s);
+    s.frame();
+    assert!(focus(&s).x > before.x);
+    assert_eq!(grab(&s), CursorGrabMode::None);
+    point(&mut s, 5111., 720.);
+    let before = focus(&s);
+    s.frame();
+    assert_eq!(focus(&s), before);
+
+    // Потеря и возврат фокуса в одном кадре отменяют даже видимый край.
+    point(&mut s, 5119., 720.);
+    s.focus(false);
+    s.focus(true);
+    s.frame();
+    assert_eq!(focus(&s), before);
+    assert_eq!(grab(&s), CursorGrabMode::None);
+    s.app.insert_resource(PointerAvailability::fake(true));
+    s.frame();
+    assert_eq!(focus(&s), before);
+    point(&mut s, 5119., 720.);
+    s.frame();
+    assert!(focus(&s).x > before.x);
+}
+
+#[test]
+fn edge_scroll_borderless_respects_hud_and_gesture_ownership() {
+    use crate::pointer::PointerAvailability;
+    let mut s = Scene::with_camera();
+    let w = s.app.world_mut();
+    w.insert_resource(PointerAvailability::fake_visibility(true, false));
+    let mut window = w.get_mut::<Window>(s.window).unwrap();
+    window.mode = crate::settings::DisplayMode::WindowedFullscreen.window_mode();
+    window.set_cursor_position(Some(Vec2::new(23., 23.)));
+    w.resource_mut::<UiHover>().over = true;
+    let center = Vec2::splat(128.);
+    w.resource_mut::<CamRig>().focus = center;
+    let focus = |s: &Scene| s.app.world().resource::<CamRig>().focus;
+    s.frame();
+    assert!(focus(&s).x < center.x && focus(&s).y < center.y);
+    s.app
+        .world_mut()
+        .get_mut::<Window>(s.window)
+        .unwrap()
+        .set_cursor_position(Some(Vec2::new(1256., 23.)));
+    let before = focus(&s);
+    s.frame();
+    assert!(focus(&s).x > before.x && focus(&s).y < before.y);
+    let before = focus(&s);
+    for block in ["modal", "gesture", "pause", "middle", "hud"] {
+        let w = s.app.world_mut();
+        w.resource_mut::<UiHover>().modal = block == "modal";
+        w.resource_mut::<UiHover>().modal_mouse = block == "gesture";
+        w.resource_mut::<PauseRes>().open = block == "pause";
+        if block == "middle" {
+            w.resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Middle);
+        } else {
+            w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        }
+        if block == "hud" {
+            w.get_mut::<Window>(s.window)
+                .unwrap()
+                .set_cursor_position(Some(Vec2::new(1279., 360.)));
+        }
+        s.frame();
+        assert_eq!(focus(&s), before, "{block}");
+    }
+}
+
+#[test]
 fn pointer_occlusion_discards_order_and_late_release() {
     let mut s = Scene::new();
     s.app

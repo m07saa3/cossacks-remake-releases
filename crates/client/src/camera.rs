@@ -699,13 +699,21 @@ pub struct Dirs {
 /// углы — 24×24 и лежат ВЫШЕ сторон, поэтому в углу едем по диагонали
 /// (cameracontrol.inc:20-21, 27-35).
 pub fn edge_dirs(c: Vec2, w: f32, h: f32) -> Dirs {
+    if !(0.0..w).contains(&c.x) || !(0.0..h).contains(&c.y) {
+        return Dirs::default();
+    }
+    classify_edges(c, w, h, false)
+}
+
+fn classify_edges(c: Vec2, w: f32, h: f32, include_boundary: bool) -> Dirs {
+    let near = |v, limit| v < limit || (include_boundary && v == limit);
     let mut d = Dirs {
-        left: c.x <= EDGE_PX,
+        left: near(c.x, EDGE_PX),
         right: c.x >= w - EDGE_PX,
-        up: c.y <= EDGE_PX,
+        up: near(c.y, EDGE_PX),
         down: c.y >= h - EDGE_PX,
     };
-    let (cx0, cy0) = (c.x <= CORNER_PX, c.y <= CORNER_PX);
+    let (cx0, cy0) = (near(c.x, CORNER_PX), near(c.y, CORNER_PX));
     let (cx1, cy1) = (c.x >= w - CORNER_PX, c.y >= h - CORNER_PX);
     if cx0 && cy0 {
         d.left = true;
@@ -724,6 +732,37 @@ pub fn edge_dirs(c: Vec2, w: f32, h: f32) -> Dirs {
         d.down = true;
     }
     d
+}
+
+/// Одна физическая точка и один размер для движения и стрелки курсора.
+pub fn window_edge(window: &Window, pointer: Option<&crate::pointer::PointerAvailability>) -> Dirs {
+    if !window.focused {
+        return Dirs::default();
+    }
+    let position = match pointer {
+        Some(pointer) => pointer.edge_position(window),
+        None => window.physical_cursor_position(),
+    };
+    position.map_or_else(Dirs::default, |c| {
+        edge_dirs(
+            c,
+            window.physical_width() as f32,
+            window.physical_height() as f32,
+        )
+    })
+}
+
+pub fn edge_active(
+    edge: Dirs,
+    hover: &crate::resbar::UiHover,
+    pause: &crate::pause::PauseRes,
+    buttons: &ButtonInput<MouseButton>,
+) -> bool {
+    !pause.open
+        && !hover.modal
+        && !hover.modal_mouse
+        && !buttons.pressed(MouseButton::Middle)
+        && (!hover.over || edge.up)
 }
 
 /// Двигает ли колесо камеру: НЕТ над любым GUI-элементом
@@ -823,22 +862,14 @@ pub fn rig(
     let limit = if free_zoom { 140.0 } else { ZOOM_MAX_HEIGHT };
     rig.height = rig.height.min(limit);
     // Верхняя полоса прокрутки работает поверх ресурсов, включая углы.
-    let mut edge = Dirs::default();
-    let mut edge_alive = false;
     let active = windows
         .single()
         .ok()
         .filter(|(_, w)| w.focused && pointer.as_ref().is_none_or(|p| p.allowed()));
-    if let Some((_, window)) = active {
-        edge_alive = pointer.as_ref().is_none_or(|p| p.confinement_allowed())
-            && !buttons.pressed(MouseButton::Middle)
-            && !hover.modal_mouse
-            && !menu_modal;
-        if let Some(c) = window.cursor_position() {
-            edge = edge_dirs(c, window.width(), window.height());
-            edge_alive &= !hover.over || edge.up;
-        }
-    }
+    let edge = active.map_or_else(Dirs::default, |(_, window)| {
+        window_edge(window, pointer.as_deref())
+    });
+    let edge_alive = edge_active(edge, &hover, &pause, &buttons);
 
     // Зум колесом: аддитивный по высоте, до выбранного предела. Над GUI колесо камеру
     // не двигает (onmousewheel.inc:173-176) — и полоса края экрана тоже GUI:
@@ -856,9 +887,20 @@ pub fn rig(
             wheel_dy += wheel_clicks(ev.unit, ev.y);
         }
     }
-    if wheel_dy != 0.0 && !menu_modal && wheel_zooms(hover.over, edge) {
-        // Порог 0.1 и разрыв привязок — в [`wheel_zoom`].
-        wheel_zoom_to(rig, -wheel_dy * profile.wheel_step(), limit);
+    if wheel_dy != 0.0 && !menu_modal {
+        // Для колеса сохраняем прежние логические координаты и включённую
+        // границу слева и сверху, независимо от разрешения прокрутки.
+        let wheel_edge = active
+            .and_then(|(_, window)| {
+                window
+                    .cursor_position()
+                    .map(|c| classify_edges(c, window.width(), window.height(), true))
+            })
+            .unwrap_or_default();
+        if wheel_zooms(hover.over, wheel_edge) {
+            // Порог 0.1 и разрыв привязок — в [`wheel_zoom`].
+            wheel_zoom_to(rig, -wheel_dy * profile.wheel_step(), limit);
+        }
     }
     let dir = scroll_dir(arrows, arrows_alive, edge, edge_alive);
     // Диагональ НЕ нормируется: оригинал складывает два единичных вектора
