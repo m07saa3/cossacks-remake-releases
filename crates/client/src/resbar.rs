@@ -191,6 +191,20 @@ pub struct IdleIcon(IdleKind);
 #[derive(Component)]
 pub struct IdleCount(IdleKind);
 
+#[cfg(test)]
+pub(crate) fn test_idle_peasant_button(world: &mut bevy::prelude::World) -> (Entity, Entity) {
+    let button = world
+        .spawn((IdleIcon(IdleKind::Peasants), Interaction::None))
+        .id();
+    let label = world
+        .spawn((
+            IdleCount(IdleKind::Peasants),
+            BitText::new(IDLE_FONT, "", DIGIT_COLOR),
+        ))
+        .id();
+    (button, label)
+}
+
 /// Какая из двух кнопок незанятых (`cTagIdlePeasants = 110`,
 /// `cTagIdleMines = 111`, eventresourcepanel.inc:16-17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

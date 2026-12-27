@@ -180,7 +180,7 @@ pub struct UnitView {
     /// строитель стоял бы спиной к зданию — он ведь пришёл на точку СНАРУЖИ
     /// контура (`gc_BuilderShift`), то есть шёл ОТ здания.
     pub work_face: Option<(f32, f32)>,
-    /// ПРОСТАИВАЕТ: приказа нет и юнит не идёт. Оригинал спрашивает то же
+    /// ПРОСТАИВАЕТ: нет незавершённого приказа, работы или движения. Оригинал спрашивает то же
     /// тремя тегами состояния сразу — `action_none`, `move_idle`,
     /// `visual_none` — и `orders[0].itype = gc_obj_order_type_none`
     /// (`_control_SelectIdlePeasants`, control.script:460-463). Третий тег
@@ -351,10 +351,35 @@ pub fn view_units(world: &World) -> Vec<UnitView> {
                 work,
                 work_beat,
                 work_face,
-                idle: matches!(u.order, Order::Idle) && !u.walking,
+                idle: is_idle(u, class),
             }
         })
         .collect()
+}
+
+fn is_idle(u: &sim::Unit, class: &sim::UnitClass) -> bool {
+    if u.walking
+        || !u.queue.is_empty()
+        || u.chase.is_some()
+        || u.attack_state.is_some()
+        || u.clip_ticks != 0
+    {
+        return false;
+    }
+    match u.order {
+        Order::Idle => true,
+        // movement::finish_move сохраняет arrived для остановки соседей.
+        // До завершения доворота (refunit.prop:192) юнит ещё занят.
+        Order::Move {
+            arrived: true,
+            attack: false,
+            landing: false,
+            runaway: false,
+            dir,
+            ..
+        } => sim::rotate::step_toward(u.facing, dir, class.turn_step, Fx::from_num(10)).1,
+        _ => false,
+    }
 }
 
 /// Активная работа юнита, её счётчик ударов и точка, на которую юнит развёрнут

@@ -232,6 +232,149 @@ impl Scene {
 }
 
 #[test]
+fn idle_peasants_count_and_selection_follow_move_stop_and_work() {
+    use crate::resbar::{self, IdleKind, IdleRes};
+    use sim::{Order, World, V2};
+
+    let (classes, buildings) = synthetic_store_classes("tursto");
+    let mut world = World::new(1, Map::open(64, 64), classes).with_building_classes(buildings);
+    let free = world.spawn(0, 0, Map::tile_center(10, 10));
+    let worker = world.spawn(0, 0, Map::tile_center(27, 30));
+    world.spawn(1, 0, Map::tile_center(50, 50));
+    let store = world
+        .place_foundation(0, 0, Map::tile_center(31, 30))
+        .unwrap();
+    let mut scene = Scene::new();
+    let (button, label) = resbar::test_idle_peasant_button(scene.app.world_mut());
+    scene
+        .app
+        .init_resource::<IdleRes>()
+        .init_resource::<crate::hudatlas::HudAtlasRes>()
+        .add_systems(
+            Update,
+            (resbar::idle_scan, resbar::update, resbar::idle_buttons)
+                .chain()
+                .before(input::select_system),
+        );
+    let mut check = |world: &World, expected: &[UnitId]| {
+        show_store_world(&mut scene, world);
+        scene.frame();
+        scene.frame();
+        let idle = scene.app.world().resource::<IdleRes>();
+        assert_eq!(idle.count(IdleKind::Peasants), expected.len());
+        let text = scene
+            .app
+            .world()
+            .get::<crate::bitfont::BitText>(label)
+            .unwrap();
+        assert_eq!(text.text, expected.len().to_string());
+        for keys in [&[ControlLeft, KeyP][..], &[Backquote], &[]] {
+            scene.tap(&[ControlLeft, Backquote]);
+            assert_eq!(scene.sel().current, [free, worker]);
+            scene
+                .app
+                .world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs(1));
+            if keys.is_empty() {
+                *scene
+                    .app
+                    .world_mut()
+                    .get_mut::<Interaction>(button)
+                    .unwrap() = Interaction::Pressed;
+                scene.frame();
+                *scene
+                    .app
+                    .world_mut()
+                    .get_mut::<Interaction>(button)
+                    .unwrap() = Interaction::None;
+            } else {
+                scene.tap(keys);
+            }
+            assert_eq!(scene.sel().current, expected);
+        }
+        assert!(scene.commands().is_empty());
+    };
+    check(&world, &[free, worker]);
+    let movement = Command::Move {
+        units: vec![worker],
+        goal: Map::tile_center(23, 30),
+        attack: false,
+        dir: V2::ZERO,
+    };
+    world.step(std::slice::from_ref(&movement));
+    assert!(world.unit(worker).unwrap().walking);
+    check(&world, &[free]);
+    let mut waiting = world.clone();
+    waiting.units[worker.index as usize].walking = false;
+    check(&waiting, &[free]);
+    for _ in 0..300 {
+        world.step(&[]);
+        if matches!(
+            world.unit(worker).unwrap().order,
+            Order::Move { arrived: true, .. }
+        ) {
+            break;
+        }
+    }
+    let arrived = world.unit(worker).unwrap();
+    assert!(matches!(arrived.order, Order::Move { arrived: true, .. }));
+    assert!(!arrived.walking);
+    check(&world, &[free, worker]);
+    let mut queued = world.clone();
+    queued.units[worker.index as usize]
+        .queue
+        .push(arrived.order);
+    check(&queued, &[free]);
+    let mut turning = world.clone();
+    turning.units[worker.index as usize].facing = V2::ZERO - arrived.facing;
+    check(&turning, &[free]);
+    let mut attacking = world.clone();
+    if let Order::Move { attack, .. } = &mut attacking.units[worker.index as usize].order {
+        *attack = true;
+    }
+    check(&attacking, &[free]);
+    attacking.step(&[]);
+    check(&attacking, &[free, worker]);
+
+    world.step(&[Command::Move {
+        units: vec![worker],
+        goal: Map::tile_center(30, 30),
+        attack: false,
+        dir: V2::ZERO,
+    }]);
+    assert!(world.unit(worker).unwrap().walking);
+    world.step(&[Command::Stop {
+        units: vec![worker],
+    }]);
+    assert_eq!(world.unit(worker).unwrap().order, Order::Idle);
+    check(&world, &[free, worker]);
+    world.step(&[Command::Build {
+        units: vec![worker],
+        target: store,
+    }]);
+    assert!(matches!(
+        world.unit(worker).unwrap().order,
+        Order::Build { .. }
+    ));
+    check(&world, &[free]);
+    for _ in 0..300 {
+        world.step(&[]);
+        if matches!(
+            world.unit(worker).unwrap().order,
+            Order::Build { working: true, .. }
+        ) {
+            break;
+        }
+    }
+    assert!(matches!(
+        world.unit(worker).unwrap().order,
+        Order::Build { working: true, .. }
+    ));
+    check(&world, &[free]);
+}
+
+#[test]
 fn same_type_hotkeys_distinguish_viewport_and_map_for_units_and_buildings() {
     let mut s = Scene::new();
     {
