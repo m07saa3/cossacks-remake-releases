@@ -1,6 +1,5 @@
-//! Пространственные решётки: односвязные списки объектов по клеткам карты.
-//! Derived-данные (не состояние): пересобираются каждый тик, в снапшот и
-//! hash не входят.
+//! Пространственные решётки: списки объектов по клеткам карты.
+//! Производные данные, в снапшот и hash не входят.
 //!
 //! # Две решётки, а не одна
 //!
@@ -9,7 +8,7 @@
 //!
 //! | Оригинал | Ячейка | Что лежит | У нас |
 //! |---|--:|---|---|
-//! | `gScanGrid` | 4 тайла | юниты, корабли, здания, стены | [`Grid`], ячейка 1 тайл |
+//! | `gScanGrid` | 4 тайла | юниты, корабли, здания, стены | [`ScanGrid`], ячейка 4 тайла, [`Grid`], ячейка 1 тайл |
 //! | `gResGrid` | 4 тайла | объекты окружения с `TRes` | [`NodeGrid`], ячейка 4 тайла |
 //! | `gIdleGrid` | 0.8 тайла | счётчик простаивающих | нет (не нужна) |
 //! | `gSoundGrid` | 8 тайлов | заявки на звук | нет (это не симуляция) |
@@ -32,9 +31,8 @@
 //!
 //! Из трёх у нас воспроизведены (1) и (3) — буквально, включая «ячейка по
 //! точке» и `resgrid = -1` у ресурса на занятом тайле. Свойство (2)
-//! СОЗНАТЕЛЬНО не воспроизводится для юнитов: наш [`Grid`] точен и
-//! пересобирается каждый тик, потому что это дешевле (O(тайлы+юниты)),
-//! детерминированнее и не требует персонального таймера на юнита. Разбор
+//! СОЗНАТЕЛЬНО не воспроизводится для юнитов: [`Grid`] пересобирается
+//! каждый тик, [`ScanGrid`] обновляется по запросу фазы. Разбор
 //! цены — `docs/design/m5-perception-weapons.md` §4.
 
 use crate::building::Building;
@@ -271,7 +269,7 @@ impl NodeGrid {
     }
 }
 
-/// Скан-сетка `gScanGrid` (`classes.script:6032-6136`) — ячейка 4 тайла,
+/// Скан-сетка `gScanGrid` (`classes.script:7612`, `dmscript.global:55`) — ячейка 4 тайла,
 /// СПИСОК объектов и маска игроков в каждой ячейке.
 ///
 /// Зачем отдельная решётка, когда есть [`Grid`] (ячейка 1 тайл): захвату нужен
@@ -280,7 +278,7 @@ impl NodeGrid {
 /// (`_unit_SearchCapturers`, `unit.script:4641-4664`): один кандидат на ячейку
 /// со случайного стартового индекса `floor(random*count)` (`:4647`). Индексный
 /// доступ по односвязному списку [`Grid`] стоил бы прохода на каждый `Get`,
-/// поэтому здесь CSR: `starts` + плотный `items`.
+/// поэтому каждая ячейка хранит плотный список индексов.
 ///
 /// В ячейке лежат И ЮНИТЫ, И ЗДАНИЯ — как в оригинале (`unit.script:6899`,
 /// `3856`): здание в кандидаты не проходит (`not bbuilding`,
@@ -288,9 +286,9 @@ impl NodeGrid {
 /// сдвигает жребий; и оно же ставит свой бит в `fPlMask`, из-за чего ячейка со
 /// зданием владельца пропускает союзного защитника (`miscext.script:1051`).
 ///
-/// Порядок внутри ячейки в оригинале задаёт движок (порядок вставки в
-/// `_unit_ScanGridAddUnit`) и из скриптов не выводится
-/// (`capture-ally-army.md` §7 п. 10). У нас он ФИКСИРОВАН: сначала юниты по
+/// В оригинале новая запись идёт в конец, при удалении порядок остальных
+/// сохраняется (`classes.script:1645–1654,1748–1799`). У нас порядок
+/// ФИКСИРОВАН: сначала юниты по
 /// возрастанию индекса, затем здания по возрастанию индекса. Это
 /// детерминированно (CLAUDE.md, п. 2) и воспроизводимо после снапшота, потому
 /// что решётка — derived-данные и собирается заново из [`World`].
@@ -300,16 +298,42 @@ impl NodeGrid {
 pub struct ScanGrid {
     cols: i32,
     rows: i32,
-    /// CSR-границы ячеек: `starts[c]..starts[c+1]` — окно ячейки в `items`.
-    starts: Vec<u32>,
-    /// Записи ячеек: индекс юнита либо индекс здания с [`ScanGrid::BUILDING`].
+    cells: Vec<ScanCell>,
+    units: Vec<Membership>,
+    buildings: Vec<Membership>,
+    dirty: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScanCell {
     items: Vec<u32>,
-    /// `fPlMask` ячейки (`classes.script:6041`): бит `1 shl id` за каждого
-    /// владельца, чей объект лежит в ячейке.
-    mask: Vec<u16>,
-    /// Курсоры раскладки; поле, а не локальная переменная, чтобы пересборка не
-    /// аллоцировала после прогрева.
-    cursor: Vec<u32>,
+    mask: u16,
+    dirty: bool,
+}
+
+/// Полный вклад одного слота в сетку. При замене объекта в том же слоте
+/// достаточно сравнить ячейку и бит владельца: остальные поля читаются из мира.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Membership {
+    cell: u32,
+    owner_bit: u16,
+}
+
+impl Membership {
+    const ABSENT: Self = Self {
+        cell: NONE,
+        owner_bit: 0,
+    };
+
+    fn at(cell: Option<usize>, owner: u8) -> Self {
+        match cell {
+            Some(c) => Self {
+                cell: c as u32,
+                owner_bit: 1 << (owner as usize).min(crate::world::MAX_PLAYERS - 1),
+            },
+            None => Self::ABSENT,
+        }
+    }
 }
 
 impl ScanGrid {
@@ -317,7 +341,7 @@ impl ScanGrid {
     pub const BUILDING: u32 = 1 << 31;
 
     /// Ячейка точки: `floor(координата / 4)` (`_misc_PosToScanGridIndices`,
-    /// `misc.script:1976-1983`; смещение на полкарты у оригинала — его система
+    /// `misc.script:1966-1971`; смещение на полкарты у оригинала — его система
     /// отсчёта, см. [`NodeGrid::cell_of`]).
     pub fn cell_of(pos: crate::fx::V2) -> (i32, i32) {
         let (tx, ty) = Map::tile_of(pos);
@@ -343,80 +367,104 @@ impl ScanGrid {
         Some((cy * self.cols + cx) as usize)
     }
 
-    /// Пересборка за O(ячейки + объекты) сортировкой подсчётом: сначала все
-    /// юниты по возрастанию индекса, затем все здания.
+    /// Сверяем состав на каждом запросе фазы. Личный таймер оригинала
+    /// (unit.script:6888–6933, units/unit.inc/nothing.inc:136–139) менял бы
+    /// порядок и жребий захвата (unit.script:4641–4664).
     pub fn rebuild(&mut self, map: &Map, units: &[Unit], buildings: &[Building]) {
-        self.cols = map.width().div_ceil(SCAN_CELL as u32) as i32;
-        self.rows = map.height().div_ceil(SCAN_CELL as u32) as i32;
-        let cells = (self.cols.max(0) * self.rows.max(0)) as usize;
-        self.starts.clear();
-        self.starts.resize(cells + 1, 0);
-        self.mask.clear();
-        self.mask.resize(cells, 0);
-        self.cursor.clear();
-        self.cursor.resize(cells, 0);
-        if cells == 0 {
-            self.items.clear();
+        let cols = map.width().div_ceil(SCAN_CELL as u32) as i32;
+        let rows = map.height().div_ceil(SCAN_CELL as u32) as i32;
+        if (cols, rows) != (self.cols, self.rows) {
+            self.cols = cols;
+            self.rows = rows;
+            self.cells.clear();
+            self.cells
+                .resize_with((cols * rows) as usize, ScanCell::default);
+            self.units.clear();
+            self.buildings.clear();
+        }
+        if self.cells.is_empty() {
             return;
         }
-        // Проход 1: счётчики и маски.
-        let mut total = 0usize;
-        for u in units.iter() {
-            if !u.is_playable() {
-                continue;
-            }
-            let (cx, cy) = Self::cell_of(u.pos);
-            if let Some(c) = self.idx(cx, cy) {
-                self.starts[c + 1] += 1;
-                self.mask[c] |= 1u16 << (u.owner as usize).min(crate::world::MAX_PLAYERS - 1);
-                total += 1;
-            }
-        }
-        for b in buildings.iter() {
-            if !b.alive {
-                continue;
-            }
-            let (cx, cy) = Self::cell_of(b.pos());
-            if let Some(c) = self.idx(cx, cy) {
-                self.starts[c + 1] += 1;
-                self.mask[c] |= 1u16 << (b.owner as usize).min(crate::world::MAX_PLAYERS - 1);
-                total += 1;
-            }
-        }
-        // Префиксные суммы.
-        for c in 0..cells {
-            self.starts[c + 1] += self.starts[c];
-            self.cursor[c] = self.starts[c];
-        }
-        self.items.clear();
-        self.items.resize(total, NONE);
-        // Проход 2: раскладка — юниты, потом здания.
+
+        self.units
+            .resize(self.units.len().max(units.len()), Membership::ABSENT);
+        self.buildings.resize(
+            self.buildings.len().max(buildings.len()),
+            Membership::ABSENT,
+        );
         for (i, u) in units.iter().enumerate() {
-            if !u.is_playable() {
-                continue;
-            }
-            let (cx, cy) = Self::cell_of(u.pos);
-            if let Some(c) = self.idx(cx, cy) {
-                self.items[self.cursor[c] as usize] = i as u32;
-                self.cursor[c] += 1;
+            let current = if u.is_playable() {
+                let (x, y) = Self::cell_of(u.pos);
+                Membership::at(self.idx(x, y), u.owner)
+            } else {
+                Membership::ABSENT
+            };
+            if self.units[i] != current {
+                self.invalidate(self.units[i].cell);
+                self.invalidate(current.cell);
+                self.units[i] = current;
             }
         }
         for (i, b) in buildings.iter().enumerate() {
-            if !b.alive {
-                continue;
+            let current = if b.alive {
+                let (x, y) = Self::cell_of(b.pos());
+                Membership::at(self.idx(x, y), b.owner)
+            } else {
+                Membership::ABSENT
+            };
+            if self.buildings[i] != current {
+                self.invalidate(self.buildings[i].cell);
+                self.invalidate(current.cell);
+                self.buildings[i] = current;
             }
-            let (cx, cy) = Self::cell_of(b.pos());
-            if let Some(c) = self.idx(cx, cy) {
-                self.items[self.cursor[c] as usize] = i as u32 | Self::BUILDING;
-                self.cursor[c] += 1;
+        }
+        for i in units.len()..self.units.len() {
+            self.invalidate(self.units[i].cell);
+        }
+        for i in buildings.len()..self.buildings.len() {
+            self.invalidate(self.buildings[i].cell);
+        }
+        self.units.truncate(units.len());
+        self.buildings.truncate(buildings.len());
+        if self.dirty.is_empty() {
+            return;
+        }
+
+        // Перекладываем только изменённые ячейки в прежнем порядке. Второй
+        // проход читает компактные ключи, без повторной проверки объектов.
+        for (members, tag) in [(&self.units, 0), (&self.buildings, Self::BUILDING)] {
+            for (i, member) in members.iter().enumerate() {
+                if member.cell != NONE {
+                    let cell = &mut self.cells[member.cell as usize];
+                    if cell.dirty {
+                        cell.items.push(i as u32 | tag);
+                        cell.mask |= member.owner_bit;
+                    }
+                }
             }
+        }
+        for c in self.dirty.drain(..) {
+            self.cells[c as usize].dirty = false;
+        }
+    }
+
+    fn invalidate(&mut self, index: u32) {
+        if index == NONE {
+            return;
+        }
+        let cell = &mut self.cells[index as usize];
+        if !cell.dirty {
+            cell.dirty = true;
+            cell.items.clear();
+            cell.mask = 0;
+            self.dirty.push(index);
         }
     }
 
     /// Содержимое ячейки в порядке вставки (`gScanGrid[x,y].Get(0..Count-1)`).
     pub fn cell(&self, cx: i32, cy: i32) -> &[u32] {
         match self.idx(cx, cy) {
-            Some(c) => &self.items[self.starts[c] as usize..self.starts[c + 1] as usize],
+            Some(c) => &self.cells[c].items,
             None => &[],
         }
     }
@@ -431,7 +479,7 @@ impl ScanGrid {
 
     /// `gScanGrid[x,y].fPlMask` — биты владельцев объектов ячейки.
     pub fn mask(&self, cx: i32, cy: i32) -> u16 {
-        self.idx(cx, cy).map_or(0, |c| self.mask[c])
+        self.idx(cx, cy).map_or(0, |c| self.cells[c].mask)
     }
 
     /// Окно ячеек радиуса `r1` вокруг (cx, cy) с клипом КАЖДОЙ стороны по
@@ -588,5 +636,96 @@ mod tests {
             "здание идёт последним и помечено флагом"
         );
         assert_eq!(g.mask(2, 2), 0b111, "здание добавило бит своего владельца");
+    }
+
+    /// Эталон каждый раз читает мир с нуля. Сравниваем и пустые ячейки,
+    /// чтобы заметить остатки после ухода последнего объекта.
+    fn check_scan(grid: &mut ScanGrid, w: &crate::World) {
+        grid.rebuild(&w.map, &w.units, &w.buildings);
+        let cols = w.map.width().div_ceil(4) as i32;
+        let rows = w.map.height().div_ceil(4) as i32;
+        for y in -1..=rows {
+            for x in -1..=cols {
+                let valid = (0..cols).contains(&x) && (0..rows).contains(&y);
+                let mut items = Vec::new();
+                let mut mask = 0;
+                if valid {
+                    for (i, unit) in w.units.iter().enumerate() {
+                        if unit.is_playable() && ScanGrid::cell_of(unit.pos) == (x, y) {
+                            items.push(i as u32);
+                            mask |= 1u16 << (unit.owner as usize).min(crate::MAX_PLAYERS - 1);
+                        }
+                    }
+                    for (i, building) in w.buildings.iter().enumerate() {
+                        if building.alive && ScanGrid::cell_of(building.pos()) == (x, y) {
+                            items.push(i as u32 | ScanGrid::BUILDING);
+                            mask |= 1u16 << (building.owner as usize).min(crate::MAX_PLAYERS - 1);
+                        }
+                    }
+                }
+                assert_eq!(grid.has_cell(x, y), valid);
+                assert_eq!(grid.cell(x, y), items, "ячейка ({x}, {y})");
+                assert_eq!(grid.mask(x, y), mask, "маска ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_grid_tracks_membership_and_order_across_rebuilds() {
+        let mut w = crate::World::new(1, Map::open(32, 24), crate::scenario::m1_classes())
+            .with_building_classes(vec![crate::scenario::m1_store_class()]);
+        let mut grid = ScanGrid::default();
+        check_scan(&mut grid, &w);
+        let b = w.place_building(2, 0, V2::from_int(11, 11)).unwrap();
+        let first = w.spawn(0, 0, V2::from_int(4, 8));
+        w.spawn(1, 0, V2::from_int(8, 8));
+        w.spawn(1, 0, V2::from_int(9, 8));
+        check_scan(&mut grid, &w);
+        check_scan(&mut grid, &w);
+
+        // Младший индекс входит в занятую ячейку. Смена владельца
+        // одного из двух союзников должна сохранить бит второго.
+        w.units[0].pos = V2::from_int(8, 8);
+        w.units[1].owner = 3;
+        w.buildings[0].owner = 4;
+        check_scan(&mut grid, &w);
+        w.units[0].inside = Some(b);
+        w.units[1].aboard = Some(first);
+        w.units[2].order = crate::Order::LeaveBuilding {
+            building: b,
+            index: 0,
+            stand: 0,
+        };
+        check_scan(&mut grid, &w);
+        w.units[0].inside = None;
+        w.units[1].aboard = None;
+        w.units[2].order = crate::Order::Idle;
+        check_scan(&mut grid, &w);
+
+        w.units[0].pos = V2::new(-Fx::DELTA, Fx::ONE);
+        w.units[1].pos = V2::from_int(32, 8);
+        w.buildings[0].anchor = (0, 48);
+        check_scan(&mut grid, &w);
+        w.units[0].pos = V2::from_int(0, 0);
+        w.units[1].pos = V2::from_int(31, 23);
+        w.buildings[0].anchor = (18, 20);
+        check_scan(&mut grid, &w);
+
+        w.units[0].alive = false;
+        w.buildings[0].alive = false;
+        check_scan(&mut grid, &w);
+        w.units[0] = w.units[2].clone();
+        w.units[0].generation += 1;
+        w.buildings[0].generation += 1;
+        w.buildings[0].alive = true;
+        check_scan(&mut grid, &w);
+        w.units.swap(0, 1);
+        w.units.truncate(2);
+        check_scan(&mut grid, &w);
+        w.map = Map::open(24, 32);
+        check_scan(&mut grid, &w);
+        w.units.clear();
+        w.buildings.clear();
+        check_scan(&mut grid, &w);
     }
 }

@@ -549,6 +549,35 @@ fn check_building(w: &mut World, sg: &ScanGrid, b: usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn capture_after_cell_changes_matches_a_cold_snapshot() {
+        use crate::scenario::{m1_classes, m1_store_class, CLASS_MUSKETEER, CLASS_PIKEMAN};
+        let mut classes = m1_classes();
+        classes[CLASS_MUSKETEER as usize].bcapture = true;
+        let mut w = World::new(42, crate::Map::open(32, 32), classes)
+            .with_building_classes(vec![m1_store_class()]);
+        w.spawn(0, CLASS_MUSKETEER, V2::from_int(16, 16));
+        w.spawn(1, CLASS_PIKEMAN, V2::from_int(20, 16));
+        w.spawn(2, CLASS_PIKEMAN, V2::from_int(17, 16));
+        w.place_building_forced(2, 0, V2::from_int(19, 19)).unwrap();
+        w.scratch.scan_grid.rebuild(&w.map, &w.units, &w.buildings);
+        w.units[1].pos = V2::from_int(18, 16);
+        w.units[0].capture_timer = 1;
+        let mut restored = crate::snapshot::load(&crate::snapshot::save(&w).unwrap()).unwrap();
+        let mut expected_rng = w.rng.clone();
+        expected_rng.range(4);
+        run(&mut w);
+        run(&mut restored);
+        assert_eq!(w.rng, expected_rng);
+        assert_eq!(w.rng, restored.rng);
+        assert_ne!(w.units[0].owner, 0);
+        assert_eq!(w.units[0].owner, restored.units[0].owner);
+        assert_eq!(
+            crate::snapshot::state_hash(&w),
+            crate::snapshot::state_hash(&restored)
+        );
+    }
+
     /// game-lobby.md §20.1. Проверяем владельца и новый срок даже при
     /// запрете. У недостроя и готового здания одна и та же категория центра.
     #[test]
