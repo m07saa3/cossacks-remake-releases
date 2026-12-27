@@ -362,6 +362,13 @@ fn the_gun_walks_until_the_point_is_in_range() {
 
 #[test]
 fn cannon_goes_around_the_wall_and_fires_at_the_original_point() {
+    // Как и другие сценарии этого файла, нужны оба каталога установленной игры.
+    // Частичная выгрузка и ошибки чтения по-прежнему должны завершаться ошибкой.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted");
+    if !dir.join("units.ron").exists() && !dir.join("buildings.ron").exists() {
+        eprintln!("ПРОПУСК: нужны extracted/units.ron и extracted/buildings.ron");
+        return;
+    }
     for (occupied, raised) in [(false, false), (true, false), (true, true)] {
         let mut map = Map::open(64, 64);
         for y in 0..=20 {
@@ -652,6 +659,13 @@ fn shooting_uphill_tears_the_seam_between_barrels() {
 /// (разброс выстрела).
 #[test]
 fn attack_point_is_deterministic() {
+    // Как и другие сценарии этого файла, нужны оба каталога установленной игры.
+    // Частичная выгрузка и ошибки чтения по-прежнему должны завершаться ошибкой.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted");
+    if !dir.join("units.ron").exists() && !dir.join("buildings.ron").exists() {
+        eprintln!("ПРОПУСК: нужны extracted/units.ron и extracted/buildings.ron");
+        return;
+    }
     let hash = |seed: u64| -> u64 {
         let mut f = Fix::seeded(seed).expect("extracted");
         let gun = f.spawn(0, "cannon", 10, 10);
