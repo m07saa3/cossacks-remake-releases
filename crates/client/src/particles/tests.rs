@@ -332,6 +332,71 @@ fn paced_batch_keeps_both_shots_when_the_index_is_reused() {
 }
 
 #[test]
+fn one_charge_in_a_batch_yields_one_musket_hit_sound_and_effect() {
+    use client::logic::{self, anim::Animator, interp::Interp, soundgrid::Cue, view_units};
+    use sim::scenario::{CLASS_MUSKETEER, CLASS_PIKEMAN};
+    // sim/tests/combat.rs:943–984. Both enter preparation, only A fires.
+    let mut w = sim::World::new(1, Map::open(32, 32), sim::scenario::m1_classes());
+    let a = w.spawn(0, CLASS_MUSKETEER, V2::from_int(10, 10));
+    let b = w.spawn(0, CLASS_MUSKETEER, V2::from_int(10, 12));
+    let p = w.spawn(1, CLASS_PIKEMAN, V2::from_int(20, 11));
+    for id in [a, b] {
+        w.units[id.index as usize].facing =
+            (w.unit(p).unwrap().pos - w.unit(id).unwrap().pos).norm();
+    }
+    w.units[p.index as usize].search_enemy = false;
+    let weapon = w.classes[CLASS_MUSKETEER as usize].weapon.as_ref().unwrap();
+    let windup = weapon.windup_ticks;
+    w.set_resources(0, weapon.shot_cost);
+    w.step(&[sim::Command::Attack {
+        units: vec![a, b],
+        target: p.into(),
+    }]);
+    assert!(w.unit(a).unwrap().attack_state.is_some() && w.unit(b).unwrap().attack_state.is_some());
+    for _ in 1..windup {
+        w.step(&[]);
+    }
+    let mut interp = Interp::new();
+    let mut anim = Animator::new();
+    let before = view_units(&w);
+    interp.resync(before.clone());
+    anim.resync(&before);
+    let mut hits = Vec::new();
+    for tick in 0..3 {
+        w.step(&[]);
+        if tick == 0 {
+            assert_eq!(w.unit(b).unwrap().cooldown, 40);
+        }
+        interp.push_paced(view_units(&w), Some(&w));
+        anim.on_tick_with_world(&interp.prev, &interp.curr, Some(&w));
+        hits.extend(anim.take_hits());
+    }
+    assert_eq!(w.unit(a).unwrap().strike_seq, 1);
+    let dry = w.unit(b).unwrap();
+    assert_eq!((dry.strike_seq, dry.attack_state), (0, None));
+    let [confirmed] = hits.as_slice() else {
+        panic!("expected exactly one hit")
+    };
+    assert_eq!(confirmed.id, a);
+    let sounds = logic::class_sound_table(&w);
+    assert_eq!(
+        logic::strike_cue(sounds[confirmed.class as usize]),
+        Some(Cue::Musket)
+    );
+    let mut t = Timeline::default();
+    t.strike(&w, confirmed, &interp, None, |_, _| 0.);
+    assert_eq!(t.live.len(), 1);
+    assert_eq!(t.live[0].event.kind, Kind::Musket);
+    assert_eq!(t.live[0].age, 0.);
+    t.advance(0.125);
+    let current = view_units(&w);
+    anim.on_tick_with_world(&current, &current, Some(&w));
+    assert!(anim.take_hits().is_empty());
+    assert_eq!(t.live.len(), 1);
+    assert_eq!(t.live[0].age, 0.125);
+}
+
+#[test]
 fn confirmed_cannon_replaces_only_its_matching_emission() {
     let mut classes = sim::scenario::m1_classes();
     let gun = &mut classes[1];
