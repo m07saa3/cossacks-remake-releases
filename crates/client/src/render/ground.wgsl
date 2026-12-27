@@ -151,6 +151,8 @@ const GROUND_LIGHT_GAP: f32 = 1.098;
 
 // Тон тени сезона (см. шапку): rgb — `ShadowBlendingDiffuse` палитры.
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var<uniform> shadow_tint: vec4<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var tile_array: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(6) var array_smp: sampler;
 
 // Кривая sRGB (IEC 61966-2-1) — ровно та, что аппаратно снимает с текстуры
 // формат `*Srgb` и накладывает обратно запись в кадр, поэтому round-trip
@@ -217,18 +219,54 @@ fn ground_shadow(world_pos: vec3<f32>, view_z: f32) -> f32 {
 // Своя структура вывода вместо `forward_io::VertexOutput` нужна из-за одного
 // поля `light`: свободного интерполянта в штатной структуре нет, а нормаль во
 // фрагменте после переноса не нужна вовсе.
+#ifdef GROUND_ARRAY
+struct GroundVertex {
+    @builtin(instance_index) instance_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(7) ids: u32,
+#ifdef GROUND_LAYER_1
+    @location(3) uv_b: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+#endif
+#ifdef GROUND_LAYER_2
+    @location(5) uv2: vec2<f32>,
+#endif
+#ifdef GROUND_LAYER_3
+    @location(6) uv3: vec2<f32>,
+#endif
+}
+#endif
+
 struct GroundVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) world_position: vec4<f32>,
     @location(1) light: f32,
     @location(2) uv: vec2<f32>,
+#ifdef GROUND_ARRAY
+    @location(7) @interpolate(flat) ids: u32,
+#endif
 #ifdef VERTEX_UVS_B
     @location(3) uv_b: vec2<f32>,
+#endif
+#ifdef GROUND_LAYER_1
+    @location(4) uv1: vec2<f32>,
+#endif
+#ifdef GROUND_LAYER_2
+    @location(5) uv2: vec2<f32>,
+#endif
+#ifdef GROUND_LAYER_3
+    @location(6) uv3: vec2<f32>,
 #endif
 }
 
 @vertex
+#ifdef GROUND_ARRAY
+fn vertex(v: GroundVertex) -> GroundVertexOutput {
+#else
 fn vertex(v: Vertex) -> GroundVertexOutput {
+#endif
     var out: GroundVertexOutput;
     let world_from_local = mesh_functions::get_world_from_local(v.instance_index);
     out.world_position =
@@ -260,8 +298,20 @@ fn vertex(v: Vertex) -> GroundVertexOutput {
     // Сам уклон не основание менять развёртку: для камня TextureMap
     // назначает обычные rock* (texturemap.inc:577-608, N-C123).
     out.uv = v.uv;
+#ifdef GROUND_ARRAY
+    out.ids = v.ids;
+#endif
 #ifdef VERTEX_UVS_B
     out.uv_b = v.uv_b;
+#endif
+#ifdef GROUND_LAYER_1
+    out.uv1 = v.uv1;
+#endif
+#ifdef GROUND_LAYER_2
+    out.uv2 = v.uv2;
+#endif
+#ifdef GROUND_LAYER_3
+    out.uv3 = v.uv3;
 #endif
     return out;
 }
@@ -269,7 +319,11 @@ fn vertex(v: Vertex) -> GroundVertexOutput {
 @fragment
 fn fragment(in: GroundVertexOutput) -> @location(0) vec4<f32> {
     // Цвет блока — texUnit0 по UV0; в гамму, потому что свет считается в ней.
+#ifdef GROUND_ARRAY
+    let tex = to_gamma(textureSample(tile_array, array_smp, in.uv, i32(in.ids & 255u)).rgb);
+#else
     let tex = to_gamma(textureSample(tile_tex, tile_smp, in.uv).rgb);
+#endif
 
     // Свет приехал ИЗ ВЕРШИНЫ линейным интерполянтом (PVL, см. выше).
     var color = tex * in.light;
@@ -321,6 +375,24 @@ fn fragment(in: GroundVertexOutput) -> @location(0) vec4<f32> {
     // ПОВЕРХНОСТЬ поверх сцены (`fog-of-war.md` §6.2), у нас это полотно
     // `fow::update` над рельефом. Земля, гасящая себя ещё и сама, чернела бы
     // вдвое против юнита, стоящего на ней.
+#ifdef GROUND_LAYER_1
+    // Все поверхности совпадают по геометрии. Тень и свет общие, но
+    // преобразование sRGB выполняется до смешивания отдельно для каждой DDS.
+    let tint = sh + shadow_tint.rgb * (1.0 - sh);
+    let weights = textureSample(blend_mask, blend_smp, in.uv_b);
+    var result = to_linear(color) * weights.r;
+    let layer1 = to_gamma(textureSample(tile_array, array_smp, in.uv1, i32((in.ids >> 8u) & 255u)).rgb);
+    result += to_linear(layer1 * in.light * tint * GROUND_LIGHT_GAP) * weights.g;
+#ifdef GROUND_LAYER_2
+    let layer2 = to_gamma(textureSample(tile_array, array_smp, in.uv2, i32((in.ids >> 16u) & 255u)).rgb);
+    result += to_linear(layer2 * in.light * tint * GROUND_LIGHT_GAP) * weights.b;
+#endif
+#ifdef GROUND_LAYER_3
+    let layer3 = to_gamma(textureSample(tile_array, array_smp, in.uv3, i32(in.ids >> 24u)).rgb);
+    result += to_linear(layer3 * in.light * tint * GROUND_LIGHT_GAP) * weights.a;
+#endif
+    return vec4<f32>(result, 1.0);
+#else
     var alpha = 1.0;
 #ifdef VERTEX_UVS_B
     // texUnit1 — маска стыка: второй набор UV указывает на клетку атласа
@@ -328,4 +400,5 @@ fn fragment(in: GroundVertexOutput) -> @location(0) vec4<f32> {
     alpha = textureSample(blend_mask, blend_smp, in.uv_b).a;
 #endif
     return vec4<f32>(to_linear(color), alpha);
+#endif
 }

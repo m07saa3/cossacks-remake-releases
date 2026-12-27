@@ -704,14 +704,37 @@ pub fn sync_fog_veil<M: Asset + FogVeiled>(
     }
 }
 
-/// ЗЕМЛЯ — материал обоих слоёв клетки (`render/ground.wgsl`, кирпич N-P29).
+pub(crate) const GROUND_IDS: bevy::mesh::MeshVertexAttribute = bevy::mesh::MeshVertexAttribute::new(
+    "GroundLayers",
+    0x474e_0000,
+    bevy::render::render_resource::VertexFormat::Uint32,
+);
+pub(crate) const GROUND_UV: [bevy::mesh::MeshVertexAttribute; 3] = [
+    bevy::mesh::MeshVertexAttribute::new(
+        "GroundUv1",
+        0x474e_0001,
+        bevy::render::render_resource::VertexFormat::Float32x2,
+    ),
+    bevy::mesh::MeshVertexAttribute::new(
+        "GroundUv2",
+        0x474e_0002,
+        bevy::render::render_resource::VertexFormat::Float32x2,
+    ),
+    bevy::mesh::MeshVertexAttribute::new(
+        "GroundUv3",
+        0x474e_0003,
+        bevy::render::render_resource::VertexFormat::Float32x2,
+    ),
+];
+
+/// Материал грунта (`render/ground.wgsl`).
 ///
 /// Клетка земли у оригинала смешивает до четырёх блоков — по одному на угол
 /// (`cossacks.exe` FUN_008326b8 @ 0x008326b8), а какую часть клетки красит
 /// слой, говорит маска из атласа блока (`hf.pvl.smx3.frag:13-14`,
 /// FUN_00544548 @ 0x00544548). Нижний слой кладётся без маски, каждый
-/// следующий — с ней; шейдер ОДИН, ветвь по маске компилируется признаком
-/// `VERTEX_UVS_B` (второй набор UV есть только у слоя стыка).
+/// следующий — с ней. У массива DDS один проход на клетку с подготовленными
+/// весами. При несовместимых текстурах остаётся послойное смешивание.
 ///
 /// Почему не `StandardMaterial`: у террейна оригинала нет ни блика, ни
 /// френеля, ни карты окружения, ни кластеризованных источников — весь его
@@ -723,10 +746,11 @@ pub struct GroundMaterial {
     /// `texUnit0` оригинала — цвет блока по UV0.
     #[texture(0)]
     #[sampler(1)]
-    pub tile: Handle<Image>,
-    /// `texUnit1` — атлас масок `alpha.bmp`; альфа = белизна картинки.
-    /// `None` у нижнего слоя: Bevy подставит белую заглушку, а шейдер её и
-    /// не читает (нет `VERTEX_UVS_B`).
+    pub tile: Option<Handle<Image>>,
+    #[texture(5, dimension = "2d_array")]
+    #[sampler(6)]
+    pub array: Option<Handle<Image>>,
+    /// Коэффициенты вклада слоёв или альфа исходного атласа на резервном пути.
     #[texture(2)]
     #[sampler(3)]
     pub mask: Option<Handle<Image>>,
@@ -743,6 +767,47 @@ pub struct GroundMaterial {
 }
 
 impl Material for GroundMaterial {
+    fn specialize(
+        _pipeline: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if !layout.0.contains(GROUND_IDS) {
+            return Ok(());
+        }
+        let mut attrs = vec![
+            Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+            Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+            Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
+            GROUND_IDS.at_shader_location(7),
+        ];
+        if layout.0.contains(GROUND_UV[0]) {
+            attrs.push(Mesh::ATTRIBUTE_UV_1.at_shader_location(3));
+        }
+        descriptor.vertex.shader_defs.push("GROUND_ARRAY".into());
+        descriptor
+            .fragment
+            .as_mut()
+            .unwrap()
+            .shader_defs
+            .push("GROUND_ARRAY".into());
+        for (i, attr) in GROUND_UV.iter().enumerate() {
+            if layout.0.contains(*attr) {
+                attrs.push(attr.at_shader_location(4 + i as u32));
+                let name = format!("GROUND_LAYER_{}", i + 1);
+                descriptor.vertex.shader_defs.push(name.clone().into());
+                descriptor
+                    .fragment
+                    .as_mut()
+                    .unwrap()
+                    .shader_defs
+                    .push(name.into());
+            }
+        }
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&attrs)?];
+        Ok(())
+    }
     fn fragment_shader() -> ShaderRef {
         "embedded://cossacks_remake/render/ground.wgsl".into()
     }

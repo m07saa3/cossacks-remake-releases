@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 mod ships;
 pub use ships::sync_shipyards;
+mod masks;
 mod smooth;
 #[cfg(test)]
 mod startup;
@@ -722,6 +723,7 @@ fn ground_base(dir: &std::path::Path) -> Option<GroundBase> {
 /// (с маской стыка), ранг блока и адрес куска.
 pub struct GroundLayer<'a> {
     block: &'a str,
+    count: usize,
     mesh: Mesh,
     /// Верхний слой: рисуется поверх нижнего и режется альфа-маской углов.
     masked: bool,
@@ -793,12 +795,24 @@ fn ground_layer_bias(rank: u32, ranks: u32) -> f32 {
 /// `hf` — поле высот карты: вершина меша садится на высоту вершины карты.
 /// На сухих картах сценариев (`Map::open`) оно нулевое, и меш выходит тем же
 /// плоским квадратом, что и раньше.
+#[cfg(test)]
 fn ground_meshes<'a>(
     hf: &crate::render::water::HeightField,
     pits: &crate::envnodes::DepositPits,
     rocky: &[bool],
     base: Option<&'a GroundBase>,
     atlases: &GroundAtlases,
+) -> Vec<GroundLayer<'a>> {
+    build_ground_meshes(hf, pits, rocky, base, atlases, None)
+}
+
+fn build_ground_meshes<'a>(
+    hf: &crate::render::water::HeightField,
+    pits: &crate::envnodes::DepositPits,
+    rocky: &[bool],
+    base: Option<&'a GroundBase>,
+    atlases: &GroundAtlases,
+    mut masks: Option<&mut masks::Masks>,
 ) -> Vec<GroundLayer<'a>> {
     let (w, h) = (hf.w, hf.h);
     let flat = hf.is_flat();
@@ -888,13 +902,19 @@ fn ground_meshes<'a>(
         }
     }
     let at = |vx: u32, vy: u32| -> usize { vgrid[(vy * (w + 1) + vx) as usize] };
-    // Буферы выделяются ЗДЕСЬ, когда число блоков карты уже известно: на
-    // каждый кусок — по буферу на блок, индекс `ci * nb + bi`.
+    // У массива до четырёх мешей на участок, по числу слоёв клетки.
+    // Для раздельного пути нужен буфер на каждый блок участка.
     let (cw, ch) = (w.div_ceil(GROUND_CHUNK), h.div_ceil(GROUND_CHUNK));
     // Разрешаем имя один раз на блок. Маска UV1 остаётся общей для всех.
     let layouts: Vec<_> = blocks.iter().map(|name| atlases.layout(name)).collect();
     let nb = blocks.len();
-    let bufs = (cw * ch) as usize * nb;
+    let bufs = if masks.is_some() {
+        0
+    } else {
+        (cw * ch) as usize * nb
+    };
+    let mut combined = BTreeMap::<(usize, usize), MeshParts>::new();
+    let mut used = vec![None; nb];
     let mut parts: Vec<MeshParts> = std::iter::repeat_with(MeshParts::default)
         .take(bufs)
         .collect();
@@ -922,6 +942,28 @@ fn ground_meshes<'a>(
             // один четырёхугольник на клетку.
             let n = ground_subdiv(pits, x0, y0);
             let uv = tile_uv(layouts[bottom], tx, ty, h);
+            if let Some(masks) = masks.as_deref_mut() {
+                let p = combined.entry((ci / nb, nl)).or_default();
+                let mask = (nl > 1).then(|| masks.uv(c, &layers[1..nl], mask_variant(tx, ty)));
+                emit_cell(p, x0, y0, n, uv, mask, &hgt, &nrm);
+                let mut ids = [0; 4];
+                for (dst, &bi) in ids.iter_mut().zip(&layers[..nl]) {
+                    *dst = *used[bi].get_or_insert_with(|| {
+                        masks.blocks.push(blocks[bi].to_owned());
+                        (masks.blocks.len() - 1) as u8
+                    });
+                }
+                p.ids.resize(p.positions.len(), u32::from_le_bytes(ids));
+                for (dst, &bi) in p.overlays.iter_mut().zip(&layers[1..nl]) {
+                    let top = tile_uv(layouts[bi], tx, ty, h);
+                    for sy in 0..n {
+                        for sx in 0..n {
+                            dst.extend_from_slice(&quad_uv(top, sx, sy, 1.0 / n as f32));
+                        }
+                    }
+                }
+                continue;
+            }
             emit_cell(&mut parts[ci + bottom], x0, y0, n, uv, None, &hgt, &nrm);
             if nl > 1 {
                 let variant = mask_variant(tx, ty);
@@ -934,6 +976,19 @@ fn ground_meshes<'a>(
         }
     }
     let mut out = Vec::new();
+    if masks.is_some() {
+        for ((chunk, count), parts) in combined {
+            out.push(GroundLayer {
+                block: "array",
+                count,
+                mesh: parts.mesh(),
+                masked: false,
+                rank: 0,
+                chunk: (chunk as u32 % cw, chunk as u32 / cw),
+            });
+        }
+        return out;
+    }
     // Слои отдаются ПО ВОЗРАСТАНИЮ номера в наборе — в том порядке, в каком
     // их кладёт движок: у одинаковых по глубине прозрачных мешей Bevy держит
     // порядок постановки, и маски двух блоков в одной клетке смешиваются так
@@ -956,23 +1011,10 @@ fn ground_meshes<'a>(
                     if p.indices.is_empty() {
                         continue;
                     }
-                    let mut mesh = Mesh::new(
-                        bevy::mesh::PrimitiveTopology::TriangleList,
-                        bevy::asset::RenderAssetUsages::RENDER_WORLD,
-                    );
-                    mesh.insert_attribute(
-                        Mesh::ATTRIBUTE_POSITION,
-                        std::mem::take(&mut p.positions),
-                    );
-                    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, std::mem::take(&mut p.normals));
-                    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, std::mem::take(&mut p.uvs));
-                    if masked {
-                        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, std::mem::take(&mut p.uvs2));
-                    }
-                    mesh.insert_indices(bevy::mesh::Indices::U32(std::mem::take(&mut p.indices)));
                     out.push(GroundLayer {
                         block,
-                        mesh,
+                        count: 0,
+                        mesh: std::mem::take(p).mesh(),
                         masked,
                         rank: rank as u32,
                         chunk: (cx, cy),
@@ -1008,10 +1050,14 @@ fn cell_layers(c: [usize; 4], order: &[u32]) -> ([usize; 4], usize) {
 /// N-C117 §3.3. У верхнего слоя нет отступа (0x81333e–345). Сдвиг на две
 /// вершины (0x81336a, 0x812c94–cb2) меняет местами противоположные углы.
 /// Строки BMP уже переведены в порядок сверху вниз при декодировании.
-fn mask_uv(corners: [usize; 4], layer: usize, variant: u8) -> ([f32; 2], [f32; 2]) {
-    let code = corners
+fn mask_code(corners: [usize; 4], layer: usize) -> u8 {
+    corners
         .into_iter()
-        .fold(0u8, |m, b| (m << 1) | u8::from(b == layer));
+        .fold(0u8, |m, b| (m << 1) | u8::from(b == layer))
+}
+
+fn mask_uv(corners: [usize; 4], layer: usize, variant: u8) -> ([f32; 2], [f32; 2]) {
+    let code = mask_code(corners, layer);
     debug_assert!((1..15).contains(&code));
     let (cx, cy) = importer::terrain::mask_cell(code, variant);
     let cols = importer::terrain::ALPHA_COLS as f32;
@@ -1031,9 +1077,21 @@ fn mask_variant(tx: u32, ty: u32) -> u8 {
     (h >> 16 & 1) as u8
 }
 
+fn quad_uv(r: ([f32; 2], [f32; 2]), sx: u32, sy: u32, step: f32) -> [[f32; 2]; 4] {
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let (u0, u1) = (
+        lerp(r.0[0], r.1[0], sx as f32 * step),
+        lerp(r.0[0], r.1[0], (sx + 1) as f32 * step),
+    );
+    let (v0, v1) = (
+        lerp(r.0[1], r.1[1], sy as f32 * step),
+        lerp(r.0[1], r.1[1], (sy + 1) as f32 * step),
+    );
+    [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
+}
+
 /// Один четырёхугольник клетки (или сетка `n×n` внутри чаши залежи) в буфер
-/// слоя. `mask` — прямоугольник клетки атласа масок для второго набора UV;
-/// `None` — нижний слой, маски у него нет.
+/// слоя. `mask` — прямоугольник клетки атласа масок для второго набора UV.
 #[allow(clippy::too_many_arguments)]
 fn emit_cell(
     p: &mut MeshParts,
@@ -1046,7 +1104,6 @@ fn emit_cell(
     nrm: &dyn Fn(f32, f32) -> [f32; 3],
 ) {
     let step = 1.0 / n as f32;
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     for sy in 0..n {
         for sx in 0..n {
             let (ax, ay) = (x0 + sx as f32 * step, y0 + sy as f32 * step);
@@ -1056,20 +1113,9 @@ fn emit_cell(
                 p.positions.push([px, hgt(px, pz), pz]);
                 p.normals.push(nrm(px, pz));
             }
-            let corners = |r: ([f32; 2], [f32; 2])| -> [[f32; 2]; 4] {
-                let (u0, u1) = (
-                    lerp(r.0[0], r.1[0], sx as f32 * step),
-                    lerp(r.0[0], r.1[0], (sx + 1) as f32 * step),
-                );
-                let (v0, v1) = (
-                    lerp(r.0[1], r.1[1], sy as f32 * step),
-                    lerp(r.0[1], r.1[1], (sy + 1) as f32 * step),
-                );
-                [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
-            };
-            p.uvs.extend_from_slice(&corners(uv));
+            p.uvs.extend_from_slice(&quad_uv(uv, sx, sy, step));
             if let Some(m) = mask {
-                p.uvs2.extend_from_slice(&corners(m));
+                p.uvs2.extend_from_slice(&quad_uv(m, sx, sy, step));
             }
             // Обход по часовой стрелке при взгляде сверху (+Y).
             p.indices
@@ -1084,18 +1130,46 @@ struct MeshParts {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
-    /// Второй набор UV — клетка атласа масок; пуст у нижнего слоя.
+    /// Второй набор UV — адрес коэффициентов стыка или исходной альфы.
     uvs2: Vec<[f32; 2]>,
+    ids: Vec<u32>,
+    overlays: [Vec<[f32; 2]>; 3],
     indices: Vec<u32>,
+}
+
+impl MeshParts {
+    fn mesh(self) -> Mesh {
+        let mut mesh = Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        if !self.ids.is_empty() {
+            mesh.insert_attribute(crate::render::GROUND_IDS, self.ids);
+        }
+        if !self.uvs2.is_empty() {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, self.uvs2);
+        }
+        for (attr, uv) in crate::render::GROUND_UV.into_iter().zip(self.overlays) {
+            if !uv.is_empty() {
+                mesh.insert_attribute(attr, uv);
+            }
+        }
+        mesh.insert_indices(bevy::mesh::Indices::U32(self.indices));
+        mesh
+    }
 }
 
 /// Земля, разобранная вне потока кадра: меш блока и ДЕКОДИРОВАННАЯ, но ещё не
 /// залитая в хранилище диффузка этого блока.
 struct BakedGround {
-    /// Имя блока: по нему слои делят одну текстуру И ОДИН МАТЕРИАЛ.
+    /// Ключ общего материала участка.
     block: String,
+    count: usize,
     mesh: Mesh,
-    /// Верхний слой с альфа-маской стыка ([`ground_meshes`]).
+    /// Отдельный верхний слой с альфа-маской на резервном пути.
     masked: bool,
     /// Ранг блока — ключ порядка прозрачных слоёв ([`ground_layer_bias`]).
     rank: u32,
@@ -1103,6 +1177,7 @@ struct BakedGround {
 
 /// Ландшафт целиком, разобранный вне потока кадра.
 struct BakedField {
+    array: Option<Image>,
     fog_surface: Option<Mesh>,
     pits: crate::envnodes::DepositPits,
     /// Размер карты в тайлах — нужен запасному плоскому квадрату.
@@ -1111,12 +1186,11 @@ struct BakedField {
     /// Зимняя ли карта: имена блоков уже разрешены в зимние текстуры, но
     /// материалу земли нужен ещё и тон тени сезона (`colors.lib:96`).
     winter: bool,
-    /// Слои земли: по мешу на (блок, слой, кусок карты).
+    /// Геометрия участков. С массивом — по мешу на число слоёв клетки.
     blocks: Vec<BakedGround>,
     /// Декодированные текстуры блоков — по одной на имя блока.
     textures: Vec<(String, Image)>,
-    /// Атлас альфа-масок стыка (`alpha.bmp`); `None` — картинки нет и
-    /// верхние слои не рисуются.
+    /// Веса вкладов слоёв или исходный атлас альфа-масок резервного пути.
     mask: Option<Image>,
     /// Справочники окружения: штампы залежей, число вариантов меша у их
     /// объектов и профиль вида. Считаются здесь, потому что кадру за ними
@@ -1175,29 +1249,58 @@ fn bake_field(
         let _s = crate::perfprobe::span("  земля: базовый узор");
         ground_base(dir)
     };
+    let mut mask = {
+        let _s = crate::perfprobe::span("  земля: атлас масок");
+        ground_mask_atlas(dir)
+    };
+    let mut textures: Vec<(String, Image)> = Vec::new();
+    let mut array = None;
+    let mut dropped_blocks: Vec<String> = Vec::new();
     let ground = {
         let _s = crate::perfprobe::span("  земля: построение меша");
         let atlases = GroundAtlases {
             layouts: importer::terrain::tile_layouts(dir),
             winter,
         };
-        ground_meshes(hf, &pits, rocky, base.as_ref(), &atlases)
+        let mut masks = mask.as_ref().and_then(masks::Masks::new);
+        let mut ground =
+            build_ground_meshes(hf, &pits, rocky, base.as_ref(), &atlases, masks.as_mut());
+        let decode = |name: &str| {
+            let _s = crate::perfprobe::span("  земля: текстуры");
+            decode_ground_texture(dir, name, winter)
+        };
+        if let Some(masks) = masks {
+            array = masks::texture_array(
+                masks.blocks.len(),
+                masks.blocks.iter().map(|name| decode(name)),
+            );
+            if array.is_some() {
+                mask = masks.finish();
+            } else {
+                drop(ground);
+                ground = build_ground_meshes(hf, &pits, rocky, base.as_ref(), &atlases, None);
+            }
+        }
+        let mut seen = HashSet::new();
+        for layer in &ground {
+            if layer.count != 0 || (layer.masked && mask.is_none()) || !seen.insert(layer.block) {
+                continue;
+            }
+            match decode(layer.block) {
+                Some(image) => textures.push((layer.block.to_owned(), image)),
+                None => dropped_blocks.push(layer.block.to_owned()),
+            }
+        }
+        ground
     };
     let (cw, ch) = (hf.w.div_ceil(GROUND_CHUNK), hf.h.div_ceil(GROUND_CHUNK));
     let mut busy = Vec::new();
     let planned_layers = ground.len();
-    // Атлас масок стыка — один на всю землю.
-    let mask = {
-        let _s = crate::perfprobe::span("  земля: атлас масок");
-        ground_mask_atlas(dir)
-    };
     let mut blocks = Vec::new();
-    let mut textures: Vec<(String, Image)> = Vec::new();
     // Что и почему НЕ доехало до рендера — для свода ниже (кирпич N-C118:
     // свод печатается ПОСЛЕ решения об атласе и отбрасывания слоёв, числом
     // реально отправленного, а не намеченного).
     let mut dropped_masked = 0usize;
-    let mut dropped_blocks: Vec<String> = Vec::new();
     for layer in ground {
         // Верхний слой без атласа масок рисовать нечем — тогда земля
         // остаётся такой, какой была до смешивания.
@@ -1205,26 +1308,13 @@ fn bake_field(
             dropped_masked += 1;
             continue;
         }
-        if !textures.iter().any(|(b, _)| b == layer.block) {
-            let tex = {
-                let _s = crate::perfprobe::span("  земля: текстуры");
-                decode_ground_texture(dir, layer.block, winter)
-            };
-            // Нет ассетов — блок пропускается; если пропали все, землю
-            // заменит прежний плоский цвет на одном квадрате во всю карту.
-            match tex {
-                Some(texture) => textures.push((layer.block.to_string(), texture)),
-                None => {
-                    if !dropped_blocks.iter().any(|b| b == layer.block) {
-                        dropped_blocks.push(layer.block.to_string());
-                    }
-                    continue;
-                }
-            }
+        if dropped_blocks.iter().any(|b| b == layer.block) {
+            continue;
         }
         busy.push(layer.chunk);
         blocks.push(BakedGround {
             block: layer.block.to_string(),
+            count: layer.count,
             mesh: layer.mesh,
             masked: layer.masked,
             rank: layer.rank,
@@ -1243,9 +1333,7 @@ fn bake_field(
     let mut tally: Vec<(&str, bool, usize)> = Vec::new();
     for l in &blocks {
         let quads = l.mesh.count_vertices() / 4;
-        if l.masked {
-            seams += quads;
-        }
+        seams += quads * (usize::from(l.masked) + l.count.saturating_sub(1));
         match tally
             .iter_mut()
             .find(|(b, m, _)| *b == l.block && *m == l.masked)
@@ -1279,6 +1367,7 @@ fn bake_field(
         );
     }
     Box::new(BakedField {
+        array,
         fog_surface: crate::fow::relief_mesh(hf, &pits),
         pits,
         w: hf.w as f32,
@@ -1321,26 +1410,21 @@ fn install_field(
             .collect()
     };
     let mask = baked.mask.map(|m| images.add(m));
-    // Материал — ОДИН на (блок, слой), а не на сущность: кусков у карты
-    // 320×320 сотня, и материал на каждый дал бы под две тысячи ассетов —
-    // `sync_fog_veil` обходит хранилище целиком на каждое изменение его
-    // длины (`render/mod.rs:344-366`), а батчинг opaque склеивает только
-    // соседей с ОДНИМ материалом.
+    let array = baked.array.map(|a| images.add(a));
+    // Все участки делят один материал массива. Для резервного пути
+    // материал делится между участками с одинаковым блоком и режимом.
     let ranks = baked
         .blocks
         .iter()
         .map(|b| b.rank)
         .max()
         .map_or(0, |m| m + 1);
-    // Материалов на блок ДВА — слой стыка отличается от нижнего режимом
-    // смешивания и ключом порядка, а это поля материала, не сущности.
-    let mut bottom_mats: Vec<(String, Handle<crate::render::GroundMaterial>)> = Vec::new();
-    let mut seam_mats: Vec<(String, Handle<crate::render::GroundMaterial>)> = Vec::new();
+    let mut shared = HashMap::new();
     for b in baked.blocks {
-        let Some((_, texture)) = textures.iter().find(|(name, _)| *name == b.block) else {
-            continue;
-        };
-        let texture = texture.clone();
+        let texture = textures
+            .iter()
+            .find(|(name, _)| *name == b.block)
+            .map(|(_, t)| t.clone());
         let mesh = {
             let _s = crate::perfprobe::span("  земля: заливка меша");
             meshes.add(b.mesh)
@@ -1355,44 +1439,25 @@ fn install_field(
             Transform::IDENTITY,
             bevy::light::NotShadowCaster,
         );
-        if b.masked {
-            let mat = match seam_mats.iter().find(|(name, _)| *name == b.block) {
-                Some((_, h)) => h.clone(),
-                None => {
-                    let h = ground_materials.add(crate::render::GroundMaterial {
-                        tile: texture,
-                        mask: mask.clone(),
-                        // Альфу слоя даёт МАСКА в шейдере, поэтому режим —
-                        // смешивание, а глубину слой не пишет: он лежит
-                        // ровно на нижнем и обязан лечь поверх, а не
-                        // спорить с ним. `bias` — ключ порядка прозрачной
-                        // очереди, см. `ground_layer_bias`.
-                        masked: true,
-                        shadow_tint: crate::render::shadow_tint(winter),
-                        bias: ground_layer_bias(b.rank, ranks),
-                    });
-                    seam_mats.push((b.block.clone(), h.clone()));
-                    h
-                }
-            };
-            commands.spawn((ent, MeshMaterial3d(mat)));
-        } else {
-            let mat = match bottom_mats.iter().find(|(name, _)| *name == b.block) {
-                Some((_, h)) => h.clone(),
-                None => {
-                    let h = ground_materials.add(crate::render::GroundMaterial {
-                        tile: texture,
-                        mask: None,
-                        masked: false,
-                        shadow_tint: crate::render::shadow_tint(winter),
-                        bias: 0.0,
-                    });
-                    bottom_mats.push((b.block.clone(), h.clone()));
-                    h
-                }
-            };
-            commands.spawn((ent, MeshMaterial3d(mat)));
-        }
+        let mat = shared.entry((b.block, b.masked)).or_insert_with(|| {
+            ground_materials.add(crate::render::GroundMaterial {
+                tile: texture,
+                mask: if b.count > 0 || b.masked {
+                    mask.clone()
+                } else {
+                    None
+                },
+                masked: b.masked,
+                array: if b.count > 0 { array.clone() } else { None },
+                shadow_tint: crate::render::shadow_tint(winter),
+                bias: if b.masked {
+                    ground_layer_bias(b.rank, ranks)
+                } else {
+                    0.0
+                },
+            })
+        });
+        commands.spawn((ent, MeshMaterial3d(mat.clone())));
         any = true;
     }
     if !any {
