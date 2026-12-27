@@ -65,7 +65,7 @@ struct NetworkClock {
 /// При наличии снимков дробный остаток предыдущего кадра сохраняется.
 const PHASE_CAP_MS: f32 = 2.0 * TICK_MS;
 
-/// Аккумулятор кадрового времени → бюджет тиков кадра (0/1/2) и фаза
+/// Аккумулятор кадрового времени → бюджет тиков кадра (до четырёх в сетевом Live) и фаза
 /// интерполяции. Два накопителя, разбор — в шапке модуля.
 #[derive(Debug, Default)]
 pub struct Pacer {
@@ -156,7 +156,7 @@ impl Pacer {
     /// сохраняя дробный остаток. Мягкий догон может взять ещё один
     /// готовый батч, но поступивший пакет не увеличивает предел в четыре.
     pub fn network_budget(&mut self, dt_ms: f32, queue: u64) -> u32 {
-        debug_assert!(dt_ms > 2.0 * TICK_MS && dt_ms <= 4.0 * TICK_MS);
+        debug_assert!((2.0 * TICK_MS..=4.0 * TICK_MS).contains(&dt_ms));
         self.accum_ms += dt_ms;
         let due = (self.accum_ms / TICK_MS) as u32;
         let count = (due + u32::from(queue > SOFT_LAG))
