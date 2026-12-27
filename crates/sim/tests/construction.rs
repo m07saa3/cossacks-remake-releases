@@ -628,6 +628,110 @@ fn real_builder_points_match_spec() {
     assert_eq!(cp("ausbla"), 40_000);
 }
 
+/// M4-store-resume. Маски четырёх складов (objects/buildings/*.prop:45–51),
+/// прерывание до первого удара и повторный Build на каждой стадии.
+#[test]
+fn stores_resume_on_the_same_foundation_without_paying_twice() {
+    let Some(buildings) = real_building_classes() else {
+        return;
+    };
+    for (cid, sid, occupied) in [
+        (0, "eursto", 5),
+        (4, "russto", 5),
+        (10, "tursto", 8),
+        (3, "spasto", 11),
+    ] {
+        let class = sim::classgen::building_index_for(&buildings, cid, sid).unwrap();
+        let bc = &buildings[class as usize];
+        let mut w = World::new(1, Map::open(64, 64), unit_classes())
+            .with_building_classes(buildings.clone());
+        w.set_nation(0, cid);
+        w.set_resources(0, [10_000; NUM_RESOURCES]);
+        let target = construct(&mut w, class, Map::tile_center(20, 20), vec![]);
+        let anchor = w.building(target).unwrap().anchor;
+        let cells: Vec<_> = bc.footprint.cells_at(anchor).collect();
+        assert_eq!(cells.len(), occupied, "{sid}");
+        let check_mask = |w: &World| {
+            for x in anchor.0 - 4..=anchor.0 + 4 {
+                for y in anchor.1 - 3..=anchor.1 + 3 {
+                    assert_eq!(
+                        w.map.blocked_half(x, y),
+                        cells.contains(&(x, y)),
+                        "{sid} ({x},{y})"
+                    );
+                }
+            }
+        };
+        check_mask(&w);
+        let worker_pos = if sid == "tursto" {
+            w.building(target).unwrap().pos()
+        } else {
+            Map::tile_center(15, 20)
+        };
+        assert!(!w.map.blocked_at(worker_pos));
+        let p = w.spawn(0, CLASS_PEASANT, worker_pos);
+        let paid = w.resources(0);
+        let build = Command::Build {
+            units: vec![p],
+            target,
+        };
+        w.step(std::slice::from_ref(&build));
+        w.step(&[Command::Stop { units: vec![p] }]);
+        assert_eq!(w.building(target).unwrap().hp, FOUNDATION_HP);
+        for stage in 0..4 {
+            let before = w.building(target).unwrap();
+            assert_eq!(before.build_stage(), stage, "{sid}");
+            let hp = before.hp;
+            if stage == 1 {
+                w.step(&[Command::Move {
+                    units: vec![p],
+                    goal: Map::tile_center(15, 20),
+                    attack: false,
+                    dir: V2::ZERO,
+                }]);
+                w.step(&[Command::Enqueue {
+                    units: vec![p],
+                    order: sim::OrderRequest::Build { target },
+                }]);
+                assert!(matches!(
+                    w.unit(p).unwrap().queue.as_slice(),
+                    [Order::Build { target: queued, .. }] if *queued == target
+                ));
+            } else {
+                w.step(std::slice::from_ref(&build));
+            }
+            for _ in 0..2000 {
+                w.step(&[]);
+                let b = w.building(target).unwrap();
+                if b.built || b.build_stage() > stage {
+                    break;
+                }
+            }
+            let b = w.building(target).unwrap();
+            assert!(b.hp > hp && (b.built || b.build_stage() > stage), "{sid}");
+            assert_eq!(w.buildings_alive(), 1);
+            assert_eq!(w.resources(0), paid);
+            check_mask(&w);
+            w.step(&[Command::Stop { units: vec![p] }]);
+        }
+        assert!(w.building(target).unwrap().built);
+        w.set_hp(target.into(), bc.maxhp - 20);
+        w.step(&[Command::Repair {
+            units: vec![p],
+            target,
+        }]);
+        for _ in 0..200 {
+            w.step(&[]);
+            if w.building(target).unwrap().hp == bc.maxhp {
+                break;
+            }
+        }
+        assert_eq!(w.building(target).unwrap().hp, bc.maxhp);
+        assert_eq!(w.resources(0), paid);
+        check_mask(&w);
+    }
+}
+
 /// Алгоритм контура сам по себе (без данных Steam-копии).
 #[test]
 fn contour_of_rect_is_half_its_perimeter() {
